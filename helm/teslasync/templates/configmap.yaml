@@ -7,14 +7,16 @@ metadata:
 data:
   DATABASE_HOST: {{ include "teslasync.postgresql.host" . | quote }}
   DATABASE_PORT: {{ include "teslasync.postgresql.port" . | quote }}
+  # OPS-09: isolated drain listener port (see values.yaml `drain`).
+  TESLASYNC_DRAIN_PORT: {{ .Values.drain.port | quote }}
   DATABASE_USER: {{ include "teslasync.postgresql.username" . | quote }}
   DATABASE_NAME: {{ include "teslasync.postgresql.database" . | quote }}
   DATABASE_SSLMODE: {{ include "teslasync.postgresql.sslMode" . | quote }}
-  DATABASE_MAX_CONNS: {{ .Values.postgresql.maxConns | default 25 | quote }}
-  DATABASE_MIN_CONNS: {{ .Values.postgresql.minConns | default 5 | quote }}
+  DATABASE_MAX_CONNS: {{ .Values.postgresql.maxConns | default 12 | quote }}
+  DATABASE_MIN_CONNS: {{ .Values.postgresql.minConns | default 2 | quote }}
   DATABASE_CONNECT_TIMEOUT: {{ .Values.postgresql.connectTimeout | default 5 | quote }}
   DATABASE_STATEMENT_TIMEOUT: {{ .Values.postgresql.statementTimeout | default 30000 | quote }}
-  DATABASE_HEALTH_CHECK_PERIOD: {{ .Values.postgresql.healthCheckPeriod | default "5s" | quote }}
+  DATABASE_HEALTH_CHECK_PERIOD: {{ .Values.postgresql.healthCheckPeriod | default "30s" | quote }}
   MQTT_HOST: {{ include "teslasync.mqtt.host" . | quote }}
   MQTT_PORT: {{ include "teslasync.mqtt.port" . | quote }}
   MQTT_CLIENT_ID: {{ .Values.mqtt.clientId | default "teslasync" | quote }}
@@ -35,15 +37,46 @@ data:
   TESLA_API_BASE_URL: {{ .Values.tesla.apiBaseUrl | quote }}
   TESLA_AUTH_URL: {{ .Values.tesla.authUrl | default "https://auth.tesla.com" | quote }}
   TESLA_TIMEOUT: {{ .Values.tesla.timeout | default "30s" | quote }}
+  TESLA_API_DAILY_BUDGET_USD: {{ .Values.tesla.dailyBudgetUsd | quote }}
+  TESLA_API_COMMAND_RESERVE_USD: {{ .Values.tesla.commandReserveUsd | quote }}
+  TESLASYNC_VEHICLE_MASS_KG: {{ .Values.physics.massKg | default "" | quote }}
+  TESLASYNC_VEHICLE_CDA_M2: {{ .Values.physics.cdaM2 | default "" | quote }}
+  TESLASYNC_VEHICLE_CRR: {{ .Values.physics.crr | default "" | quote }}
+  TESLASYNC_TIRE_RECOMMENDED_KPA: {{ .Values.physics.tireRecommendedKpa | default "" | quote }}
+  TESLASYNC_SCIENCE_WEATHER_ENABLED: {{ .Values.physics.weatherEnabled | default false | quote }}
   WORKER_POLL_INTERVAL: {{ .Values.config.pollInterval | quote }}
   WORKER_SLEEP_POLL_MULT: {{ .Values.config.sleepPollMultiplier | default 4 | quote }}
   TESLASYNC_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   FORWARD_AUTH_HEADER: {{ .Values.config.forwardAuthHeader | quote }}
   TESLASYNC_PORT: {{ .Values.service.port | quote }}
   HELM_CHART_VERSION: {{ .Chart.Version | quote }}
-  {{- if .Values.config.webEndpoint }}
-  CORS_ORIGINS: {{ .Values.config.webEndpoint | quote }}
+  {{- $publicOrigins := .Values.config.webEndpoint | default "" }}
+  {{- if and (not $publicOrigins) .Values.ingress.enabled .Values.ingress.tls }}
+  {{- $derivedOrigins := list }}
+  {{- range .Values.ingress.tls }}
+  {{- range .hosts }}
+  {{- $derivedOrigins = append $derivedOrigins (printf "https://%s" .) }}
   {{- end }}
+  {{- end }}
+  {{- $publicOrigins = join "," $derivedOrigins }}
+  {{- end }}
+  {{- if and (not $publicOrigins) .Values.ingress.enabled .Values.ingress.tls }}
+  {{- fail "config.webEndpoint is required when ingress TLS has no public host so CSRF has a trusted origin" }}
+  {{- end }}
+  {{- if and (not $publicOrigins) .Values.ingressRoute.enabled .Values.ingressRoute.tls.enabled }}
+  {{- fail "config.webEndpoint is required when ingressRoute TLS is enabled so CSRF has a trusted public origin" }}
+  {{- end }}
+  {{- $allowedOrigins := list }}
+  {{- if $publicOrigins }}
+  {{- $allowedOrigins = append $allowedOrigins $publicOrigins }}
+  {{- end }}
+  {{- range .Values.config.nativeAppOrigins }}
+  {{- $allowedOrigins = append $allowedOrigins . }}
+  {{- end }}
+  {{- if $allowedOrigins }}
+  CORS_ORIGINS: {{ join "," $allowedOrigins | quote }}
+  {{- end }}
+  ANDROID_ASSETLINKS_JSON: {{ .Values.config.androidAssetLinksJSON | quote }}
   {{- $ftHost := include "teslasync.fleetTelemetry.host" . }}
   {{- if or .Values.fleetTelemetry.enabled $ftHost }}
   FLEET_TELEMETRY_ENABLED: "true"
@@ -51,15 +84,19 @@ data:
   FLEET_TELEMETRY_PORT: {{ include "teslasync.fleetTelemetry.port" . | quote }}
   FLEET_TELEMETRY_TOPIC_BASE: {{ .Values.fleetTelemetry.topicBase | default "telemetry" | quote }}
   FLEET_TELEMETRY_BATCH_MS: {{ .Values.fleetTelemetry.batchMs | default 100 | quote }}
+  FLEET_TELEMETRY_BATCH_MAX_MESSAGES: {{ .Values.fleetTelemetry.batchMaxMessages | default 256 | quote }}
+  FLEET_TELEMETRY_PERSISTENCE_CONCURRENCY: {{ .Values.fleetTelemetry.persistenceConcurrency | default 2 | quote }}
+  FLEET_TELEMETRY_PERSISTENCE_QUEUE_CAPACITY: {{ .Values.fleetTelemetry.persistenceQueueCapacity | default 64 | quote }}
+  FLEET_TELEMETRY_PERSISTENCE_TIMEOUT: {{ .Values.fleetTelemetry.persistenceTimeout | default "30s" | quote }}
   FLEET_TELEMETRY_STALE_TIMEOUT: {{ .Values.fleetTelemetry.staleTimeout | default "15m" | quote }}
   FLEET_TELEMETRY_FALLBACK_POLL_INTERVAL: {{ .Values.fleetTelemetry.fallbackPollInterval | default "5m" | quote }}
-  FLEET_TELEMETRY_SNAPSHOT_WRITE_INTERVAL: {{ .Values.fleetTelemetry.snapshotWriteInterval | default "1s" | quote }}
+  FLEET_TELEMETRY_SNAPSHOT_WRITE_INTERVAL: {{ .Values.fleetTelemetry.snapshotWriteInterval | default "10s" | quote }}
   FLEET_TELEMETRY_CLEANUP_INTERVAL: {{ .Values.fleetTelemetry.cleanupInterval | default "2m" | quote }}
   FLEET_TELEMETRY_STALE_SESSION_TIMEOUT: {{ .Values.fleetTelemetry.staleSessionTimeout | default "5m" | quote }}
   {{- end }}
   {{- if or .Values.mongodb.enabled .Values.mongodb.external.uri }}
   MONGODB_ENABLED: "true"
-  {{- if not .Values.secrets.existingSecret }}
+  {{- if .Values.secrets.create }}
   {{- if .Values.mongodb.external.uri }}
   MONGODB_URI: {{ .Values.mongodb.external.uri | quote }}
   {{- else }}
@@ -69,16 +106,19 @@ data:
   MONGODB_DATABASE: {{ .Values.mongodb.database | default "teslasync" | quote }}
   MONGODB_TTL_DAYS: {{ .Values.mongodb.ttlDays | default 7 | quote }}
   {{- end }}
-  # Data retention (0 or unset = no automatic cleanup)
+  # Data retention. The chart ships a finite signal_log retention window.
   {{- if .Values.retention }}
-  {{- if .Values.retention.dataDays }}
+  {{- if hasKey .Values.retention "dataDays" }}
   DATA_RETENTION_DAYS: {{ .Values.retention.dataDays | quote }}
   {{- end }}
-  {{- if .Values.retention.positionDays }}
+  {{- if hasKey .Values.retention "positionDays" }}
   POSITION_RETENTION_DAYS: {{ .Values.retention.positionDays | quote }}
   {{- end }}
-  {{- if .Values.retention.signalHistoryDays }}
+  {{- if hasKey .Values.retention "signalHistoryDays" }}
   SIGNAL_HISTORY_RETENTION_DAYS: {{ .Values.retention.signalHistoryDays | quote }}
+  {{- end }}
+  {{- if hasKey .Values.retention "signalHistoryAcknowledged" }}
+  SIGNAL_HISTORY_RETENTION_ACKNOWLEDGED: {{ .Values.retention.signalHistoryAcknowledged | quote }}
   {{- end }}
   {{- if hasKey .Values.retention "auditDays" }}
   AUDIT_RETENTION_DAYS: {{ .Values.retention.auditDays | quote }}
@@ -97,13 +137,21 @@ data:
   {{- if $proxyURL }}
   TESLA_COMMAND_PROXY_URL: {{ $proxyURL | quote }}
   {{- end }}
+  TESLA_COMMAND_PROXY_CA_FILE: {{ .Values.commandProxy.caFile | quote }}
+  TESLA_COMMAND_PROXY_TLS_SERVER_NAME: {{ .Values.commandProxy.tlsServerName | quote }}
   {{- if .Values.gasPrice }}
   GAS_PRICE_ENABLED: {{ .Values.gasPrice.enabled | default false | quote }}
   GAS_PRICE_POLL_INTERVAL: {{ .Values.gasPrice.pollInterval | default "7d" | quote }}
   {{- end }}
   {{- if .Values.config.openTelemetry.enabled }}
+  {{- $otelEndpoint := tpl .Values.config.openTelemetry.endpoint . }}
+  {{- if and .Values.observability.otelCollector.enabled (eq .Values.config.openTelemetry.endpoint "jaeger:4317") }}
+  {{- $otelEndpoint = printf "%s-otel-collector:4317" (include "teslasync.fullname" .) }}
+  {{- else if and .Values.jaeger.enabled (eq .Values.config.openTelemetry.endpoint "jaeger:4317") }}
+  {{- $otelEndpoint = printf "%s-jaeger:4317" (include "teslasync.fullname" .) }}
+  {{- end }}
   OTEL_ENABLED: "true"
-  OTEL_ENDPOINT: {{ .Values.config.openTelemetry.endpoint | quote }}
+  OTEL_ENDPOINT: {{ $otelEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.config.openTelemetry.serviceName | quote }}
   OTEL_INSECURE: {{ .Values.config.openTelemetry.insecure | quote }}
   {{- end }}
@@ -118,16 +166,13 @@ data:
   DLQ_REPLAY_ENABLED: "false"
   DLQ_RING_CAPACITY: "200"
   {{- end }}
-  {{- if not .Values.secrets.existingSecret }}
-  {{- if .Values.config.googleMaps.apiKey }}
-  GOOGLE_MAPS_API_KEY: {{ .Values.config.googleMaps.apiKey | quote }}
-  {{- end }}
-  {{- end }}
-  {{- if not .Values.secrets.existingSecret }}
-  {{- if .Values.config.azureMaps.apiKey }}
-  AZURE_MAPS_API_KEY: {{ .Values.config.azureMaps.apiKey | quote }}
-  {{- end }}
-  {{- end }}
+  # NOTE: GOOGLE_MAPS_API_KEY and AZURE_MAPS_API_KEY are deliberately NOT
+  # rendered here. They are credentials and live in templates/secret.yaml
+  # only; both the ConfigMap and the Secret are mounted via envFrom, so the
+  # container environment is unchanged. Duplicating them into a ConfigMap
+  # made them readable by anything with `get configmaps` and put them in
+  # plaintext `helm get manifest` output.
+  # Enforced by: go run ./cmd/ops-gate -check config-parity
   # Inbound api_call_logs middleware (Phase 38-10).
   # Body capture defaults to OFF; enable only for diagnostic windows.
   {{- if .Values.config.apiLogs }}
@@ -180,12 +225,14 @@ data:
   # first visit and gates optional client-side reporting (web
   # vitals, error reporter) on the user's stored consent.
   TESLASYNC_REQUIRE_COOKIE_CONSENT: {{ default false (and .Values.config .Values.config.requireCookieConsent) | quote }}
-  # Tesla Fleet Telemetry MQTT poison-pill threshold — Phase-42 / ADR-004 #8.
-  # Caps how many times the broker may re-deliver a single payload before the
-  # PipelineSubscriber writes it to the DLQ and acks. Default 5 matches
-  # internal/mqtt.PipelineSubscriberConfig.withDefaults(). Lower this if your
-  # broker keeps re-delivering codec failures faster than the alert window;
-  # raise it if transient deserialization races are masquerading as poison.
-  # Read by cmd/teslasync once the PipelineSubscriber is wired into main.go;
-  # surfaced now so operators don't have to chase a chart change at that point.
-  TESLA_MQTT_MAX_REDELIVERIES: {{ .Values.mqtt.maxRedeliveries | default 5 | quote }}
+  SYNTHETIC_ENABLED: {{ default false (and .Values.synthetic .Values.synthetic.enabled) | quote }}
+  SYNTHETIC_INTERVAL_SECONDS: {{ default 60 (and .Values.synthetic .Values.synthetic.intervalSeconds) | quote }}
+  SYNTHETIC_TIMEOUT_SECONDS: {{ default 30 (and .Values.synthetic .Values.synthetic.timeoutSeconds) | quote }}
+  SYNTHETIC_PROBE_URLS: {{ default "" (and .Values.synthetic .Values.synthetic.probeURLs) | quote }}
+  # Critical-operator-chain synthetic journey probe (dashboard/fleet
+  # state -> vehicle inspect -> battery health -> charging history —
+  # see internal/synthetic.OperatorChainJourneySteps). Opt-in; empty
+  # disables it even when SYNTHETIC_ENABLED=true. Point it at this
+  # deployment's own in-cluster API service so the probe exercises the
+  # real read path, e.g. "http://{{ include "teslasync.fullname" . }}:8080".
+  SYNTHETIC_JOURNEY_BASE_URL: {{ default "" (and .Values.synthetic .Values.synthetic.journeyBaseURL) | quote }}

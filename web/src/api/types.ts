@@ -63,6 +63,38 @@ export interface Vehicle {
   updated_at: string
 }
 
+/** JSON values returned by Tesla-controlled, undocumented Fleet API schemas. */
+export type TeslaJSONValue =
+  | string
+  | number
+  | boolean
+  | null
+  | TeslaJSONValue[]
+  | TeslaOpaqueObject
+
+/** Opaque Tesla-controlled JSON object for undocumented request schemas. */
+export type TeslaOpaqueObject = { [key: string]: TeslaJSONValue }
+
+/** Cached vehicle-management response stored in tesla_user_config. */
+export interface VehicleInfoEnvelope<T = TeslaOpaqueObject> {
+  data: T | null
+  fetched_at: string | null
+}
+
+/** Non-persisted response from an opaque Vehicle Management mutation. */
+export interface VehicleManagementResult {
+  data: TeslaJSONValue
+}
+
+export interface VehiclePricingVariables {
+  payload: TeslaOpaqueObject
+}
+
+export interface EnterprisePayerVariables {
+  payload: TeslaOpaqueObject
+  confirmed: boolean
+}
+
 // VehicleLiveState removed — vehicle_live_state table dropped.
 // Use VehicleState (from /vehicles/{id}/state via SignalStore) or
 // VehicleLiveState from hooks/useVehicleLive (SSE) instead.
@@ -93,6 +125,9 @@ export interface Drive {
   duration_s: number
   /** Distance travelled in meters (SI canonical). */
   distance_m: number
+  /** Recorded drive endpoint odometers in meters (SI). */
+  start_odometer_m?: number | null
+  end_odometer_m?: number | null
   start_address: string | null
   end_address: string | null
   start_lat: number | null
@@ -148,9 +183,19 @@ export interface ChargingSession {
   start_ts?: string
   end_ts?: string | null
   startedAt: string
-  duration_min: number
+  /** Session duration in seconds (SI canonical). */
+  duration_s?: number | null
   cost?: number | null
   ended_status?: string | null
+  /** Supercharger invoice energy in watt-hours when Tesla billing history matches. */
+  billed_energy_wh?: number | null
+  /** Supercharger invoice total when Tesla billing history matches. */
+  billed_cost_decimal?: number | null
+  billed_currency?: string | null
+  billed_rate_per_kwh?: number | null
+  billed_source?: string | null
+  billed_site?: string | null
+  billed_fee_type?: string | null
 }
 
 export interface DriveTelemetryReading {
@@ -207,7 +252,7 @@ export interface ChargeTelemetryReading {
   created_at: string
   battery_level?: number | null
   soc?: number | null
-  power_kw?: number | null
+  power_w?: number | null
   energy_added?: number | null
   rated_range?: number | null
   battery_temp?: number | null
@@ -217,15 +262,171 @@ export interface ChargeTelemetryReading {
   current_amps?: number | null
 }
 
+// === Geofences / Charging Places ===
+//
+// Canonical snake_case wire shape for GET/POST/PUT /geofences and the
+// charging-place pricing feature's endpoints beneath
+// /geofences/{geofenceID}/... (see internal/api/geofence/rate_handler.go
+// and internal/models/system/{system,geofence_rate}.go — the source of
+// truth for every field below).
+//
+// `rate_per_wh` is the ONLY canonical electricity-rate unit on the wire —
+// never `_kwh`. Convert to currency/kWh strictly at the render/request
+// boundary (see features/maps/components/charging-places/helpers.ts).
+
+/** How a geofence came to exist. */
+export type GeofenceOrigin = 'manual' | 'charging_discovery'
+
+/** Optional category tag a geofence may carry. */
+export type GeofenceCategory = 'home' | 'work' | 'restricted' | 'custom'
+
+/**
+ * A geofence ("charging place" once it has rates/sessions attached).
+ *
+ * `latitude` / `longitude` / `radius` are NOT stored columns — the backend's
+ * `Geofence.MarshalJSON` derives them on every read from `polygon_wkt`
+ * (centroid + max-vertex-distance in meters) so the web client never parses
+ * WKT itself. `category` / `archived_at` use `omitempty` on the Go side:
+ * they are ABSENT from the payload (not `null`) when unset.
+ */
 export interface Geofence {
+  id: number
+  name: string
+  polygon_wkt: string
+  category?: GeofenceCategory | null
+  enabled: boolean
+  alert_on_entry: boolean
+  alert_on_exit: boolean
+  origin: GeofenceOrigin
+  needs_review: boolean
+  is_charging_location: boolean
+  archived_at?: string | null
+  created_at: string
+  updated_at: string
+  /** Computed centroid latitude, degrees — see MarshalJSON note above. */
+  latitude: number
+  /** Computed centroid longitude, degrees — see MarshalJSON note above. */
+  longitude: number
+  /** Computed bounding radius, meters — see MarshalJSON note above. */
+  radius: number
+}
+
+/** Completed-drive endpoint cluster; charging evidence is from completed sessions. */
+export interface VisitedPlaceCandidate {
   id: number
   name: string
   latitude: number
   longitude: number
-  radius: number
-  cost_per_kwh: number | null
+  visit_count: number
+  charge_count: number
+  last_visited: string
+  first_charge_at: string | null
+}
+
+/**
+ * One time-versioned electricity-rate row for a geofence. The canonical,
+ * append-only source of truth — there is no separate mutable "current
+ * rate" column anywhere. The active rate for any instant `t` is whichever
+ * row's half-open `[effective_from, effective_to)` interval contains `t`;
+ * `effective_to: null` means "still open" (the current version).
+ */
+export interface GeofenceRate {
+  id: number
+  geofence_id: number
+  /** Currency units per **watt-hour** — SI-canonical, never per-kWh. */
+  rate_per_wh: number
+  /** ISO-4217 currency code, e.g. "USD". */
+  currency: string
+  effective_from: string
+  effective_to?: string | null
   created_at: string
-  updated_at?: string
+}
+
+/** Request body for `POST /geofences/{geofenceID}/rates`. */
+export interface GeofenceRateCreateRequest {
+  rate_per_wh: number
+  currency: string
+  effective_from: string
+  effective_to?: string | null
+}
+
+/**
+ * Charging-session cost provenance values, mirroring the
+ * `charging_sessions.cost_source` CHECK constraint. Precedence (highest to
+ * lowest confidence): manual actual > tesla_actual > geofence_tariff >
+ * default_estimate > unknown.
+ */
+export type CostSource =
+  | 'manual'
+  | 'tesla_actual'
+  | 'geofence_tariff'
+  | 'default_estimate'
+  | 'unknown'
+
+/**
+ * Read-only "what would applying this rate do" response for
+ * `GET /geofences/{geofenceID}/rates/{rateID}/preview` — no rows written.
+ * `eligible_sessions` is the subset of `matched_sessions` an apply call is
+ * actually allowed to touch (unpriced or previously geofence-derived);
+ * `protected_sessions` already carry a manual/Tesla-actual cost and are
+ * matched (in scope by place + time) but will never be overwritten.
+ */
+export interface GeofenceRateImpactPreview {
+  geofence_id: number
+  rate_id: number
+  currency: string
+  matched_sessions: number
+  eligible_sessions: number
+  protected_sessions: number
+  total_energy_wh: number
+  estimated_cost_decimal: number
+}
+
+/**
+ * Outcome of an explicit apply/backfill action —
+ * `POST /geofences/{geofenceID}/rates/{rateID}/apply`. The
+ * write-performing counterpart of {@link GeofenceRateImpactPreview}.
+ */
+export interface GeofenceRateApplyResult {
+  geofence_id: number
+  rate_id: number
+  currency: string
+  matched_sessions: number
+  priced_sessions: number
+  skipped_sessions: number
+  total_energy_wh: number
+  total_cost_decimal: number
+}
+
+/**
+ * A geofence's priced charging activity totals for ONE currency —
+ * `GET /geofences/{geofenceID}/charging-summary` always returns an array,
+ * one entry per currency ever seen at this place. Different currencies are
+ * NEVER summed into a single total; callers must group/scope by currency.
+ */
+export interface GeofenceChargingSummary {
+  geofence_id: number
+  currency: string
+  session_count: number
+  total_energy_wh: number
+  total_cost_decimal: number
+}
+
+/**
+ * One line item in a geofence's charging-session activity feed —
+ * `GET /geofences/{geofenceID}/charging-activity` (paginated via
+ * `limit`/`offset` query params; any pricing state, not just priced rows).
+ */
+export interface GeofenceChargingActivity {
+  session_id: number
+  vehicle_id: number
+  started_at: string
+  ended_at?: string | null
+  energy_wh?: number | null
+  cost_decimal?: number | null
+  cost_currency?: string | null
+  cost_source?: CostSource | null
+  rate_id?: number | null
 }
 
 export interface AppSettings {
@@ -240,6 +441,13 @@ export interface AppSettings {
   mode: string
   custom_primary: string
   custom_accent: string
+  /**
+   * DB-persisted list of onboarding tours the user has completed or skipped,
+   * as `"{tourId}:{version}"` tokens (e.g. "main:1"). Mirrors the per-tour
+   * localStorage flags so completion survives a cookies/site-data clear and
+   * syncs across devices. Optional for backward-compat with older responses.
+   */
+  completed_tours?: string[]
   gas_price_per_unit: number
   gas_unit: string
   gas_efficiency_mpg: number
@@ -312,6 +520,20 @@ export interface AppSettings {
    */
   chart_palette?: 'cb_safe' | 'neon'
   /**
+   * Typography preferences (Typography Unit 0). Round-tripped by the
+   * FontProvider, which applies them to the `--font-*` CSS variables at the
+   * display boundary. All optional — an absent field falls back to the
+   * server-side default (mirrors DEFAULT_FONT_PREFS in FontProvider.tsx).
+   */
+  font_family?: string
+  font_mono?: string
+  font_custom_sans?: string
+  font_custom_mono?: string
+  font_scale?: number
+  font_leading?: number
+  font_tracking?: string
+  font_heading_weight?: number
+  /**
    * AI-Off Contract (ADR-015).
    *
    * Top-level gate. `'off'` (default) blocks every AI surface
@@ -362,6 +584,9 @@ export interface AppSettings {
 
 /** Per-endpoint toggle config for Tesla Fleet API calls. */
 export interface PollingConfig {
+  auto_polling_enabled?: boolean
+  fleet_endpoints?: Record<string, boolean>
+  auto_endpoints?: Record<string, boolean>
   // Polling endpoints (automatic)
   vehicle_discovery: boolean
   charge_state: boolean
@@ -399,6 +624,7 @@ export interface VehicleState {
   longitude: number
   heading?: number | null
   speed: number
+  /** Signed pack power in watts (SI). */
   power: number
   battery_level: number
   rated_range: number
@@ -414,6 +640,13 @@ export interface VehicleState {
   is_locked: boolean
   sentry_mode: boolean
   software_version: string
+}
+
+/** Client readings preserve absent fields without inventing measurements or flags. */
+export type VehicleStateReadings = {
+  [Field in keyof VehicleState]: Field extends 'vehicle_id'
+    ? VehicleState[Field]
+    : VehicleState[Field] | null
 }
 
 export interface AuthStatus {
@@ -465,6 +698,10 @@ export interface Alert {
   message: string
   is_read: boolean
   created_at: string
+  /** Canonical alert-rule scope. `null`/omitted means the originating rule
+   * no longer exists or the row is a fleet-wide system notification. */
+  all_vehicles?: boolean | null
+  vehicle_ids?: number[] | null
   /** Drill-through metadata. Populated when the
    *  notification log links to a still-existing alert rule. Used by
    *  `getAlertDrillthroughHref()` (web/src/lib/alertDrillthrough.ts) to
@@ -505,10 +742,12 @@ export interface AlertDetail extends Alert {
 export type AlertRuleSeverity = 'info' | 'warn' | 'critical'
 export type AlertRuleOp = '=' | '!=' | '<' | '<=' | '>' | '>=' | 'changed' | 'between' | 'outside'
 export type AlertRuleTriggerMode = 'once' | 'repeat'
-export type AlertRuleKind = 'signal' | 'computed_metric'
+export type AlertRuleKind = 'signal' | 'computed_metric' | 'system_component' | 'place'
+export type AlertRuleTransition = 'outage' | 'recovery' | 'enter' | 'exit'
 export type ComputedMetricOp = '>' | '>=' | '<' | '<=' | '=' | '!=' | '%_change_>' | '%_change_<'
 
 export interface AlertRule {
+  channel_ids?: number[] | null
   id: number
   name: string
   description?: string | null
@@ -541,6 +780,9 @@ export interface AlertRule {
   trigger_mode: AlertRuleTriggerMode
   snoozed_until?: string | null
   kind?: AlertRuleKind
+  component_name?: string | null
+  place_id?: number | null
+  transition?: AlertRuleTransition | null
   metric_id?: string | null
   metric_window?: string | null
   metric_threshold?: number | null
@@ -584,6 +826,7 @@ export interface AlertRule {
 }
 
 export interface AlertRuleInput {
+  channel_ids?: number[] | null
   name: string
   description?: string | null
   enabled?: boolean
@@ -612,6 +855,9 @@ export interface AlertRuleInput {
   trigger_mode?: AlertRuleTriggerMode
   snoozed_until?: string | null
   kind?: AlertRuleKind
+  component_name?: string | null
+  place_id?: number | null
+  transition?: AlertRuleTransition | null
   metric_id?: string | null
   metric_window?: string | null
   metric_threshold?: number | null
@@ -633,6 +879,7 @@ export interface AlertRuleInput {
 export interface ComputedMetricSummary {
   id: string
   label: string
+  category: 'driving' | 'energy' | 'charging' | 'cost' | 'battery'
   unit: string
   windows: string[]
   ops: ComputedMetricOp[]
@@ -665,6 +912,16 @@ export interface AlertTestTarget {
 }
 
 export interface AlertTestRequest {
+  name?: string
+  signal_name?: string
+  op?: AlertRuleOp
+  value_num?: number | null
+  value_text?: string | null
+  value_bool?: boolean | null
+  value_min?: number | null
+  value_max?: number | null
+  vehicle_name?: string
+  vehicle_timezone?: string
   message?: string
   target?: AlertTestTarget | null
   /**
@@ -699,6 +956,7 @@ export interface AlertMessagePreset {
   name: string
   description?: string
   template: string
+  example?: string
   kind?: '' | 'signal' | 'computed_metric'
   tags?: string[]
 }
@@ -709,8 +967,12 @@ export interface AlertMessagePreset {
  * the same inputs the production dispatch path uses.
  */
 export interface AlertMessagePreviewRequest {
+  vehicle_timezone?: string
   name?: string
   kind?: AlertRuleKind
+  component_name?: string | null
+  place_id?: number | null
+  transition?: AlertRuleTransition | null
   signal_name?: string
   op?: AlertRuleOp
   severity?: AlertRuleSeverity
@@ -740,6 +1002,13 @@ export interface StatsSummary {
 }
 
 export interface FleetAnalytics {
+  generated_at?: string
+  source?: 'derived_fleet_analytics'
+  /** HTTP success does not guarantee that every contributing query completed. */
+  partial_result?: {
+    is_partial: boolean
+    reasons: string[] | null
+  } | null
   period_days: number
   total_vehicles: number
   /** Distance in kilometers (km, derived SI). */
@@ -765,7 +1034,8 @@ export interface FleetAnalytics {
     duration_stats: StatsSummary
     distance_stats: StatsSummary
     efficiency_stats: StatsSummary
-    daily_trend: { date: string; drives: number; distance: number; efficiency?: number }[]
+    /** Efficiency (Wh/km) is absent/null without matched driving distance and energy evidence; never derive it from charging totals. */
+    daily_trend: { date: string; drives: number; distance: number; efficiency?: number | null }[]
     temp_vs_efficiency: { temp: number; efficiency: number; distance: number }[]
     duration_distribution?: { range: string; count: number }[]
     temperature: { inside: StatsSummary; outside: StatsSummary }
@@ -784,7 +1054,23 @@ export interface FleetAnalytics {
     efficiency_stats: StatsSummary
   }
 
-  battery_trend: { date: string; health_score: number; capacity_wh: number; degradation_pct: number; range_km: number; cycle_count: number }[]
+  /** Missing health/cycle evidence is null, never inferred from state of charge. */
+  battery_trend: {
+    date: string
+    vehicle_id?: number
+    health_score: number | null
+    capacity_wh: number | null
+    degradation_pct: number | null
+    range_km: number | null
+    cycle_count: number | null
+    soc_pct?: number | null
+    source?: 'state' | 'daily_soc'
+    /** State lookup time, not the signal emission time; freshness is unknown. */
+    as_of?: string
+    /** Daily aggregation bucket bounds, not continuous recording coverage. */
+    coverage_start?: string
+    coverage_end?: string
+  }[]
 }
 
 export interface CommandResult {
@@ -842,12 +1128,13 @@ export interface WebhookSignaturePreviewResult {
 
 export interface NotificationLog {
   id: number
-  channel_id: number
+  channel_id: number | null
   alert_id: number | null
   title: string
   message: string
-  status: 'pending' | 'sent' | 'failed' | 'deferred_dnd'
+  status: 'triggered' | 'pending' | 'sent' | 'failed' | 'deferred_dnd'
   severity?: string
+  event_type?: string
   error: string
   created_at: string
   sent_at: string | null
@@ -855,6 +1142,24 @@ export interface NotificationLog {
   latency_ms?: number
   read_at?: string | null
   archived_at?: string | null
+}
+
+export interface NotificationReport {
+  from: string
+  to: string
+  from_instant: string
+  to_exclusive: string
+  timezone: string
+  triggered: number
+  deliveries: number
+  outbound_http_calls: number
+  uncorrelated_deliveries: number
+  by_source: { key: string; count: number }[]
+  by_type: { key: string; count: number }[]
+  by_severity: { key: string; count: number }[]
+  by_channel: { key: string; count: number }[]
+  by_status: { key: string; count: number }[]
+  daily: { day: string; triggered: number; deliveries: number }[]
 }
 
 // server-aggregated notification "thread".
@@ -948,9 +1253,15 @@ export interface ChatMessage {
   created_at: string
 }
 
+export interface ChatLink {
+  label: string
+  path: string
+}
+
 export interface ChatResponse {
   response: string
   session_id: string
+  links?: ChatLink[] | null
 }
 
 /**
@@ -977,7 +1288,13 @@ export type VehicleStatus = _VehicleState
 export const VEHICLE_STATUSES = VEHICLE_STATES as unknown as VehicleStatus[]
 
 /** Derives a display-friendly status from live vehicle state. */
-export function deriveVehicleStatus(state?: VehicleState | null): VehicleStatus {
+export type VehicleStatusInput = {
+  state?: string | null
+  is_charging?: boolean | null
+  speed?: number | null
+}
+
+export function deriveVehicleStatus(state?: VehicleStatusInput | null): VehicleStatus {
   if (!state) return 'offline'
   if (state.is_charging) return 'charging'
   if (state.speed && state.speed > 0) return 'driving'
@@ -1128,11 +1445,13 @@ export interface ClimateSnapshot {
   outside_temp?: number | null
   driver_temp_setting?: number | null
   passenger_temp_setting?: number | null
-  hvac_power?: number | null
+  hvac_power?: boolean | null
   is_ac_on?: boolean | null
   hvac_ac_enabled?: boolean | null
   hvac_fan_status?: number | null
   hvac_fan_speed?: number | null
+  /** `/climate/latest` projection of the HvacFanSpeed signal. */
+  fan_speed?: number | null
   hvac_steering_wheel_heat_level?: number | null
   battery_heater?: boolean | null
   battery_heater_on?: boolean | null
@@ -1252,30 +1571,29 @@ export interface SoftwareUpdate {
 }
 
 export interface VampireDrainEvent {
-  id: number
-  vehicle_id: number
-  start_date: string
-  end_date: string | null
-  start_battery: number
-  end_battery: number | null
-  battery_lost: number
-  /** Range lost in kilometers (km, derived SI). */
-  range_lost_km: number
+  started_at: string
+  ended_at: string
   duration_hours: number
-  drain_rate_pct_per_hour: number
-  outside_temp_avg: number | null
-  sentry_mode: boolean
-  created_at: string
+  start_battery_pct: number
+  end_battery_pct: number
+  drain_pct: number
+  drain_pct_per_day: number
+  /** SI degrees Celsius; nullable when the parked window has no ambient join. */
+  ambient_temp_c_avg: number | null
+}
+
+export interface VampireDrainEventsResponse {
+  vehicle_id: number
+  events: VampireDrainEvent[]
 }
 
 export interface VampireDrainStats {
-  avg_drain_rate: number
-  max_drain_rate: number
-  total_range_lost: number
-  total_hours: number
   event_count: number
-  avg_sentry_drain: number
-  avg_nosentry_drain: number
+  total_observed_hours: number
+  avg_drain_pct_per_day: number | null
+  median_drain_pct_per_day: number | null
+  p95_drain_pct_per_day: number | null
+  sample_window_days: number
 }
 
 export interface DailyMileage {
@@ -1342,6 +1660,35 @@ export interface Trip {
   notes?: string | null
 }
 
+/** One drive inside a trip, as returned by `GET /trips/{trip_id}`. */
+export interface TripDriveSummary {
+  id: number
+  started_at: string
+  ended_at: string | null
+  /** Distance in meters (SI). Null when the drive has no recorded distance. */
+  distance_m: number | null
+  /** Energy in watt-hours (Wh, SI). Null when unrecorded. */
+  energy_used_wh: number | null
+  /** Duration in seconds (SI). Null when unrecorded. */
+  duration_s: number | null
+  /** Resolved start place name, when geocoded. */
+  start_place: string | null
+  /** Resolved end place name, when geocoded. */
+  end_place: string | null
+}
+
+/**
+ * `GET /trips/{trip_id}` response — a SUPERSET of {@link Trip} (the list
+ * shape) that additionally carries the per-drive breakdown and the
+ * `energy_used_wh` alias emitted by `internal/api/tripsdetail`. Only the
+ * detail endpoint returns `drives`.
+ */
+export interface TripDetail extends Trip {
+  /** Alias of `total_energy_wh` emitted by the detail handler (Wh, SI). */
+  energy_used_wh: number
+  drives: TripDriveSummary[]
+}
+
 export interface VehicleStateRecord {
   id: number
   vehicle_id: number
@@ -1390,12 +1737,37 @@ export interface AuditLog {
 // === System / Admin ===
 
 export interface APIUsage {
-  total_requests: number
-  skipped_polls: number
-  estimated_cost: number
-  cost_per_request: number
-  monthly_credit: number
-  estimated_remaining: number
+  current: TeslaUsageCycle
+  history: TeslaUsageCycle[]
+  rate_source: string
+  disclaimer: string
+}
+
+export interface TeslaUsageCycle {
+  start: string
+  end: string
+  signals: number
+  commands: number
+  data_requests: number
+  wakes: number
+  estimated_usd: number
+}
+
+export interface TeslaUsagePoint {
+  bucket_start: string
+  signals: number
+  commands: number
+  data_requests: number
+  wakes: number
+  estimated_usd: number
+}
+
+export interface TeslaUsageSeries {
+  start: string
+  end: string
+  bucket: 'day' | 'week'
+  total: TeslaUsageCycle
+  points: TeslaUsagePoint[]
 }
 
 export interface CompressionStats {
@@ -1408,12 +1780,39 @@ export interface CompressionStats {
   estimated_saved_bytes: number
 }
 
+export interface ExtendedHealthComponent {
+  status: string
+  latency_ms?: number
+  last_check?: string
+  consecutive_failures?: number
+  [key: string]: unknown
+}
+
+export type ExtendedHealthComponents = Record<string, ExtendedHealthComponent> & {
+  database?: ExtendedHealthComponent & {
+    latency_ms: number
+  }
+  database_pool?: ExtendedHealthComponent & {
+    total_conns: number
+    idle_conns: number
+    acquired_conns: number
+  }
+  system?: ExtendedHealthComponent & {
+    goroutines: number
+    go_version: string
+    uptime_seconds: number
+  }
+}
+
 export interface ExtendedHealthResponse {
   status: string
-  components: Record<string, { status: string; latency_ms?: number; last_check?: string; consecutive_failures?: number }>
-  database: { status: string; latency_ms: number }
-  database_pool: { total_conns: number; idle_conns: number; acquired_conns: number }
-  system: { goroutines: number; go_version: string; uptime_seconds: number }
+  components: ExtendedHealthComponents
+  checked_at?: string
+  mode?: 'ok' | 'degraded' | 'maintenance'
+  source?: 'env' | 'db' | 'default'
+  maintenance_message?: string
+  maintenance_until?: string
+  maintenance_updated_at?: string
 }
 
 // === Aggregated diagnostic / self-test ===
@@ -1474,6 +1873,8 @@ export interface APICallLog {
   rate_limited: boolean
   request_body: string | null
   response_body: string | null
+  request_headers?: Record<string, string> | null
+  response_headers?: Record<string, string> | null
 }
 
 export interface APICallLogResponse {
@@ -1503,7 +1904,8 @@ export interface VersionInfo {
   arch: string
   uptime_seconds: number
   goroutines: number
-  endpoints?: {
+  require_cookie_consent?: boolean
+  endpoints?: Record<string, string | undefined> & {
     api?: string
     web?: string
     oauth_callback?: string
@@ -1541,6 +1943,14 @@ export interface NotificationPreference {
   channel_id: number
   event_type: string
   enabled: boolean
+}
+
+export interface NotificationEventType {
+  event_type: string
+  component: string
+  transition: 'outage' | 'recovery'
+  default_enabled: boolean
+  description: string
 }
 
 // === Notification Analytics ===
@@ -1639,6 +2049,8 @@ export interface GasPriceStatus {
   last_poll_time: string
   current_price: number
   current_price_kwh_eq: number
+  /** Denomination recorded atomically with the quote; null before the first poll. */
+  current_price_unit: 'gallon' | 'liter' | null
 }
 
 export interface GasPriceHistory {
@@ -1838,20 +2250,22 @@ export interface ChargingTelemetry {
 // === Media ===
 
 export interface MediaSnapshot {
-  id: number
-  vehicle_id: number
-  now_playing_title?: string
-  now_playing_artist?: string
-  now_playing_album?: string
-  now_playing_station?: string
-  now_playing_duration?: number
-  now_playing_elapsed?: number
-  playback_status?: string
-  playback_source?: string
-  audio_volume?: number
-  audio_volume_max?: number
-  audio_volume_increment?: number
-  created_at: string
+  // Latest has no row metadata; history adds id, ts and created_at.
+  id?: number
+  vehicle_id?: number
+  ts?: string
+  created_at?: string
+  now_playing_title?: string | null
+  now_playing_artist?: string | null
+  now_playing_album?: string | null
+  now_playing_station?: string | null
+  now_playing_duration?: number | null
+  now_playing_elapsed?: number | null
+  playback_status?: string | null
+  playback_source?: string | null
+  audio_volume?: number | null
+  audio_volume_max?: number | null
+  audio_volume_increment?: number | null
 }
 
 // === Vehicle Config ===
@@ -2211,6 +2625,25 @@ export interface AutomationPresetsResponse {
   presets: AutomationPreset[]
 }
 
+export interface RoutineTemplateAction {
+  command: string
+  params?: Record<string, unknown> | null
+}
+
+export interface RoutineTemplate {
+  id: string
+  name: string
+  description: string
+  event: 'enter' | 'exit'
+  actions: RoutineTemplateAction[]
+}
+
+export interface InstallRoutineRequest {
+  place_id: number
+  vehicle_id?: number | null
+  name?: string
+}
+
 export type AutomationHistoryStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'cancelled' | 'test' | 'undo'
 
 export interface AutomationHistory {
@@ -2268,6 +2701,48 @@ export interface SignalHistoryPoint {
   /** Row's source-of-truth ValueKind (e.g. "ValueKindDouble"). */
   kind: string
   value: number | string | boolean | null
+  ingest_origin: SignalIngestOrigin | null
+  source_emitted_at: string | null
+  received_at: string | null
+  normalization_version: number | null
+}
+
+export type TransportAgreementStatus =
+  | 'measured'
+  | 'insufficient_overlap'
+  | 'no_evidence'
+
+export interface TransportAgreementField {
+  field: string
+  status: TransportAgreementStatus
+  agreement_pct: number | null
+  http_evidence_rows: number
+  mqtt_evidence_rows: number
+  comparable_pairs: number
+  agreeing_pairs: number
+  disagreeing_pairs: number
+}
+
+/** Bounded source-time comparison from /signals/{vehicleID}/transport-agreement. */
+export interface TransportAgreementResponse {
+  vehicle_id: number
+  from: string
+  to: string
+  pair_tolerance_ms: number
+  row_limit: number
+  truncated: boolean
+  source_time_only: true
+  generated_at: string
+  status: TransportAgreementStatus
+  agreement_pct: number | null
+  scanned_rows: number
+  invalid_value_rows: number
+  http_evidence_rows: number
+  mqtt_evidence_rows: number
+  comparable_pairs: number
+  agreeing_pairs: number
+  disagreeing_pairs: number
+  fields: TransportAgreementField[]
 }
 
 export interface AutomationHistoryListResponse {
@@ -2276,6 +2751,28 @@ export interface AutomationHistoryListResponse {
   limit: number
   offset: number
   summary: AutomationHistoryStats
+  /** UTC day/status buckets across the entire server-filtered range, not just `items`. */
+  trend: AutomationHistoryTrendPoint[]
+}
+
+export interface AutomationHistoryTrendPoint {
+  day: string
+  status: AutomationHistoryStatus
+  count: number
+}
+
+export interface AutomationExecutionDetail extends AutomationHistory {
+  success_rate: number
+  fsm_transitions: {
+    id: number
+    vehicle_id: number
+    ts: string
+    fsm_name: string
+    from_state: string
+    to_state: string
+    trigger: string
+    details?: Record<string, unknown>
+  }[]
 }
 
 // === Automation SSE Events ===
@@ -2366,10 +2863,18 @@ export interface VehicleInvitation {
 
 export interface YearReviewDriveHighlight {
   drive_id: number
-  date: string
+  /** UTC calendar day (YYYY-MM-DD), not an instant to convert to a display timezone. */
+  date?: string | null
   /** Distance in kilometers (km, derived SI). */
   distance_km: number
-  duration_min: number
+  /** Drive duration in seconds (SI canonical). */
+  duration_s?: number
+  /**
+   * Legacy minutes reading kept so the frozen review components compile.
+   * The backend emits duration_s; new code must use it.
+   * @deprecated
+   */
+  duration_min?: number
   start_address: string
   end_address: string
   /** Energy intensity in watt-hours per kilometer (Wh/km, derived SI). */
@@ -2381,8 +2886,14 @@ export interface YearReviewMonthStat {
   drives: number
   /** Distance in kilometers (km, derived SI). */
   distance_km: number
-  /** Energy in kilowatt-hours (kWh, derived SI). */
-  energy_wh: number
+  /** Energy in watt-hours (Wh, SI canonical). Matches the backend `monthStat` JSON tag `energy_wh`. */
+  energy_wh?: number
+  /**
+   * Legacy kilowatt-hour reading kept so the frozen review components
+   * compile. The backend emits energy_wh; new code must use it.
+   * @deprecated
+   */
+  energy_kwh?: number
   cost: number
 }
 
@@ -2428,8 +2939,10 @@ export interface YearReview {
   monthly_stats: YearReviewMonthStat[]
 
   // Patterns
-  most_active_day_of_week: string
-  most_active_hour: number
+  /** UTC calendar weekday; preserve unrecognized source labels verbatim. */
+  most_active_day_of_week: string | null
+  /** UTC hour bucket, not a timestamp to convert to a display timezone. */
+  most_active_hour: number | null
   avg_drives_per_week: number
   /** Average distance per drive in kilometers (km, derived SI). */
   avg_distance_per_drive_km: number
@@ -2478,6 +2991,13 @@ export interface SearchHit {
 export interface SearchResponse {
   hits: SearchHit[]
   query: string
+  /** Producer-reported coverage; absent metadata means coverage is unknown. */
+  completeness?: {
+    failed_types: SearchHitType[]
+    /** These sources reached their cap; additional matches may exist. */
+    limit_reached_types: SearchHitType[]
+    total_limit_reached: boolean
+  }
 }
 
 export type {
@@ -2506,6 +3026,7 @@ export type PinnedItemType =
   | 'automation'
   | 'dashboard'
   | 'command'
+  | 'navigation'
 
 export interface PinnedItem {
   id: number
@@ -2622,6 +3143,20 @@ export interface SignalEnvelope {
   ts: string
 }
 
+/** Closed provenance vocabulary persisted by signal_log. */
+export type SignalIngestOrigin =
+  | 'unknown'
+  | 'fleet_telemetry_mqtt'
+  | 'fleet_telemetry_http'
+
+/** A typed history row with durable ingest/source-time evidence. */
+export interface SignalHistoryEnvelope extends SignalEnvelope {
+  ingest_origin: SignalIngestOrigin | null
+  source_emitted_at: string | null
+  received_at: string | null
+  normalization_version: number | null
+}
+
 /** UnitKind discriminator surfaced by /signals/{vehicleID}/available.
  *  Mirrors `protomodel.UnitKind` (none/distance/temperature/pressure/
  *  charge); `speed` is included so the frontend can flag distance-derived
@@ -2649,6 +3184,10 @@ export interface SignalDescriptor {
  *  Per-signal companion to the existing `vehicle_update` batch event so
  *  dashboards can apply O(1) keyed updates. */
 export interface SignalChangeEvent extends SignalEnvelope {
+  /** Process-lifetime epoch; changes when the serving SSE hub restarts. */
+  stream_id: string
+  /** Monotonic sequence within stream_id, used to detect dropped frames. */
+  sequence: number
   vehicle_id: number
   field: string
 }
@@ -2677,7 +3216,7 @@ export interface SignalHistoryResponseTyped {
   from: string
   to: string
   count: number
-  data: SignalEnvelope[]
+  data: SignalHistoryEnvelope[]
 }
 
 /** One row of the per-category routing destination map served by
@@ -2748,18 +3287,19 @@ export interface FeedbackEntry {
   category: FeedbackCategory
   title: string
   body: string
-  page_route: string
-  user_agent: string
-  app_version: string
-  user_email: string
-  recent_errors: unknown
-  console_tail: string
+  // The backend omits empty metadata and unset triage fields.
+  page_route?: string
+  user_agent?: string
+  app_version?: string
+  user_email?: string
+  recent_errors?: unknown
+  console_tail?: string
   status: FeedbackStatus
-  github_issue_url: string
-  submitter_subject: string
-  submitter_ip: string
-  triaged_at: string | null
-  triaged_by: string
+  github_issue_url?: string
+  submitter_subject?: string
+  submitter_ip?: string
+  triaged_at?: string | null
+  triaged_by?: string
 }
 
 export interface FeedbackSubmitInput {
@@ -2886,6 +3426,8 @@ export interface ScopeBudget {
   reset_at?: string | null
   /** Colour band the panel renders. */
   severity: RateLimitSeverity
+  /** Display unit. Omitted for request/token counts. */
+  unit?: 'usd'
   /** Operator-facing footnote shown under the row. */
   detail?: string
 }
@@ -2894,6 +3436,8 @@ export interface ScopeBudget {
 export interface RateLimitStatusResponse {
   generated_at: string
   scopes: ScopeBudget[]
+  /** Explicit partial-evidence notices; unaffected scope rows remain usable. */
+  warnings?: string[]
 }
 
 // === Job queue status ===
@@ -3215,4 +3759,486 @@ export interface AuthModeResponse {
    */
   provider_hint?: string
   capabilities: AuthModeCapabilities
+}
+
+/**
+ * One entry in the day-log timeline (`GET /api/v1/day-log`).
+ *
+ * Keep in lock-step with `internal/api/daylog.Event` — snake_case keys,
+ * SI measures in payload, `ts` in UTC RFC3339.
+ */
+export interface DayLogEvent {
+  id: string
+  /** Event time, UTC RFC3339. */
+  ts: string
+  /** Taxonomy type, e.g. `drive_start`, `locked`, `hazards_on`. */
+  type: string
+  /** `default` or an optional layer id (`lights`, `gear`, …). */
+  layer: string
+  /** Backing table, e.g. `signal_log`, `drives`. */
+  source: string
+  vehicle_id: number
+  /** Deep-link target kind (`drive` | `charge`), absent when not linkable. */
+  ref_kind?: string | null
+  /** Deep-link target id, absent when not linkable. */
+  ref_id?: number | null
+  /** SI measures + labels with snake_case keys; `{}` when empty. */
+  payload: Record<string, unknown>
+}
+
+/**
+ * Day-log summary aggregates. Sums skip NULL measures server-side; a sum
+ * with zero contributors is `null` (unknown), never a fabricated 0.
+ */
+export interface DayLogSummary {
+  drive_count: number
+  charge_count: number
+  /** Total drive time in seconds (SI), null when unknown. */
+  drive_duration_s: number | null
+  /** Total distance in meters (SI), null when unknown. */
+  drive_distance_m: number | null
+  /** Energy added in watt-hours (SI), null when unknown. */
+  energy_added_wh: number | null
+  /** Energy used in watt-hours (SI), null when unknown. */
+  energy_used_wh: number | null
+}
+
+/** Source-honesty row: which stream was read and what it contributed. */
+export interface DayLogSource {
+  source: string
+  status: 'ok' | 'empty' | 'unavailable'
+  count: number
+  reason?: string | null
+}
+
+/** Optional day-log layer id (`?layers=` allowlist, off by default). */
+export type DayLogLayer =
+  | 'turn_signals'
+  | 'lights'
+  | 'doors_windows'
+  | 'hvac'
+  | 'gear'
+  | 'homelink'
+  | 'navigation'
+  | 'charge_port'
+  | 'access'
+  | 'tires'
+
+/** One ledger line: value plus provenance. Mirrors Go physics.Term. */
+export interface PhysicsTerm {
+  value_wh: number | null
+  method: string
+  unknown: boolean
+  missing_signals?: string[]
+}
+
+export interface PhysicsDynamicsPoint {
+  at: string
+  speed_mps: number | null
+  accel_mps2: number | null
+  force_long_n: number | null
+  power_mech_w: number | null
+  power_pack_w: number | null
+  friction_brake_w: number | null
+  unknown: boolean
+}
+
+export interface PhysicsLongitudinalDynamics {
+  points: PhysicsDynamicsPoint[]
+  mass_kg: number | null
+  mass_source: string
+  regen_wh: number | null
+  friction_brake_wh: number | null
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsDriveLedger {
+  measured_wh: PhysicsTerm
+  session_wh: number | null
+  reconcile_wh: number | null
+  aero_wh: PhysicsTerm
+  rolling_wh: PhysicsTerm
+  grade_wh: PhysicsTerm
+  inertial_wh: PhysicsTerm
+  accessory_wh: PhysicsTerm
+  drivetrain_loss_wh: PhysicsTerm
+  predicted_wh: number | null
+  unexplained_wh: number | null
+  unexplained_known: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsChargeLedger {
+  energy_added_wh: number | null
+  session_wh: number | null
+  wall_wh: PhysicsTerm
+  efficiency_pct: number | null
+  efficiency_known: boolean
+  precondition_wh: PhysicsTerm
+  dwell_complete_s: number | null
+  unplugged: boolean
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsParkLedger {
+  duration_s: number
+  avg_watts_w: number | null
+  energy_wh: number | null
+  sentry_wh: PhysicsTerm
+  cabin_overheat_wh: PhysicsTerm
+  precondition_wh: PhysicsTerm
+  quiet_pack_wh: PhysicsTerm
+  plugged_at_limit: boolean
+  trusted: boolean
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsThermalLedger {
+  pack_min_c: number | null
+  pack_max_c: number | null
+  pack_start_c: number | null
+  pack_end_c: number | null
+  inside_c: number | null
+  outside_c: number | null
+  heat_vs_power_r: number | null
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsRangeLedger {
+  rated_m: number | null
+  est_m: number | null
+  ideal_m: number | null
+  energy_wh: number | null
+  implied_wh_per_m: number | null
+  spread_m: number | null
+  disagree: boolean
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsTireLedger {
+  fl_kpa: number | null
+  fr_kpa: number | null
+  rl_kpa: number | null
+  rr_kpa: number | null
+  imbalance_kpa: number | null
+  unknown: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface PhysicsEpochResidual {
+  firmware: string
+  measured_wh: number | null
+  predicted_wh: number | null
+  unexplained_wh: number | null
+  sample_count: number
+  honesty: string
+}
+
+export interface PhysicsUnknownInterval {
+  started_at: string
+  ended_at: string
+  duration_s: number
+  reason: string
+}
+
+export interface PhysicsBlackBoxPoint {
+  at: string
+  speed_mps: number | null
+  power_pack_w: number | null
+  force_long_n: number | null
+  latch?: string
+}
+
+export interface PhysicsMarker {
+  at: string
+  kind: string
+  id: number
+  edge: string
+}
+
+/** Envelope returned by `GET /api/v1/physics/ledger` and siblings. */
+export interface PhysicsLedger {
+  vehicle_id: number
+  kind: string
+  start: string
+  end: string
+  // Nested ledgers are Go pointers; encoding/json emits null (or omits
+  // after camelCase transforms) when that domain has no samples.
+  dynamics: PhysicsLongitudinalDynamics | null
+  drive: PhysicsDriveLedger | null
+  charge: PhysicsChargeLedger | null
+  park: PhysicsParkLedger | null
+  thermal: PhysicsThermalLedger | null
+  range: PhysicsRangeLedger | null
+  tires: PhysicsTireLedger | null
+  epochs: PhysicsEpochResidual[] | null
+  unknown_intervals: PhysicsUnknownInterval[] | null
+  unknown_hours: number
+  black_box: PhysicsBlackBoxPoint[] | null
+  contradictions?: string[]
+  markers?: PhysicsMarker[]
+  truncated: boolean
+  missing_signals?: string[]
+  honesty: string
+}
+
+/** One OCV rest observation. Mirrors Go science.OCVPoint. */
+export interface ScienceOCVPoint {
+  at: string
+  ocv_pack_v: number
+  soc_pct: number
+  temp_c: number | null
+  direction: string
+  dwell_s: number
+  energy_wh: number | null
+  brick_spread_mv: number | null
+}
+
+export interface ScienceOCVBin {
+  soc_lo_pct: number
+  soc_hi_pct: number
+  temp_lo_c: number
+  temp_hi_c: number
+  n: number
+  mean_ocv_v: number
+  slope_v_per_pct: number | null
+  unknown: boolean
+}
+
+export interface ScienceHysteresisBin {
+  temp_lo_c: number
+  temp_hi_c: number
+  soc_lo_pct: number
+  soc_hi_pct: number
+  n_charge: number
+  n_discharge: number
+  delta_v: number | null
+  unknown: boolean
+}
+
+export interface ScienceIRPoint {
+  at: string
+  ir_pack_ohm: number
+  temp_c: number | null
+  soc_pct: number | null
+  delta_i_a: number
+  delta_v_v: number
+  dt_s: number
+  context: string
+}
+
+export interface ScienceArrheniusFit {
+  n: number
+  slope: number
+  intercept: number
+  r2: number
+  se_slope: number
+  ci95_low: number
+  ci95_high: number
+  ci_method: string
+  ea_j_per_mol: number | null
+  ea_ci95_low: number | null
+  ea_ci95_high: number | null
+  temp_bins: number
+  temp_span_c: number
+  unknown: boolean
+  honesty: string
+}
+
+export interface ScienceAgingSplit {
+  nominal_pack_wh: number
+  nominal_pack_source: string
+  throughput_wh: number | null
+  equiv_full_cycles: number | null
+  rest_hours: number
+  high_soc_rest_hours: number
+  proxy_slope_wh_per_day: number | null
+  proxy_ci95_low: number | null
+  proxy_ci95_high: number | null
+  proxy_n: number
+  holdout_rmse_wh: number | null
+  unknown: boolean
+  honesty: string
+}
+
+/** Envelope returned by `GET /api/v1/science/electrochem`. */
+export interface ScienceElectrochem {
+  vehicle_id: number
+  vin?: string
+  start: string
+  end: string
+  ocv_points: ScienceOCVPoint[]
+  ocv_bins: ScienceOCVBin[]
+  hysteresis: ScienceHysteresisBin[]
+  ir_points: ScienceIRPoint[]
+  arrhenius: ScienceArrheniusFit
+  pulse_ir: ScienceIRPoint[]
+  aging: ScienceAgingSplit
+  capacity_proxy_wh: number | null
+  capacity_proxy_unknown: boolean
+  firmware_epoch: string
+  pooled_epochs: boolean
+  signals_used: string[]
+  missing_signals?: string[]
+  truncated: boolean
+  honesty: string
+}
+
+export interface ScienceThermalFit {
+  start: string
+  end: string
+  kind: string
+  tau_s: number | null
+  tau_ci95_low: number | null
+  tau_ci95_high: number | null
+  t_inf_c: number | null
+  n: number
+  r2: number | null
+  residual_rmse_c: number | null
+  solar_unknown: boolean
+  unknown: boolean
+}
+
+/** Envelope returned by `GET /api/v1/science/thermal`. */
+export interface ScienceThermal {
+  vehicle_id: number
+  start: string
+  end: string
+  fits: ScienceThermalFit[]
+  signals_used: string[]
+  missing_signals?: string[]
+  truncated: boolean
+  honesty: string
+}
+
+export interface ScienceWeatherPoint {
+  drive_id: number
+  at: string
+  lat: number
+  lon: number
+  temp_c: number | null
+  pressure_hpa: number | null
+  wind_mps: number | null
+  precip_mm: number | null
+  density_kg_m3: number | null
+  residual_wh_per_m: number | null
+  session_wh_per_m: number | null
+}
+
+/** Envelope returned by `GET /api/v1/science/weather`. */
+export interface ScienceWeather {
+  vehicle_id: number
+  start: string
+  end: string
+  points: ScienceWeatherPoint[]
+  density_r: number | null
+  wind_r: number | null
+  rain_n: number
+  dry_n: number
+  weather_unknown: boolean
+  signals_used: string[]
+  missing_signals?: string[]
+  honesty: string
+}
+
+/** Envelope returned by `GET /api/v1/science/tires`. */
+export interface ScienceTires {
+  vehicle_id: number
+  start: string
+  end: string
+  fl_kpa: number | null
+  fr_kpa: number | null
+  rl_kpa: number | null
+  rr_kpa: number | null
+  imbalance_kpa: number | null
+  recommended_kpa: number | null
+  underinflation_frac: number | null
+  extra_wh: number | null
+  extra_model_low: number | null
+  extra_model_high: number | null
+  distance_m: number | null
+  unknown: boolean
+  signals_used: string[]
+  missing_signals?: string[]
+  honesty: string
+}
+
+/** Envelope returned by `GET /api/v1/science/charging/{id}/ir`. */
+export interface ScienceChargeIR {
+  session_id: number
+  vehicle_id: number
+  points: ScienceIRPoint[]
+  signals_used: string[]
+  missing_signals?: string[]
+  honesty: string
+}
+
+export interface ScienceNotebookEntry {
+  id: string
+  domain: string
+  hypothesis: string
+  vehicle_id: number
+  vin?: string
+  start: string
+  end: string
+  firmware_epoch: string
+  n: number
+  method: string
+  parameters?: Record<string, unknown>
+  ci?: Record<string, unknown>
+  ci_method: string
+  holdout_frac: number | null
+  holdout_rmse: number | null
+  residual_mean: number | null
+  residual_rmse: number | null
+  signals_used: string[]
+  missing_signals?: string[]
+  unknown: boolean
+  honesty: string
+}
+
+/** Envelope returned by `GET /api/v1/science/notebook`. */
+export interface ScienceNotebook {
+  vehicle_id: number
+  vin?: string
+  start: string
+  end: string
+  entries: ScienceNotebookEntry[]
+  honesty: string
+}
+
+/** Envelope returned by `GET /api/v1/day-log`. */
+export interface DayLogResponse {
+  vehicle_id: number
+  /** Local calendar day queried, `YYYY-MM-DD`. */
+  date: string
+  /** IANA timezone the day boundaries were computed in. */
+  timezone: string
+  /** Day start, UTC RFC3339. */
+  day_start: string
+  /** Day end (exclusive), UTC RFC3339. */
+  day_end: string
+  /** True when a signal/gear input cap was hit (data may be lost). Never set by paging. */
+  truncated: boolean
+  /** Every assembled event before paging; page until offset+len(events) reaches it. */
+  total_events: number
+  limit: number
+  offset: number
+  /** Requested optional layers (echo). Omitted upstream means all layers. */
+  layers: string[]
+  summary: DayLogSummary
+  sources: DayLogSource[]
+  events: DayLogEvent[]
 }

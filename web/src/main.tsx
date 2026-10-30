@@ -2,7 +2,8 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { BrowserRouter } from 'react-router-dom'
-import { createQueryClient } from './api/queryClient'
+import { createQueryClient } from '@/api/queryClient'
+import { Spinner } from './components/feedback/Spinner'
 import { ToastProvider } from './components/feedback/Toast'
 import { ErrorBoundary } from './components/feedback/ErrorBoundary'
 import { NavigationGuardProvider } from './components/feedback/NavigationGuardProvider'
@@ -10,20 +11,38 @@ import { AchievementUnlockListener } from './components/feedback/AchievementUnlo
 import { QueryBroadcastBridge } from './components/QueryBroadcastBridge'
 import { FormatterPrefsBridge } from './components/FormatterPrefsBridge'
 import { ThemeProvider } from './components/ui/ThemeProvider'
+import { FontProvider, applyFontCSS, readStoredFontPrefs } from './components/ui/FontProvider'
+import { TypographyAgentProvider } from './components/typography-agent/TypographyAgentProvider'
 import ReloadPrompt from './components/feedback/ReloadPrompt'
 import { SelectedVehicleProvider } from './store/selectedVehicle'
+import { OperationalModeProvider } from './hooks/useOperationalMode'
 import { installGlobalErrorReporting, reportFrontendError } from './lib/errorReporter'
-import { initRum } from './observability/rum'
+import { isNativeShell, needsServerSetup } from './lib/serverConnection'
 import App from './App'
 import './i18n'
 import './index.css'
 
+const NativeConnectPage = React.lazy(() => import('./features/server/ConnectPage'))
+const standaloneNativeConnect = isNativeShell() && needsServerSetup()
+if (standaloneNativeConnect && window.location.pathname !== '/connect') {
+  window.history.replaceState(null, '', '/connect')
+}
+
 // ── RUM bootstrap (Phase 44 / Prompt 0060) ────────────────────────────────────
-// Install the OpenTelemetry browser SDK BEFORE React mounts so the
-// auto-instrumentations (page load, fetch, XHR) can capture even the very
-// first request the app fires. No-ops if VITE_OTLP_HTTP_ENDPOINT is unset
-// (the dev default), so this is safe in every environment.
-initRum()
+// OpenTelemetry and Zone.js are intentionally loaded outside the entry chunk.
+// Most deployments leave RUM disabled; they should not download the SDK only
+// to execute its no-op branch. Configured deployments start it concurrently
+// with React bootstrap so instrumentation never blocks first paint.
+const rumEndpoint = (import.meta.env.VITE_OTLP_HTTP_ENDPOINT ?? '').trim()
+if (rumEndpoint) {
+  void import('./observability/rum')
+    .then(({ initRum }) => initRum())
+    .catch((error) => {
+      console.warn('[rum] OpenTelemetry bootstrap failed:', error)
+    })
+} else if (import.meta.env.DEV) {
+  console.info('[rum] VITE_OTLP_HTTP_ENDPOINT not set; OpenTelemetry RUM disabled.')
+}
 
 // ── Frontend error reporting (Phase 46 / Prompt 01) ───────────────────────────
 // Install global window.error / window.unhandledrejection listeners BEFORE
@@ -51,6 +70,18 @@ try {
   document.body.dataset.density = initial
 } catch {
   document.body.dataset.density = 'comfortable'
+}
+
+// ── Font bootstrap (Typography Unit 0) ────────────────────────────────────────
+// Belt to the inline <script> in index.html: re-apply the cached typography CSS
+// variables from the `teslasync-font-*` localStorage keys BEFORE React mounts so
+// the pre-module paint and the React mount agree on font / scale / line-height /
+// tracking / heading weight. FontProvider keeps this in sync with the server-side
+// `font_*` settings once its hydration fetch resolves.
+try {
+  applyFontCSS(readStoredFontPrefs())
+} catch {
+  // Best-effort — FontProvider re-applies on mount if this fails.
 }
 
 if (import.meta.env.DEV && import.meta.env.VITE_PWA_DEV !== 'true' && 'serviceWorker' in navigator) {
@@ -89,49 +120,77 @@ queryClient.getQueryCache().subscribe((event) => {
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        {/* Phase-40 / Prompt 69: rebroadcast cross-tab queryInvalidate
-            messages into this tab's QueryClient. Mounted directly under
-            QueryClientProvider so useQueryClient() resolves. */}
-        <QueryBroadcastBridge />
-        {/* Phase-45 / Prompt 06: keep module-level formatter globals
-            (numberFormat locale + precision) in sync with the persisted
-            settings even on pages that never call useSettings() and after
-            cross-tab settings broadcasts. */}
-        <FormatterPrefsBridge />
+      {standaloneNativeConnect ? (
         <BrowserRouter>
-          {/* Phase-45 / Prompt 16: in-app unsaved-changes guard. Intercepts
-              <GuardedLink> / <GuardedNavLink> clicks and browser back/forward
-              navigation when any registered useNavigationGuard reports a
-              dirty form. Coexists with useDirtyForm's beforeunload listener
-              (tab close / reload / external links). MUST live inside
-              <BrowserRouter> so useNavigate / useLocation resolve. */}
-          <NavigationGuardProvider>
-            <ThemeProvider>
-              <SelectedVehicleProvider>
-                <ToastProvider>
-                  <App />
-                  <ReloadPrompt />
-                  {/* Phase-40 / Prompt 63: celebrate locked → unlocked transitions
-                      with a transient toast + confetti. Mounted alongside the
-                      standard toast stack so the SSE subscription is global. */}
-                  <AchievementUnlockListener />
-                </ToastProvider>
-              </SelectedVehicleProvider>
-            </ThemeProvider>
-          </NavigationGuardProvider>
+          <React.Suspense
+            fallback={<div className="flex min-h-dvh items-center justify-center"><Spinner /></div>}
+          >
+            <NativeConnectPage />
+          </React.Suspense>
         </BrowserRouter>
-      </QueryClientProvider>
+      ) : (
+        <QueryClientProvider client={queryClient}>
+          {/* Phase-40 / Prompt 69: rebroadcast cross-tab queryInvalidate
+              messages into this tab's QueryClient. Mounted directly under
+              QueryClientProvider so useQueryClient() resolves. */}
+          <QueryBroadcastBridge />
+          {/* Phase-45 / Prompt 06: keep module-level formatter globals
+              (numberFormat locale + precision) in sync with the persisted
+              settings even on pages that never call useSettings() and after
+              cross-tab settings broadcasts. */}
+          <FormatterPrefsBridge />
+          <BrowserRouter>
+            {/* Phase-45 / Prompt 16: in-app unsaved-changes guard. Intercepts
+                <GuardedLink> / <GuardedNavLink> clicks and browser back/forward
+                navigation when any registered useNavigationGuard reports a
+                dirty form. Coexists with useDirtyForm's beforeunload listener
+                (tab close / reload / external links). MUST live inside
+                <BrowserRouter> so useNavigate / useLocation resolve. */}
+            <NavigationGuardProvider>
+              <ThemeProvider>
+                <FontProvider>
+                  <SelectedVehicleProvider>
+                    <ToastProvider>
+                      <OperationalModeProvider>
+                        <TypographyAgentProvider>
+                          <App />
+                        </TypographyAgentProvider>
+                        <ReloadPrompt />
+                        {/* Phase-40 / Prompt 63: celebrate locked → unlocked transitions
+                            with a transient toast + confetti. Mounted alongside the
+                            standard toast stack so the SSE subscription is global. */}
+                        <AchievementUnlockListener />
+                      </OperationalModeProvider>
+                    </ToastProvider>
+                  </SelectedVehicleProvider>
+                </FontProvider>
+              </ThemeProvider>
+            </NavigationGuardProvider>
+          </BrowserRouter>
+        </QueryClientProvider>
+      )}
     </ErrorBoundary>
   </React.StrictMode>,
 )
+
+// The splash is an inline no-FOUC surface, not a network loading gate. Dismiss
+// it after React has had two animation frames to commit and paint the shell;
+// waiting for window.load would keep it visible behind slow fonts or images.
+window.requestAnimationFrame(() => {
+  window.requestAnimationFrame(() => {
+    const splash = document.getElementById('splash')
+    if (!splash) return
+    splash.classList.add('fade-out')
+    window.setTimeout(() => splash.remove(), 200)
+  })
+})
 
 // ── Web Vitals reporting (Phase 40 / Prompt 35, Phase 45 / Prompt 12) ──────
 // Lazy-loaded so it never blocks first paint. In production, ship metrics to
 // the backend (`POST /api/v1/web-vitals`) where they're aggregated as
 // Prometheus histograms. In dev we log to the console — production reporting
 // would be noisy from HMR reloads and unhelpful before the bundle is final.
-if (import.meta.env.PROD) {
+if (import.meta.env.PROD && !standaloneNativeConnect) {
   void import('./lib/webVitalsReporter')
     .then(({ startWebVitalsReporter }) => {
       startWebVitalsReporter()

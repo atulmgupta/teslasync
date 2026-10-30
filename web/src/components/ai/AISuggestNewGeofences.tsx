@@ -22,12 +22,13 @@
 //     (returns null) when ai_mode='off' or the per-feature toggle
 //     is off.
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AIFeatureCard } from '@/components/ai/AIFeatureCard'
 import { withAiFeature } from '@/components/ai/withAiFeature'
 import { Button } from '@/components/ui'
+import { Caption, Text } from '@/components/ui/Typography'
 import type { AiStreamEvent } from '@/hooks/useAiStream'
 import { useAiStream } from '@/hooks/useAiStream'
 
@@ -80,6 +81,63 @@ export interface AISuggestNewGeofencesProps {
   }) => void
 }
 
+/**
+ * parseGeofenceDraft narrows the untyped `tool_result.data` wire
+ * payload emitted by the draft_geofence tool
+ * (internal/ai/tools/suggest_new_geofences.go *geofenceDraftOutput)
+ * into the typed {@link GeofenceDraft} the panel renders. Anything we
+ * cannot positively prove from the wire shape — a missing envelope, a
+ * field of the wrong type, an absent status — yields `null` so a
+ * malformed provider response is ignored instead of rendering a
+ * half-populated proposal or dereferencing an undefined field.
+ *
+ * Exported for the unit test — production code reaches it only via the
+ * `tool_result` handler below.
+ */
+export function parseGeofenceDraft(data: unknown): GeofenceDraft | null {
+  if (typeof data !== 'object' || data === null) {
+    return null
+  }
+  const wrapper = data as {
+    draft?: {
+      location_id?: unknown
+      vehicle_id?: unknown
+      proposed_name?: unknown
+      radius_m?: unknown
+      centroid_lat?: unknown
+      centroid_lon?: unknown
+    }
+    status?: unknown
+    validation_error?: unknown
+  }
+  const inner = wrapper.draft
+  if (
+    !inner ||
+    typeof inner.location_id !== 'number' ||
+    typeof inner.vehicle_id !== 'number' ||
+    typeof inner.proposed_name !== 'string' ||
+    typeof inner.radius_m !== 'number' ||
+    typeof inner.centroid_lat !== 'number' ||
+    typeof inner.centroid_lon !== 'number' ||
+    typeof wrapper.status !== 'string'
+  ) {
+    return null
+  }
+  return {
+    location_id: inner.location_id,
+    vehicle_id: inner.vehicle_id,
+    proposed_name: inner.proposed_name,
+    radius_m: inner.radius_m,
+    centroid_lat: inner.centroid_lat,
+    centroid_lon: inner.centroid_lon,
+    status: wrapper.status as GeofenceDraft['status'],
+    validation_error:
+      typeof wrapper.validation_error === 'string'
+        ? wrapper.validation_error
+        : undefined,
+  }
+}
+
 function InnerSection({
   locationId,
   currentName,
@@ -87,6 +145,10 @@ function InnerSection({
 }: AISuggestNewGeofencesProps) {
   const { t } = useTranslation()
   const [draft, setDraft] = useState<GeofenceDraft | null>(null)
+  // Stable id so the proposal card can be an aria-labelledby group —
+  // screen readers announce the "Proposed geofence" region when it
+  // appears asynchronously after the stream resolves.
+  const proposalLabelId = useId()
 
   // The body carries the location_id the backend route expects.
   // Memoised so useAiStream's deps stay stable across rerenders.
@@ -99,47 +161,13 @@ function InnerSection({
     if (ev.type === 'tool_result' && ev.name === 'draft_geofence' && ev.ok) {
       // The dispatcher unwraps the tool envelope into the data
       // payload; the draft lives at data.draft per the Go tool's
-      // *geofenceDraftOutput shape.
-      const wrapper = ev.data as
-        | {
-            draft?: {
-              location_id?: unknown
-              vehicle_id?: unknown
-              proposed_name?: unknown
-              radius_m?: unknown
-              centroid_lat?: unknown
-              centroid_lon?: unknown
-            }
-            status?: unknown
-            validation_error?: unknown
-          }
-        | undefined
-      const inner = wrapper?.draft
-      if (
-        !inner ||
-        typeof inner.location_id !== 'number' ||
-        typeof inner.vehicle_id !== 'number' ||
-        typeof inner.proposed_name !== 'string' ||
-        typeof inner.radius_m !== 'number' ||
-        typeof inner.centroid_lat !== 'number' ||
-        typeof inner.centroid_lon !== 'number' ||
-        typeof wrapper?.status !== 'string'
-      ) {
-        return
+      // *geofenceDraftOutput shape. parseGeofenceDraft narrows the
+      // untyped wire payload defensively — a malformed frame yields
+      // null and is ignored rather than corrupting the panel.
+      const parsed = parseGeofenceDraft(ev.data)
+      if (parsed) {
+        setDraft(parsed)
       }
-      setDraft({
-        location_id: inner.location_id,
-        vehicle_id: inner.vehicle_id,
-        proposed_name: inner.proposed_name,
-        radius_m: inner.radius_m,
-        centroid_lat: inner.centroid_lat,
-        centroid_lon: inner.centroid_lon,
-        status: wrapper.status as GeofenceDraft['status'],
-        validation_error:
-          typeof wrapper.validation_error === 'string'
-            ? wrapper.validation_error
-            : undefined,
-      })
     }
   }, [])
 
@@ -147,14 +175,21 @@ function InnerSection({
     url: '/ai/geofences/draft',
     body,
     onEvent: handleEvent,
+    // AI-01: location scope is part of stream identity — switching
+    // the selected location aborts an in-flight draft and clears the
+    // stream's own completed output in addition to the local `draft`
+    // state cleared below.
+    scopeKey: locationId ?? null,
   })
 
   // Pull cancel out so the cleanup effect's deps stay narrow.
   const { cancel: cancelStream } = stream
 
-  // Cancel + reset on locationId change so a stale stream from a
-  // previously-selected location cannot bleed a proposal into the
-  // new scope.
+  // Reset the locally-captured draft on locationId change/unmount so a
+  // stale proposal from a previously-selected location cannot bleed
+  // into the new scope. The stream's own text/activity/usage reset is
+  // now handled by useAiStream's scopeKey above; cancelStream() here
+  // only covers unmount.
   useEffect(() => {
     return () => {
       cancelStream()
@@ -202,48 +237,54 @@ function InnerSection({
       buttonTestId="ai-feature-suggest-new-geofences-suggest"
     >
       {currentName && (
-        <p className="text-xs text-[var(--text-muted)]">
+        <Caption as="p" className="min-w-0 break-words">
           {t('geofences.aiSuggest.currentLabel', 'Current label')}:{' '}
-          <span className="text-[var(--text-secondary)]">{currentName}</span>
-        </p>
+          <Text color="secondary">{currentName}</Text>
+        </Caption>
       )}
       {draft && (
         <div
-          className="rounded-md border border-cyan-300/30 bg-cyan-300/5 p-3 text-sm"
+          className="min-w-0 rounded-shape-sm border border-[var(--border-default)] bg-[var(--surface-2)] p-3"
           data-testid="ai-feature-suggest-new-geofences-draft"
+          role="group"
+          aria-labelledby={proposalLabelId}
         >
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="text-xs uppercase tracking-wide text-cyan-300">
+          <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1 break-words">
+              <Caption
+                as="div"
+                id={proposalLabelId}
+              >
                 {t('geofences.aiSuggest.proposalLabel', 'Proposed geofence')}
-              </div>
-              <div className="font-medium text-[var(--text-primary)]">
-                {draft.proposed_name}
-              </div>
-              <div className="text-xs text-[var(--text-secondary)]">
+              </Caption>
+              <Text as="div" size="sm" weight="medium" color="primary">
+                {draft.proposed_name ||
+                  t('geofences.aiSuggest.unnamed', '(unnamed)')}
+              </Text>
+              <Text as="div" variant="bodySm">
                 {t('geofences.aiSuggest.radiusLabel', 'Radius')}:{' '}
-                <span className="text-[var(--text-secondary)]">
-                  {Math.round(draft.radius_m)} m
-                </span>
-              </div>
+                {Math.round(draft.radius_m)} m
+              </Text>
               {draft.validation_error && (
-                <div className="text-xs text-[var(--text-secondary)]">
+                <Text as="div" variant="bodySm">
                   {draft.validation_error}
-                </div>
+                </Text>
               )}
               {draft.status !== 'ok' && (
-                <div className="text-xs text-rose-300">
+                <Text as="div" variant="error">
                   {t(
                     'geofences.aiSuggest.rejectedLabel',
                     'Proposal rejected by validator',
                   )}
-                </div>
+                </Text>
               )}
             </div>
-            <div className="flex flex-shrink-0 flex-col gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-col gap-2">
               <Button
                 variant="outline"
                 size="sm"
+                wrapLabel
+                className="min-h-11 md:min-h-9"
                 disabled={draft.status !== 'ok'}
                 aria-disabled={draft.status !== 'ok' ? 'true' : 'false'}
                 onClick={handleApply}

@@ -1,52 +1,15 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Battery, Zap, Plug } from 'lucide-react';
-import { EmptyState } from '@/components/feedback';
+import { EmptyState, Skeleton } from '@/components/feedback';
+import { knownNumber } from '@/api/dataState';
 import { useVehicles, useVehicleState } from '@/api/hooks/useVehicles';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { useUnits } from '@/hooks/useUnits';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 import { WidgetShell } from './WidgetShell';
-import { WidgetFlowDiagram, type FlowNode, type FlowArrow } from './shared';
+import { WidgetBigNumber, WidgetStatGrid, WidgetFlowDiagram, type FlowNode, type FlowArrow } from './shared';
 import type { WidgetProps } from './types';
-
-/* ── Compact fallback (1-column / small) ────────────────────── */
-
-function CompactView({ power, chargerPower, isCharging, batteryLevel, t }: {
-  power: number;
-  chargerPower: number;
-  isCharging: boolean;
-  batteryLevel: number;
-  t: (key: string, fallback: string) => string;
-}) {
-  const isConsuming = power > 0.5;
-  const isRegen = power < -0.5;
-
-  return (
-    <div className="h-full flex flex-col items-center justify-center gap-2 py-2">
-      <div className="text-xl font-bold text-[var(--text-primary)]">{batteryLevel}%</div>
-      {isCharging && (
-        <div className="flex items-center gap-1 text-xs text-amber-400">
-          <Plug className="h-3 w-3" />
-          <span>{fmtNumber(chargerPower, 1)} kW</span>
-        </div>
-      )}
-      {isConsuming && (
-        <div className="flex items-center gap-1 text-xs text-cyan-400">
-          <Zap className="h-3 w-3" />
-          <span>{fmtNumber(power, 1)} kW</span>
-        </div>
-      )}
-      {isRegen && (
-        <div className="flex items-center gap-1 text-xs text-emerald-400">
-          <Battery className="h-3 w-3" />
-          <span>{fmtNumber(Math.abs(power), 1)} kW</span>
-        </div>
-      )}
-      {!isConsuming && !isRegen && !isCharging && (
-        <span className="text-xs text-[var(--text-muted)]">{t('widget.energyFlowAnimated.idle', 'Idle')}</span>
-      )}
-    </div>
-  );
-}
 
 /* ── Constants ── */
 
@@ -56,104 +19,144 @@ const AMBER = 'text-amber-400';
 
 /* ── Main widget ────────────────────────────────────────────── */
 
-export default function EnergyFlowAnimatedWidget({ vehicleId, size }: WidgetProps) {
+export default function EnergyFlowAnimatedWidget({ vehicleId, size, config }: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
-  const { data: stateData, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = useVehicleState(id, { refetchInterval: 5_000 });
+  const { formatPower } = useUnits();
+  const { data: vehicles, isLoading: vehiclesLoading, error: vehiclesError } = useVehicles();
+  const id = vehicleId ?? config?.vehicleId ?? vehicles?.[0]?.id ?? 0;
+  const query = useVehicleState(id, { refetchInterval: 5_000 });
+  const { data: stateData, isLoading, isFetching, isStale, isError, error, dataUpdatedAt, refetch } = query;
   const state = stateData?.state;
 
-  const power = state?.power ?? 0;
-  const chargerPower = state?.charger_power ?? 0;
-  const batteryLevel = state?.battery_level ?? 0;
-  const isCharging = state?.is_charging ?? false;
-  const isConsuming = power > 0.5;
-  const isRegen = power < -0.5;
-  const absPower = Math.abs(power);
+  const verified = stateData?.verifiedFields;
+  const power = verified && !verified.includes('power') ? null : knownNumber(state?.power);
+  const chargerPower = verified && !verified.includes('charger_power') ? null : knownNumber(state?.charger_power);
+  const batteryLevel = verified && !verified.includes('battery_level') ? null : knownNumber(state?.battery_level);
+  const isCharging = (!verified || verified.includes('is_charging')) && (state?.is_charging ?? false);
+  const isConsuming = power != null && power > 0;
+  const isRegen = power != null && power < 0;
+  const absPower = power == null ? null : Math.abs(power);
+  const loading = isLoading || (!id && vehiclesLoading);
+  const queryError = error ?? (!id ? vehiclesError : null);
+  const dataState = useDataState({
+    ...query,
+    data: state ?? (loading || queryError || isError ? undefined : null),
+    error: queryError,
+  }, {
+    provenance: stateData?.live ? 'live' : 'cached',
+    partial: !!state && (power == null || batteryLevel == null || (isCharging && chargerPower == null)),
+  });
 
   const isCompact = size.cols < 2;
+  const driveLabel = isConsuming
+    ? t('widget.consuming', 'Consuming')
+    : isRegen
+      ? t('widget.regenerating', 'Regenerating')
+      : power == null
+        ? t('hero.unknownStatus', 'Unknown')
+        : t('widget.standby', 'Standby');
+  const driveValue = formatPower(absPower);
+  // charger_power still uses kW; pack power is already canonical W.
+  const chargerValue = formatPower(chargerPower == null ? null : chargerPower * 1000);
 
-  const nodes = useMemo<FlowNode[]>(() => [
-    {
-      id: 'battery',
-      label: t('widget.energyFlowAnimated.battery', 'Battery'),
-      value: batteryLevel,
-      formattedValue: `${batteryLevel}%`,
-      icon: <Battery className="h-2.5 w-2.5" />,
-      position: 'left',
-    },
-    {
-      id: 'drive',
-      label: isConsuming
-        ? t('widget.energyFlowAnimated.drive', 'Drive')
-        : isRegen
-          ? t('widget.energyFlowAnimated.regen', 'Regen')
-          : t('widget.energyFlowAnimated.idle', 'Idle'),
-      value: absPower,
-      formattedValue: isConsuming || isRegen ? `${fmtNumber(absPower, 1)} kW` : '—',
-      icon: <Zap className="h-2.5 w-2.5" />,
-      position: 'right',
-    },
-    {
-      id: 'charger',
-      label: t('widget.energyFlowAnimated.charger', 'Charger'),
-      value: chargerPower,
-      formattedValue: isCharging ? `${fmtNumber(chargerPower, 0)} kW` : '—',
-      icon: <Plug className="h-2.5 w-2.5" />,
-      position: 'top',
-    },
-  ], [batteryLevel, absPower, chargerPower, isConsuming, isRegen, isCharging, t]);
+  const handleRefresh = useCallback(() => { void refetch(); }, [refetch]);
 
-  const arrows = useMemo<FlowArrow[]>(() => [
-    {
-      from: 'battery',
-      to: 'drive',
-      value: isConsuming ? absPower : 0,
-      active: isConsuming,
-      color: CYAN,
-    },
-    {
-      from: 'drive',
-      to: 'battery',
-      value: isRegen ? absPower : 0,
-      active: isRegen,
-      color: GREEN,
-    },
-    {
-      from: 'charger',
-      to: 'battery',
-      value: isCharging ? chargerPower : 0,
-      active: isCharging,
-      color: AMBER,
-    },
-  ], [absPower, chargerPower, isConsuming, isRegen, isCharging]);
+  const nodes = useMemo<FlowNode[]>(() => {
+    const result: FlowNode[] = [];
+    if (isCharging) {
+      result.push({
+        id: 'charger',
+        label: t('widget.wallConnector.title', 'Wall connector'),
+        value: chargerPower ?? 0,
+        formattedValue: '',
+        icon: <Plug className="h-2.5 w-2.5" />,
+        position: 'left',
+      });
+    }
+    result.push(
+      {
+        id: 'battery',
+        label: t('widget.energyFlowAnimated.battery', 'Battery'),
+        value: batteryLevel ?? 0,
+        formattedValue: batteryLevel == null ? '—' : `${fmtNumber(batteryLevel)}%`,
+        icon: <Battery className="h-2.5 w-2.5" />,
+        position: 'center',
+      },
+      {
+        id: 'drive',
+        label: driveLabel,
+        value: absPower ?? 0,
+        formattedValue: '',
+        icon: <Zap className="h-2.5 w-2.5" />,
+        position: 'right',
+      },
+    );
+    return result;
+  }, [batteryLevel, absPower, chargerPower, driveLabel, isCharging, t, fmtNumber]);
+
+  const arrows = useMemo<FlowArrow[]>(() => {
+    const result: FlowArrow[] = [
+      {
+        from: 'battery',
+        to: 'drive',
+        value: isConsuming ? absPower ?? 0 : 0,
+        active: isConsuming,
+        label: isConsuming ? driveValue : undefined,
+        color: CYAN,
+      },
+      {
+        from: 'drive',
+        to: 'battery',
+        value: isRegen ? absPower ?? 0 : 0,
+        active: isRegen,
+        label: isRegen ? driveValue : undefined,
+        color: GREEN,
+      },
+    ];
+    if (isCharging) {
+      result.push({
+        from: 'charger',
+        to: 'battery',
+        value: chargerPower ?? 0,
+        active: chargerPower != null && chargerPower > 0,
+        label: chargerPower != null && chargerPower > 0 ? chargerValue : undefined,
+        color: AMBER,
+      });
+    }
+    return result;
+  }, [absPower, chargerPower, isConsuming, isRegen, isCharging, driveValue, chargerValue]);
 
   return (
     <WidgetShell
-      title={t('widget.energyFlowAnimated.title', 'Energy Flow')}
+      title={t('widget.energyFlowAnimated.title', 'Energy flow')}
       icon={<Zap className="h-3.5 w-3.5 text-cyan-400" />}
-      loading={isLoading}
+      status={undefined}
+      loading={loading}
+      loadingContent={<Skeleton className="h-full min-h-16 rounded-shape-sm" />}
+      dataState={dataState}
       updatedAt={dataUpdatedAt}
+      refreshIntervalMs={5_000}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => refetch()}
-      noPadding
+      onRefresh={handleRefresh}
     >
       {state ? (
         isCompact ? (
-          <CompactView
-            power={power}
-            chargerPower={chargerPower}
-            isCharging={isCharging}
-            batteryLevel={batteryLevel}
-            t={t}
-          />
+          <div className="flex h-full min-w-0 flex-col gap-2">
+            <WidgetBigNumber value={batteryLevel == null ? null : `${fmtNumber(batteryLevel)}%`} align="center" />
+            <WidgetStatGrid compact stats={[
+              ...(isCharging ? [{ label: t('widget.energyFlowAnimated.charger', 'Charger'), value: chargerValue, icon: <Plug className="size-3.5" /> }] : []),
+              ...(!isCharging || isConsuming || isRegen ? [{ label: driveLabel, value: driveValue, icon: <Zap className="size-3.5" /> }] : []),
+            ]} />
+          </div>
         ) : (
-          <div className="h-full w-full px-2 pb-2">
+          <div className="mx-auto h-full min-h-0 w-full max-w-72 px-5 py-7 [&>svg]:overflow-visible [&_text]:fill-[var(--text-secondary)] [&_circle]:fill-[var(--surface-2)] [&_circle]:stroke-[var(--border-default)] motion-reduce:[&_.flow-active]:animate-none">
             <WidgetFlowDiagram
               nodes={nodes}
               arrows={arrows}
+              ariaLabel={`${t('widget.energyFlowAnimated.title', 'Energy flow')}: ${nodes.map((node) => `${node.label} ${node.formattedValue}`).join(', ')}`}
               emptyMessage={t('widget.energyFlowAnimated.noData', 'No energy data available')}
             />
           </div>

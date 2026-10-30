@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -135,6 +136,12 @@ type fakePipelineCall struct {
 	VehicleID int64
 }
 
+type panickingPipeline struct{}
+
+func (panickingPipeline) ProcessAtomics(context.Context, []codec.Atomic, int64) error {
+	panic("simulated pipeline panic")
+}
+
 func (f *fakePipeline) ProcessAtomics(_ context.Context, atomics []codec.Atomic, vehicleID int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -170,6 +177,12 @@ type fakeDLQ struct {
 	entries  []DLQEntry
 }
 
+type panickingDLQ struct{}
+
+func (panickingDLQ) Publish(context.Context, DLQEntry) error {
+	panic("simulated DLQ panic")
+}
+
 func (f *fakeDLQ) Publish(_ context.Context, entry DLQEntry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -196,9 +209,8 @@ func (f *fakeDLQ) Entries() []DLQEntry {
 func newTestSubscriber(t *testing.T, pipeline Pipeline, dlq DLQPublisher, resolver VINResolver) *PipelineSubscriber {
 	t.Helper()
 	cfg := PipelineSubscriberConfig{
-		TopicBase:       "telemetry",
-		MaxRedeliveries: 3,
-		TrackerCapacity: 16,
+		TopicBase:                   "telemetry",
+		AllowMissingSourceTimestamp: true,
 	}
 	cfg.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -207,7 +219,6 @@ func newTestSubscriber(t *testing.T, pipeline Pipeline, dlq DLQPublisher, resolv
 		client:     nil,
 		pipeline:   pipeline,
 		dlq:        dlq,
-		tracker:    NewRedeliveryTracker(cfg.TrackerCapacity),
 		resolveVIN: resolver,
 		cfg:        cfg,
 		logger:     zerolog.New(zerolog.NewTestWriter(t)),
@@ -218,6 +229,44 @@ func newTestSubscriber(t *testing.T, pipeline Pipeline, dlq DLQPublisher, resolv
 
 func staticResolver(id int64) VINResolver {
 	return func(_ context.Context, _ string) (int64, error) { return id, nil }
+}
+
+type usageRecorderFunc func(context.Context, string, time.Time, []byte) error
+
+func (f usageRecorderFunc) RecordSignal(ctx context.Context, topic string, at time.Time, payload []byte) error {
+	return f(ctx, topic, at, payload)
+}
+
+func TestPipelineSubscriberUsageEvidenceFailureNeverChangesACK(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		record usageRecorderFunc
+	}{
+		{"error", func(_ context.Context, _ string, _ time.Time, _ []byte) error { return errors.New("db unavailable") }},
+		{"panic", func(_ context.Context, _ string, _ time.Time, _ []byte) error { panic("recorder failure") }},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			pipe := &fakePipeline{}
+			sub := newTestSubscriber(t, pipe, &fakeDLQ{}, staticResolver(42))
+			var recorded, acked int
+			sub.cfg.UsageRecorder = usageRecorderFunc(func(ctx context.Context, topic string, at time.Time, payload []byte) error {
+				recorded++
+				if topic != "telemetry/5YJ3E1EA1LF000001/v/Soc" || at.IsZero() || len(payload) == 0 {
+					t.Error("incorrect source emission evidence")
+				}
+				return scenario.record(ctx, topic, at, payload)
+			})
+			sub.handlePayload(context.Background(), mqttPayload{
+				Topic:      "telemetry/5YJ3E1EA1LF000001/v/Soc",
+				Payload:    []byte(`{"value":75.5,"ts":"2026-08-22T10:00:00Z"}`),
+				ReceivedAt: time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC),
+				Ack:        func() { acked++ },
+			})
+			if recorded != 1 || acked != 1 || len(pipe.Calls()) != 1 {
+				t.Fatalf("recorder=%d ack=%d pipeline=%d; usage failure must not change ingest", recorded, acked, len(pipe.Calls()))
+			}
+		})
+	}
 }
 
 // TestPipelineSubscriber_ValidPayload_DelegatesToPipeline asserts that a
@@ -231,18 +280,21 @@ func TestPipelineSubscriber_ValidPayload_DelegatesToPipeline(t *testing.T) {
 
 	var ackCalls atomic.Int32
 	body := []byte("75.5") // Soc is a float field; "75.5" is valid JSON for it.
+	receivedAt := time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC)
 
 	sub.handlePayload(context.Background(), mqttPayload{
-		Topic:     "telemetry/5YJ3E1EA1LF000001/v/Soc",
-		Payload:   body,
-		MessageID: 42,
-		Ack:       func() { ackCalls.Add(1) },
+		Topic:      "telemetry/5YJ3E1EA1LF000001/v/Soc",
+		Payload:    body,
+		MessageID:  42,
+		ReceivedAt: receivedAt,
+		Ack:        func() { ackCalls.Add(1) },
 	})
 
 	calls := pipe.Calls()
 	if len(calls) != 1 {
 		t.Fatalf("Pipeline.ProcessAtomics called %d times, want 1", len(calls))
 	}
+
 	if got := len(calls[0].Atomics); got != 1 {
 		t.Fatalf("atomics len = %d, want 1", got)
 	}
@@ -252,6 +304,16 @@ func TestPipelineSubscriber_ValidPayload_DelegatesToPipeline(t *testing.T) {
 	if got := calls[0].Atomics[0].Field; got != "Soc" {
 		t.Errorf("atomic field = %q, want %q", got, "Soc")
 	}
+	atom := calls[0].Atomics[0]
+	if atom.IngestOrigin != codec.IngestOriginFleetTelemetryMQTT {
+		t.Errorf("ingest origin = %q, want fleet_telemetry_mqtt", atom.IngestOrigin)
+	}
+	if atom.ReceivedAt == nil || !atom.ReceivedAt.Equal(receivedAt) {
+		t.Errorf("received_at = %v, want subscriber boundary %v", atom.ReceivedAt, receivedAt)
+	}
+	if atom.SourceEmittedAt != nil {
+		t.Errorf("bare MQTT SourceEmittedAt = %v, want nil", atom.SourceEmittedAt)
+	}
 	if got := ackCalls.Load(); got != 1 {
 		t.Errorf("ack called %d times, want 1", got)
 	}
@@ -260,141 +322,241 @@ func TestPipelineSubscriber_ValidPayload_DelegatesToPipeline(t *testing.T) {
 	}
 }
 
-// TestPipelineSubscriber_TransientCodecError_NoAck_IncrementsRedeliveries
-// asserts that a malformed JSON body for a known field (causing
-// codec.DecodeJSONField to wrap codec.ErrPayloadDrop) does NOT ack and the
-// tracker count grows with each redelivery while the count stays below
-// MaxRedeliveries.
-func TestPipelineSubscriber_TransientCodecError_NoAck_IncrementsRedeliveries(t *testing.T) {
+func TestPipelineSubscriber_WeekOldEnvelopeRetainsSourceTimeEvidence(t *testing.T) {
+	pipe := &fakePipeline{}
+	sub := newTestSubscriber(t, pipe, &fakeDLQ{}, staticResolver(42))
+	receivedAt := time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC)
+	sourceAt := time.Date(2026, 8, 22, 10, 0, 0, 0, time.UTC)
+
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:      "telemetry/5YJ3E1EA1LF000001/v/Soc",
+		Payload:    []byte(`{"value":75.5,"ts":"2026-08-22T10:00:00Z"}`),
+		ReceivedAt: receivedAt,
+		Ack:        func() {},
+	})
+
+	calls := pipe.Calls()
+	if len(calls) != 1 || len(calls[0].Atomics) != 1 {
+		t.Fatalf("pipeline calls = %#v, want one atomic", calls)
+	}
+	atom := calls[0].Atomics[0]
+	if !atom.EmittedAt.Equal(sourceAt) {
+		t.Errorf("EmittedAt = %v, want replay source %v", atom.EmittedAt, sourceAt)
+	}
+	if atom.SourceEmittedAt == nil || !atom.SourceEmittedAt.Equal(sourceAt) {
+		t.Errorf("SourceEmittedAt = %v, want replay source %v", atom.SourceEmittedAt, sourceAt)
+	}
+	if atom.ReceivedAt == nil || !atom.ReceivedAt.Equal(receivedAt) {
+		t.Errorf("ReceivedAt = %v, want subscriber receipt %v", atom.ReceivedAt, receivedAt)
+	}
+}
+
+func TestPipelineSubscriber_MissingSourceTimestampIsQuarantined(t *testing.T) {
+	pipe := &fakePipeline{}
+	dlq := &fakeDLQ{}
+	sub := newTestSubscriber(t, pipe, dlq, staticResolver(42))
+	sub.cfg.AllowMissingSourceTimestamp = false
+
+	var ackCalls atomic.Int32
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:      "telemetry/5YJ3E1EA1LF000001/v/Soc",
+		Payload:    []byte("75.5"),
+		ReceivedAt: time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC),
+		Ack:        func() { ackCalls.Add(1) },
+	})
+
+	if got := len(pipe.Calls()); got != 0 {
+		t.Fatalf("Pipeline.ProcessAtomics calls = %d, want 0", got)
+	}
+	entries := dlq.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("DLQ entries = %d, want 1", len(entries))
+	}
+	if got := entries[0].Reason; !strings.Contains(got, errSourceTimestampMissing.Error()) {
+		t.Errorf("DLQ reason = %q, want source timestamp failure", got)
+	}
+	if got := ackCalls.Load(); got != 1 {
+		t.Errorf("ack called %d times, want 1", got)
+	}
+}
+
+func TestPipelineSubscriber_FutureSourceTimestampIsQuarantined(t *testing.T) {
+	pipe := &fakePipeline{}
+	dlq := &fakeDLQ{}
+	sub := newTestSubscriber(t, pipe, dlq, staticResolver(42))
+	receivedAt := time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC)
+	future := receivedAt.Add(10 * time.Minute)
+
+	var ackCalls atomic.Int32
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:      "telemetry/5YJ3E1EA1LF000001/v/Soc",
+		Payload:    []byte(`{"value":75.5,"ts":"` + future.Format(time.RFC3339Nano) + `"}`),
+		ReceivedAt: receivedAt,
+		Ack:        func() { ackCalls.Add(1) },
+	})
+
+	if got := len(pipe.Calls()); got != 0 {
+		t.Fatalf("Pipeline.ProcessAtomics calls = %d, want 0", got)
+	}
+	entries := dlq.Entries()
+	if len(entries) != 1 || !strings.Contains(entries[0].Reason, codec.ErrSourceTimestampInvalid.Error()) {
+		t.Fatalf("DLQ entries = %#v, want invalid source timestamp quarantine", entries)
+	}
+	if got := ackCalls.Load(); got != 1 {
+		t.Errorf("ack called %d times, want 1", got)
+	}
+}
+
+// TestPipelineSubscriber_CodecError_ImmediateDLQAndAck pins the terminal
+// poison-payload contract. MQTT 3.1.1 cannot NACK a live QoS 1 delivery, so a
+// malformed payload must be quarantined and acknowledged on its first pass.
+func TestPipelineSubscriber_CodecError_ImmediateDLQAndAck(t *testing.T) {
 	pipe := &fakePipeline{}
 	dlq := &fakeDLQ{}
 	sub := newTestSubscriber(t, pipe, dlq, staticResolver(7))
 
 	var ackCalls atomic.Int32
-	deliver := func() {
-		sub.handlePayload(context.Background(), mqttPayload{
-			Topic:     "telemetry/5YJ3E1EA1LF000007/v/Soc",
-			Payload:   []byte("garbage"), // not valid JSON for Soc (a float)
-			MessageID: 1234,
-			Ack:       func() { ackCalls.Add(1) },
-		})
-	}
-
-	deliver()
-	if got := sub.tracker.Len(); got != 1 {
-		t.Fatalf("tracker.Len() = %d after first redeliver, want 1", got)
-	}
-	deliver()
-	if got := sub.tracker.Len(); got != 1 {
-		t.Fatalf("tracker.Len() = %d after second redeliver (same MessageID), want 1", got)
-	}
-
-	if got := ackCalls.Load(); got != 0 {
-		t.Errorf("ack called %d times during transient redeliveries, want 0", got)
-	}
-	if got := len(dlq.Entries()); got != 0 {
-		t.Errorf("DLQ entries = %d, want 0 (below MaxRedeliveries)", got)
-	}
-	if got := len(pipe.Calls()); got != 0 {
-		t.Errorf("ProcessAtomics called %d times for codec drop, want 0", got)
-	}
-}
-
-// TestPipelineSubscriber_PoisonPill_ReachesMaxRedeliveries_DLQAndAck asserts
-// that once the redelivery counter reaches MaxRedeliveries the payload is
-// published to the DLQ and acked.
-func TestPipelineSubscriber_PoisonPill_ReachesMaxRedeliveries_DLQAndAck(t *testing.T) {
-	pipe := &fakePipeline{}
-	dlq := &fakeDLQ{}
-	sub := newTestSubscriber(t, pipe, dlq, staticResolver(13))
-	// MaxRedeliveries = 3 from newTestSubscriber.
-
-	var ackCalls atomic.Int32
-	deliver := func() {
-		sub.handlePayload(context.Background(), mqttPayload{
-			Topic:     "telemetry/5YJ3E1EA1LF000013/v/Soc",
-			Payload:   []byte("garbage"),
-			MessageID: 9999,
-			Ack:       func() { ackCalls.Add(1) },
-		})
-	}
-
-	deliver() // count=1, no ack
-	deliver() // count=2, no ack
-	if got := ackCalls.Load(); got != 0 {
-		t.Fatalf("ack called %d times before MaxRedeliveries, want 0", got)
-	}
-	deliver() // count=3 == MaxRedeliveries, DLQ + ack
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:     "telemetry/5YJ3E1EA1LF000007/v/Soc",
+		Payload:   []byte("garbage"),
+		MessageID: 1234,
+		Ack:       func() { ackCalls.Add(1) },
+	})
 
 	entries := dlq.Entries()
 	if len(entries) != 1 {
 		t.Fatalf("DLQ entries = %d, want 1", len(entries))
 	}
-	if entries[0].VehicleID != 13 {
-		t.Errorf("DLQ VehicleID = %d, want 13", entries[0].VehicleID)
+	if entries[0].VehicleID != 7 {
+		t.Errorf("DLQ VehicleID = %d, want 7", entries[0].VehicleID)
 	}
-	if entries[0].Redeliveries != 3 {
-		t.Errorf("DLQ Redeliveries = %d, want 3", entries[0].Redeliveries)
+	if entries[0].Redeliveries != 0 {
+		t.Errorf("DLQ Redeliveries = %d, want 0 for immediate quarantine", entries[0].Redeliveries)
 	}
-	if entries[0].Topic != "telemetry/5YJ3E1EA1LF000013/v/Soc" {
+	if entries[0].Topic != "telemetry/5YJ3E1EA1LF000007/v/Soc" {
 		t.Errorf("DLQ Topic = %q", entries[0].Topic)
 	}
 	if !bytesEq(entries[0].Payload, []byte("garbage")) {
 		t.Errorf("DLQ Payload mismatch: %v", entries[0].Payload)
 	}
 	if got := ackCalls.Load(); got != 1 {
-		t.Errorf("ack called %d times at MaxRedeliveries, want 1", got)
+		t.Errorf("ack called %d times for codec drop, want 1", got)
 	}
-
-	// Tracker forgets the entry once DLQ succeeds, so a subsequent unrelated
-	// message reusing MessageID=9999 starts at count=1.
-	if got := sub.tracker.Len(); got != 0 {
-		t.Errorf("tracker.Len() = %d after DLQ ack, want 0", got)
+	if got := len(pipe.Calls()); got != 0 {
+		t.Errorf("ProcessAtomics called %d times for codec drop, want 0", got)
 	}
 }
 
-// TestPipelineSubscriber_PoisonPill_DLQPublishFails_NoAck asserts that a DLQ
-// publish failure does NOT ack the message — leaving it for the broker to
-// redeliver and retry the DLQ write on the next pass.
-func TestPipelineSubscriber_PoisonPill_DLQPublishFails_NoAck(t *testing.T) {
+// TestPipelineSubscriber_CodecError_DLQPublishFails_StillAcks asserts that a
+// broken quarantine sink cannot consume a broker in-flight slot forever.
+func TestPipelineSubscriber_CodecError_DLQPublishFails_StillAcks(t *testing.T) {
 	pipe := &fakePipeline{}
 	dlq := &fakeDLQ{failNext: []error{errors.New("broker timeout")}}
 	sub := newTestSubscriber(t, pipe, dlq, staticResolver(99))
 
 	var ackCalls atomic.Int32
-	deliver := func() {
-		sub.handlePayload(context.Background(), mqttPayload{
-			Topic:     "telemetry/5YJ3E1EA1LF000099/v/Soc",
-			Payload:   []byte("xx"),
-			MessageID: 55,
-			Ack:       func() { ackCalls.Add(1) },
-		})
-	}
-	deliver() // 1
-	deliver() // 2
-	deliver() // 3 (== MaxRedeliveries) → DLQ.Publish fails
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:     "telemetry/5YJ3E1EA1LF000099/v/Soc",
+		Payload:   []byte("xx"),
+		MessageID: 55,
+		Ack:       func() { ackCalls.Add(1) },
+	})
 
 	if got := len(dlq.Entries()); got != 1 {
 		t.Fatalf("DLQ Publish attempts = %d, want 1", got)
 	}
-	if got := ackCalls.Load(); got != 0 {
-		t.Errorf("ack called %d times after DLQ publish failure, want 0", got)
-	}
-	// Tracker still holds the entry because the DLQ write failed — the
-	// next redelivery will retry the DLQ write.
-	if got := sub.tracker.Len(); got != 1 {
-		t.Errorf("tracker.Len() = %d after DLQ failure, want 1", got)
+	if got := ackCalls.Load(); got != 1 {
+		t.Errorf("ack called %d times after DLQ publish failure, want 1", got)
 	}
 }
 
-// TestPipelineSubscriber_NonPayloadDropError_NoAck_NoDLQ asserts that a
-// non-ErrPayloadDrop pipeline error (e.g. context.Canceled per ADR-004 #8)
-// does NOT ack and does NOT enter the DLQ flow — it is reserved for
-// shutdown / non-retriable infra failures. The codec decode succeeds (so we
-// reach ProcessAtomics) and the queued ProcessAtomics error drives the
-// classification.
-func TestPipelineSubscriber_NonPayloadDropError_NoAck_NoDLQ(t *testing.T) {
+// TestPipelineSubscriber_CodecBurst_AcksEntireBrokerWindow reproduces the
+// production EMQX failure signature: 32 malformed QoS 1 messages used to fill
+// the default receive window (inflight=32/32) and stop all subsequent
+// delivery. Every terminal poison payload must now release its slot.
+func TestPipelineSubscriber_CodecBurst_AcksEntireBrokerWindow(t *testing.T) {
+	pipe := &fakePipeline{}
+	dlq := &fakeDLQ{}
+	sub := newTestSubscriber(t, pipe, dlq, staticResolver(7))
+
+	var ackCalls atomic.Int32
+	const brokerReceiveMaximum = 32
+	for i := 0; i < brokerReceiveMaximum; i++ {
+		sub.handlePayload(context.Background(), mqttPayload{
+			Topic:     "telemetry/V7/v/Soc",
+			Payload:   []byte("garbage"),
+			MessageID: uint16(i + 1),
+			Ack:       func() { ackCalls.Add(1) },
+		})
+	}
+
+	if got := ackCalls.Load(); got != brokerReceiveMaximum {
+		t.Errorf("ack calls = %d, want %d", got, brokerReceiveMaximum)
+	}
+	if got := len(dlq.Entries()); got != brokerReceiveMaximum {
+		t.Errorf("DLQ entries = %d, want %d", got, brokerReceiveMaximum)
+	}
+}
+
+func TestPipelineSubscriber_Panic_AcksMessage(t *testing.T) {
+	sub := newTestSubscriber(t, panickingPipeline{}, &fakeDLQ{}, staticResolver(7))
+	msg := &fakePahoMessage{
+		topic:     "telemetry/V7/v/Soc",
+		payload:   []byte("75.5"),
+		messageID: 1,
+		qos:       1,
+	}
+
+	sub.onPipelineMessage(nil, msg)
+
+	if got := msg.acked.Load(); got != 1 {
+		t.Errorf("ack calls after recovered panic = %d, want 1", got)
+	}
+}
+
+func TestPipelineSubscriber_DLQPanic_AcksExactlyOnce(t *testing.T) {
+	sub := newTestSubscriber(t, &fakePipeline{}, panickingDLQ{}, staticResolver(7))
+	msg := &fakePahoMessage{
+		topic:     "telemetry/V7/v/Soc",
+		payload:   []byte("garbage"),
+		messageID: 1,
+		qos:       1,
+	}
+
+	sub.onPipelineMessage(nil, msg)
+
+	if got := msg.acked.Load(); got != 1 {
+		t.Errorf("ack calls after recovered DLQ panic = %d, want 1", got)
+	}
+}
+
+// TestPipelineSubscriber_ShutdownCancellation_NoAck_NoDLQ asserts that a
+// cancellation caused by PipelineSubscriber.Stop preserves the broker-side
+// QoS 1 message for the next connection.
+func TestPipelineSubscriber_ShutdownCancellation_NoAck_NoDLQ(t *testing.T) {
 	pipe := &fakePipeline{errs: []error{context.Canceled}}
+	dlq := &fakeDLQ{}
+	sub := newTestSubscriber(t, pipe, dlq, staticResolver(1))
+	sub.cancel()
+
+	var ackCalls atomic.Int32
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:     "telemetry/V1/v/Soc",
+		Payload:   []byte("0.5"),
+		MessageID: 1,
+		Ack:       func() { ackCalls.Add(1) },
+	})
+
+	if got := ackCalls.Load(); got != 0 {
+		t.Errorf("ack called %d times for shutdown cancellation, want 0", got)
+	}
+	if got := len(dlq.Entries()); got != 0 {
+		t.Errorf("DLQ entries = %d for shutdown cancellation, want 0", got)
+	}
+}
+
+func TestPipelineSubscriber_DeadlineOutsideShutdown_DLQAndAck(t *testing.T) {
+	pipe := &fakePipeline{errs: []error{context.DeadlineExceeded}}
 	dlq := &fakeDLQ{}
 	sub := newTestSubscriber(t, pipe, dlq, staticResolver(1))
 
@@ -406,21 +568,17 @@ func TestPipelineSubscriber_NonPayloadDropError_NoAck_NoDLQ(t *testing.T) {
 		Ack:       func() { ackCalls.Add(1) },
 	})
 
-	if got := ackCalls.Load(); got != 0 {
-		t.Errorf("ack called %d times for non-ErrPayloadDrop error, want 0", got)
+	if got := ackCalls.Load(); got != 1 {
+		t.Errorf("ack called %d times for non-shutdown deadline, want 1", got)
 	}
-	if got := len(dlq.Entries()); got != 0 {
-		t.Errorf("DLQ entries = %d for non-ErrPayloadDrop error, want 0", got)
-	}
-	if got := sub.tracker.Len(); got != 0 {
-		t.Errorf("tracker.Len() = %d for non-ErrPayloadDrop error, want 0", got)
+	if got := len(dlq.Entries()); got != 1 {
+		t.Errorf("DLQ entries = %d for non-shutdown deadline, want 1", got)
 	}
 }
 
-// TestPipelineSubscriber_GenericError_NoAck_NoDLQ asserts the same for an
-// arbitrary non-codec error returned from ProcessAtomics (e.g. unrecoverable
-// infra failure).
-func TestPipelineSubscriber_GenericError_NoAck_NoDLQ(t *testing.T) {
+// TestPipelineSubscriber_GenericError_DLQAndAck asserts that an unexpected
+// non-codec error cannot pin the broker receive window.
+func TestPipelineSubscriber_GenericError_DLQAndAck(t *testing.T) {
 	pipe := &fakePipeline{errs: []error{errors.New("totally unexpected")}}
 	dlq := &fakeDLQ{}
 	sub := newTestSubscriber(t, pipe, dlq, staticResolver(1))
@@ -433,54 +591,11 @@ func TestPipelineSubscriber_GenericError_NoAck_NoDLQ(t *testing.T) {
 		Ack:       func() { ackCalls.Add(1) },
 	})
 
-	if got := ackCalls.Load(); got != 0 {
-		t.Errorf("ack called %d times for non-codec generic error, want 0", got)
-	}
-	if got := len(dlq.Entries()); got != 0 {
-		t.Errorf("DLQ entries = %d for generic error, want 0", got)
-	}
-}
-
-// TestPipelineSubscriber_SuccessAfterRetry_ForgetsTracker exercises the
-// happy-path-after-retry scenario: the first delivery fails with codec drop
-// (malformed body), the second succeeds (replayed body is well-formed), and
-// the tracker entry for that MessageID is forgotten.
-func TestPipelineSubscriber_SuccessAfterRetry_ForgetsTracker(t *testing.T) {
-	pipe := &fakePipeline{}
-	dlq := &fakeDLQ{}
-	sub := newTestSubscriber(t, pipe, dlq, staticResolver(7))
-
-	var ackCalls atomic.Int32
-	bodies := [][]byte{[]byte("garbage"), []byte("12.5")}
-	cursor := 0
-	deliver := func() {
-		body := bodies[cursor]
-		cursor++
-		sub.handlePayload(context.Background(), mqttPayload{
-			Topic:     "telemetry/V7/v/Soc",
-			Payload:   body,
-			MessageID: 77,
-			Ack:       func() { ackCalls.Add(1) },
-		})
-	}
-
-	deliver() // 1st delivery → codec drop, no ack, tracker count = 1
-	if got := sub.tracker.Len(); got != 1 {
-		t.Fatalf("tracker.Len() after first redeliver = %d, want 1", got)
-	}
-	if got := ackCalls.Load(); got != 0 {
-		t.Fatalf("ack called %d times after first redeliver, want 0", got)
-	}
-
-	deliver() // 2nd delivery → success, ack, tracker forgotten
 	if got := ackCalls.Load(); got != 1 {
-		t.Errorf("ack called %d times after success-after-retry, want 1", got)
+		t.Errorf("ack called %d times for non-codec generic error, want 1", got)
 	}
-	if got := sub.tracker.Len(); got != 0 {
-		t.Errorf("tracker.Len() after success-after-retry = %d, want 0", got)
-	}
-	if got := len(dlq.Entries()); got != 0 {
-		t.Errorf("DLQ entries after success-after-retry = %d, want 0", got)
+	if got := len(dlq.Entries()); got != 1 {
+		t.Errorf("DLQ entries = %d for generic error, want 1", got)
 	}
 }
 
@@ -512,10 +627,10 @@ func TestPipelineSubscriber_VINNotFound_AckAndDrop_NoDLQ(t *testing.T) {
 	}
 }
 
-// TestPipelineSubscriber_VINResolverInfraError_NoAck asserts that a transient
-// VIN resolver failure (not ErrUnknownVIN) does NOT ack — the broker will
-// redeliver and the next attempt may succeed once the resolver recovers.
-func TestPipelineSubscriber_VINResolverInfraError_NoAck(t *testing.T) {
+// TestPipelineSubscriber_VINResolverInfraError_DLQAndAck asserts that a
+// resolver outage is quarantined rather than permanently consuming an
+// in-flight slot.
+func TestPipelineSubscriber_VINResolverInfraError_DLQAndAck(t *testing.T) {
 	pipe := &fakePipeline{}
 	dlq := &fakeDLQ{}
 	resolver := func(_ context.Context, _ string) (int64, error) {
@@ -531,14 +646,39 @@ func TestPipelineSubscriber_VINResolverInfraError_NoAck(t *testing.T) {
 		Ack:       func() { ackCalls.Add(1) },
 	})
 
-	if got := ackCalls.Load(); got != 0 {
-		t.Errorf("ack called %d times for resolver infra error, want 0", got)
+	if got := ackCalls.Load(); got != 1 {
+		t.Errorf("ack called %d times for resolver infra error, want 1", got)
 	}
 	if got := len(pipe.Calls()); got != 0 {
 		t.Errorf("Pipeline.ProcessAtomics called %d times for resolver infra error, want 0", got)
 	}
+	if got := len(dlq.Entries()); got != 1 {
+		t.Errorf("DLQ entries for resolver infra error = %d, want 1", got)
+	}
+}
+
+func TestPipelineSubscriber_VINResolverCancellationDuringShutdown_NoAck(t *testing.T) {
+	pipe := &fakePipeline{}
+	dlq := &fakeDLQ{}
+	resolver := func(_ context.Context, _ string) (int64, error) {
+		return 0, context.Canceled
+	}
+	sub := newTestSubscriber(t, pipe, dlq, resolver)
+	sub.cancel()
+
+	var ackCalls atomic.Int32
+	sub.handlePayload(context.Background(), mqttPayload{
+		Topic:     "telemetry/V42/v/Soc",
+		Payload:   []byte("0.5"),
+		MessageID: 22,
+		Ack:       func() { ackCalls.Add(1) },
+	})
+
+	if got := ackCalls.Load(); got != 0 {
+		t.Errorf("ack called %d times for resolver cancellation during shutdown, want 0", got)
+	}
 	if got := len(dlq.Entries()); got != 0 {
-		t.Errorf("DLQ entries for resolver infra error = %d, want 0", got)
+		t.Errorf("DLQ entries for resolver cancellation during shutdown = %d, want 0", got)
 	}
 }
 
@@ -607,9 +747,6 @@ func TestPipelineSubscriber_UnknownField_AckAndDropSilently(t *testing.T) {
 	if got := len(dlq.Entries()); got != 0 {
 		t.Errorf("DLQ entries for unknown field = %d, want 0", got)
 	}
-	if got := sub.tracker.Len(); got != 0 {
-		t.Errorf("tracker.Len() for unknown field = %d, want 0", got)
-	}
 }
 
 // TestPipelineSubscriber_NullBody_AckAndDropSilently asserts that a null
@@ -635,67 +772,6 @@ func TestPipelineSubscriber_NullBody_AckAndDropSilently(t *testing.T) {
 	}
 	if got := len(dlq.Entries()); got != 0 {
 		t.Errorf("DLQ entries for null body = %d, want 0", got)
-	}
-}
-
-// TestRedeliveryTracker_BoundedLRU asserts the tracker evicts the oldest
-// entry when capacity is exceeded.
-func TestRedeliveryTracker_BoundedLRU(t *testing.T) {
-	tr := NewRedeliveryTracker(3)
-
-	if got := tr.Increment(1); got != 1 {
-		t.Errorf("Increment(1) = %d, want 1", got)
-	}
-	if got := tr.Increment(2); got != 1 {
-		t.Errorf("Increment(2) = %d, want 1", got)
-	}
-	if got := tr.Increment(1); got != 2 {
-		t.Errorf("second Increment(1) = %d, want 2", got)
-	}
-	if got := tr.Increment(3); got != 1 {
-		t.Errorf("Increment(3) = %d, want 1", got)
-	}
-	// Tracker holds {2, 1, 3} (1 most-recently-touched). Adding a 4th evicts
-	// the least-recently-touched, which is 2.
-	if got := tr.Increment(4); got != 1 {
-		t.Errorf("Increment(4) = %d, want 1", got)
-	}
-	if got := tr.Len(); got != 3 {
-		t.Errorf("tracker.Len() = %d, want 3", got)
-	}
-	// MessageID 2 was evicted, so a fresh Increment(2) starts at 1 again.
-	if got := tr.Increment(2); got != 1 {
-		t.Errorf("post-eviction Increment(2) = %d, want 1", got)
-	}
-}
-
-func TestRedeliveryTracker_Forget(t *testing.T) {
-	tr := NewRedeliveryTracker(4)
-	tr.Increment(7)
-	tr.Increment(7)
-	if got := tr.Len(); got != 1 {
-		t.Fatalf("tracker.Len() = %d before Forget, want 1", got)
-	}
-	tr.Forget(7)
-	if got := tr.Len(); got != 0 {
-		t.Errorf("tracker.Len() = %d after Forget, want 0", got)
-	}
-	if got := tr.Increment(7); got != 1 {
-		t.Errorf("post-Forget Increment(7) = %d, want 1", got)
-	}
-}
-
-func TestRedeliveryTracker_Reset(t *testing.T) {
-	tr := NewRedeliveryTracker(4)
-	tr.Increment(1)
-	tr.Increment(2)
-	tr.Increment(3)
-	tr.Reset()
-	if got := tr.Len(); got != 0 {
-		t.Errorf("tracker.Len() = %d after Reset, want 0", got)
-	}
-	if got := tr.Increment(1); got != 1 {
-		t.Errorf("post-Reset Increment(1) = %d, want 1", got)
 	}
 }
 
@@ -778,14 +854,35 @@ func TestNewPipelineSubscriber_DefaultsApplied(t *testing.T) {
 		PipelineSubscriberConfig{TopicBase: "x"},
 		zerolog.Nop(),
 	)
-	if sub.cfg.MaxRedeliveries != 5 {
-		t.Errorf("MaxRedeliveries default = %d, want 5", sub.cfg.MaxRedeliveries)
-	}
-	if sub.cfg.TrackerCapacity != 4096 {
-		t.Errorf("TrackerCapacity default = %d, want 4096", sub.cfg.TrackerCapacity)
-	}
 	if sub.cfg.SubscribeQoS != 1 {
 		t.Errorf("SubscribeQoS default = %d, want 1", sub.cfg.SubscribeQoS)
+	}
+	if sub.cfg.SubscriptionRetryInterval != 5*time.Second {
+		t.Errorf("SubscriptionRetryInterval default = %s, want 5s", sub.cfg.SubscriptionRetryInterval)
+	}
+	if sub.cfg.SubscriptionReconcileInterval != 30*time.Second {
+		t.Errorf("SubscriptionReconcileInterval default = %s, want 30s", sub.cfg.SubscriptionReconcileInterval)
+	}
+	if sub.cfg.LivenessFailureAfter != 90*time.Second {
+		t.Errorf("LivenessFailureAfter default = %s, want 90s", sub.cfg.LivenessFailureAfter)
+	}
+	if sub.cfg.BatchWindow != 100*time.Millisecond {
+		t.Errorf("BatchWindow default = %s, want 100ms", sub.cfg.BatchWindow)
+	}
+	if sub.cfg.BatchMaxMessages != 256 {
+		t.Errorf("BatchMaxMessages default = %d, want 256", sub.cfg.BatchMaxMessages)
+	}
+	if sub.cfg.PersistenceConcurrency != 2 {
+		t.Errorf("PersistenceConcurrency default = %d, want 2", sub.cfg.PersistenceConcurrency)
+	}
+	if sub.cfg.PersistenceQueueCapacity != 64 {
+		t.Errorf("PersistenceQueueCapacity default = %d, want 64", sub.cfg.PersistenceQueueCapacity)
+	}
+	if sub.cfg.PersistenceTimeout != 30*time.Second {
+		t.Errorf("PersistenceTimeout default = %s, want 30s", sub.cfg.PersistenceTimeout)
+	}
+	if sub.cfg.AllowMissingSourceTimestamp {
+		t.Error("AllowMissingSourceTimestamp default = true, want false")
 	}
 }
 
@@ -849,8 +946,7 @@ func mustPanic(t *testing.T, name string, fn func()) {
 //
 // Pin the contract documented on PipelineSubscriber.OnBrokerReconnect:
 // (a) pre-Start invocations are no-ops (initial Subscribe is owned by Start);
-// (b) post-Start invocations re-issue Subscribe + reset the redelivery
-//     tracker;
+// (b) post-Start invocations re-issue Subscribe;
 // (c) post-Stop invocations are no-ops (reconnect during shutdown must not
 //     re-establish the subscription);
 // (d) a non-nil client argument overrides the embedded client (paho passes
@@ -864,8 +960,11 @@ func mustPanic(t *testing.T, name string, fn func()) {
 type fakePahoClient struct {
 	mu               sync.Mutex
 	subscribeCalls   int
+	unsubscribeCalls int
 	lastSubscribeTop string
 	lastSubscribeQoS byte
+	connected        bool
+	connectionOpen   *bool
 }
 
 func (f *fakePahoClient) Subscribe(topic string, qos byte, _ pahoMessageHandler) pahoToken {
@@ -895,19 +994,53 @@ func (f *fakePahoClient) LastQoS() byte {
 	return f.lastSubscribeQoS
 }
 
+func (f *fakePahoClient) SetConnected(connected bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.connected = connected
+}
+
+func (f *fakePahoClient) SetConnectionOpen(open bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.connectionOpen = &open
+}
+
+func (f *fakePahoClient) UnsubscribeCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unsubscribeCalls
+}
+
 // Unused pahomqtt.Client methods. They panic so that an accidental
 // dependency on broker-side behaviour in a test surfaces immediately.
-func (f *fakePahoClient) IsConnected() bool      { return true }
-func (f *fakePahoClient) IsConnectionOpen() bool { return true }
-func (f *fakePahoClient) Connect() pahoToken     { panic("Connect not used") }
-func (f *fakePahoClient) Disconnect(_ uint)      { panic("Disconnect not used") }
+func (f *fakePahoClient) IsConnected() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.connected
+}
+func (f *fakePahoClient) IsConnectionOpen() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connectionOpen != nil {
+		return *f.connectionOpen
+	}
+	return f.connected
+}
+func (f *fakePahoClient) Connect() pahoToken { panic("Connect not used") }
+func (f *fakePahoClient) Disconnect(_ uint)  { panic("Disconnect not used") }
 func (f *fakePahoClient) Publish(_ string, _ byte, _ bool, _ interface{}) pahoToken {
 	panic("Publish not used")
 }
 func (f *fakePahoClient) SubscribeMultiple(_ map[string]byte, _ pahoMessageHandler) pahoToken {
 	panic("SubscribeMultiple not used")
 }
-func (f *fakePahoClient) Unsubscribe(_ ...string) pahoToken       { panic("Unsubscribe not used") }
+func (f *fakePahoClient) Unsubscribe(_ ...string) pahoToken {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unsubscribeCalls++
+	return immediatePahoToken{}
+}
 func (f *fakePahoClient) AddRoute(_ string, _ pahoMessageHandler) {}
 func (f *fakePahoClient) OptionsReader() pahoOptionsReader        { panic("OptionsReader not used") }
 
@@ -927,8 +1060,7 @@ func (immediatePahoToken) Done() <-chan struct{} {
 func (immediatePahoToken) Error() error { return nil }
 
 // erroringPahoToken simulates a SUBACK that arrives but with a server-side
-// error (e.g. ACL rejection). OnBrokerReconnect must NOT reset the tracker
-// in this case — the subscription was not actually re-established.
+// error (e.g. ACL rejection).
 type erroringPahoToken struct{ err error }
 
 func (e erroringPahoToken) Wait() bool                       { return true }
@@ -940,8 +1072,7 @@ func (e erroringPahoToken) Done() <-chan struct{} {
 }
 func (e erroringPahoToken) Error() error { return e.err }
 
-// timeoutPahoToken simulates a SUBACK that never arrives. OnBrokerReconnect
-// must NOT reset the tracker — same reasoning as erroringPahoToken.
+// timeoutPahoToken simulates a SUBACK that never arrives.
 type timeoutPahoToken struct{}
 
 func (timeoutPahoToken) Wait() bool                       { return false }
@@ -954,18 +1085,12 @@ func (timeoutPahoToken) Error() error { return nil }
 
 func TestOnBrokerReconnect_PreStart_NoSubscribe(t *testing.T) {
 	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
-	fc := &fakePahoClient{}
-
-	// Seed the tracker so we can assert it was NOT reset.
-	sub.tracker.Increment(7)
+	fc := &fakePahoClient{connected: true}
 
 	sub.OnBrokerReconnect(fc)
 
 	if got := fc.Calls(); got != 0 {
 		t.Errorf("Subscribe calls = %d, want 0 (pre-start invocation must be a no-op)", got)
-	}
-	if got := sub.tracker.Len(); got != 1 {
-		t.Errorf("tracker.Len = %d, want 1 (pre-start invocation must NOT reset the tracker)", got)
 	}
 }
 
@@ -978,29 +1103,22 @@ func TestOnBrokerReconnect_PostStop_NoSubscribe(t *testing.T) {
 	sub.stopped = true
 	sub.mu.Unlock()
 
-	fc := &fakePahoClient{}
-	sub.tracker.Increment(7)
+	fc := &fakePahoClient{connected: true}
 
 	sub.OnBrokerReconnect(fc)
 
 	if got := fc.Calls(); got != 0 {
 		t.Errorf("Subscribe calls = %d, want 0 (post-stop invocation must be a no-op)", got)
 	}
-	if got := sub.tracker.Len(); got != 1 {
-		t.Errorf("tracker.Len = %d, want 1 (post-stop invocation must NOT reset the tracker)", got)
-	}
 }
 
-func TestOnBrokerReconnect_PostStart_ReSubscribesAndResetsTracker(t *testing.T) {
+func TestOnBrokerReconnect_PostStart_ReSubscribes(t *testing.T) {
 	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
 	sub.mu.Lock()
 	sub.started = true
 	sub.mu.Unlock()
 
-	fc := &fakePahoClient{}
-	// Seed the tracker so we can assert it WAS reset.
-	sub.tracker.Increment(7)
-	sub.tracker.Increment(11)
+	fc := &fakePahoClient{connected: true}
 
 	sub.OnBrokerReconnect(fc)
 
@@ -1013,14 +1131,11 @@ func TestOnBrokerReconnect_PostStart_ReSubscribesAndResetsTracker(t *testing.T) 
 	if got, want := fc.LastQoS(), sub.cfg.SubscribeQoS; got != want {
 		t.Errorf("Subscribe QoS = %d, want %d", got, want)
 	}
-	if got := sub.tracker.Len(); got != 0 {
-		t.Errorf("tracker.Len = %d, want 0 (re-subscribe success must reset the tracker — broker-side bookkeeping is gone after a session-expired reconnect)", got)
-	}
 }
 
 func TestOnBrokerReconnect_NilClientArg_FallsBackToEmbeddedClient(t *testing.T) {
 	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
-	embeddedFC := &fakePahoClient{}
+	embeddedFC := &fakePahoClient{connected: true}
 	sub.client = embeddedFC // newTestSubscriber leaves this nil
 	sub.mu.Lock()
 	sub.started = true
@@ -1033,7 +1148,7 @@ func TestOnBrokerReconnect_NilClientArg_FallsBackToEmbeddedClient(t *testing.T) 
 	}
 }
 
-func TestOnBrokerReconnect_SubscribeError_DoesNotResetTracker(t *testing.T) {
+func TestOnBrokerReconnect_SubscribeError_Returns(t *testing.T) {
 	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
 	sub.mu.Lock()
 	sub.started = true
@@ -1041,16 +1156,16 @@ func TestOnBrokerReconnect_SubscribeError_DoesNotResetTracker(t *testing.T) {
 
 	// Inject a fake whose Subscribe returns an error token.
 	fc := &erroringPahoSubscribeClient{err: errors.New("acl: not authorized")}
-	sub.tracker.Increment(7)
+	fc.SetConnected(true)
 
 	sub.OnBrokerReconnect(fc)
 
-	if got := sub.tracker.Len(); got != 1 {
-		t.Errorf("tracker.Len = %d, want 1 (Subscribe error must NOT reset the tracker — the subscription is not actually live)", got)
+	if got := fc.Calls(); got != 1 {
+		t.Errorf("Subscribe calls = %d, want 1", got)
 	}
 }
 
-func TestOnBrokerReconnect_SubscribeTimeout_DoesNotResetTracker(t *testing.T) {
+func TestOnBrokerReconnect_SubscribeTimeout_Returns(t *testing.T) {
 	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
 	sub.mu.Lock()
 	sub.started = true
@@ -1058,15 +1173,554 @@ func TestOnBrokerReconnect_SubscribeTimeout_DoesNotResetTracker(t *testing.T) {
 
 	// Tighten the timeout so the test runs quickly.
 	sub.cfg.SubscribeTimeout = 5 * time.Millisecond
-
 	fc := &timeoutPahoSubscribeClient{}
-	sub.tracker.Increment(7)
+	fc.SetConnected(true)
 
 	sub.OnBrokerReconnect(fc)
 
-	if got := sub.tracker.Len(); got != 1 {
-		t.Errorf("tracker.Len = %d, want 1 (Subscribe timeout must NOT reset the tracker — the subscription is not actually live)", got)
+	if got := fc.Calls(); got != 1 {
+		t.Errorf("Subscribe calls = %d, want 1", got)
 	}
+}
+
+func TestPipelineSubscriber_IsHealthy(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.mu.Lock()
+	sub.started = true
+	sub.subscribed = true
+	sub.lastSubACK = time.Now()
+	sub.mu.Unlock()
+
+	if !sub.IsHealthy() {
+		t.Fatal("IsHealthy() = false for active connected subscription")
+	}
+	client.SetConnected(false)
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true after broker disconnect")
+	}
+	client.SetConnected(true)
+	sub.mu.Lock()
+	sub.subscribed = false
+	sub.mu.Unlock()
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true without an active subscription")
+	}
+}
+
+func TestPipelineSubscriber_IsUnhealthyWhilePahoIsReconnecting(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	client.SetConnectionOpen(false)
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.mu.Lock()
+	sub.started = true
+	sub.subscribed = true
+	sub.lastSubACK = time.Now()
+	sub.mu.Unlock()
+
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true while Paho reports connected but its network connection is not open")
+	}
+}
+
+func TestPipelineSubscriber_ExpiresStaleSUBACKLease(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.cfg.SubscriptionReconcileInterval = 5 * time.Millisecond
+	sub.cfg.SubscribeTimeout = time.Millisecond
+	sub.mu.Lock()
+	sub.started = true
+	sub.subscribed = true
+	sub.lastSubACK = time.Now().Add(-20 * time.Millisecond)
+	sub.mu.Unlock()
+
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true after the broker-confirmed subscription lease expired")
+	}
+}
+
+func TestPipelineSubscriber_RecoveryRetriesFailedReconnectSubscribe(t *testing.T) {
+	gate := make(chan struct{})
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
+	client := &sequencedPahoClient{
+		fakePahoClient: fakePahoClient{connected: true},
+		tokens: []pahoToken{
+			immediatePahoToken{},
+			erroringPahoToken{err: errors.New("transient SUBACK failure")},
+			gatedPahoToken{done: gate},
+		},
+	}
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                 "telemetry",
+			SubscribeTimeout:          time.Second,
+			SubscriptionRetryInterval: 5 * time.Millisecond,
+			LivenessFailureAfter:      time.Second,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	if err := sub.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	sub.OnBrokerReconnect(client)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for client.Calls() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if client.Calls() != 3 {
+		t.Fatalf("supervisor did not retry; Subscribe calls = %d", client.Calls())
+	}
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true after failed reconnect subscription")
+	}
+
+	close(gate)
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for !sub.IsHealthy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !sub.IsHealthy() {
+		t.Fatalf("subscriber did not recover; Subscribe calls = %d", client.Calls())
+	}
+	if got := client.Calls(); got != 3 {
+		t.Fatalf("Subscribe calls = %d, want 3 (initial + failed reconnect + supervisor retry)", got)
+	}
+}
+
+func TestPipelineSubscriber_ReconcilesAcknowledgedSubscription(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                     "telemetry",
+			SubscriptionRetryInterval:     time.Hour,
+			SubscriptionReconcileInterval: 30 * time.Second,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	if err := sub.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	sub.mu.Lock()
+	sub.lastSubACK = time.Now().Add(-31 * time.Second)
+	sub.mu.Unlock()
+
+	sub.subscriptionRecoveryTick()
+
+	if got := client.Calls(); got != 2 {
+		t.Fatalf("Subscribe calls = %d, want 2 (initial + periodic reconciliation)", got)
+	}
+	if !sub.IsHealthy() {
+		t.Fatal("subscriber unhealthy after successful periodic reconciliation")
+	}
+}
+
+func TestPipelineSubscriber_DoesNotReconcileFreshSubscription(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                     "telemetry",
+			SubscriptionRetryInterval:     time.Hour,
+			SubscriptionReconcileInterval: 30 * time.Second,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	if err := sub.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	sub.subscriptionRecoveryTick()
+
+	if got := client.Calls(); got != 1 {
+		t.Fatalf("Subscribe calls = %d, want only the initial subscription", got)
+	}
+}
+
+func TestPipelineSubscriber_FailedReconciliationBecomesUnhealthyAndRetries(t *testing.T) {
+	client := &sequencedPahoClient{
+		fakePahoClient: fakePahoClient{connected: true},
+		tokens: []pahoToken{
+			immediatePahoToken{},
+			erroringPahoToken{err: errors.New("reconciliation rejected")},
+			immediatePahoToken{},
+		},
+	}
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                     "telemetry",
+			SubscriptionRetryInterval:     time.Hour,
+			SubscriptionReconcileInterval: 30 * time.Second,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	if err := sub.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	sub.mu.Lock()
+	sub.lastSubACK = time.Now().Add(-31 * time.Second)
+	sub.mu.Unlock()
+
+	sub.subscriptionRecoveryTick()
+	if sub.IsHealthy() {
+		t.Fatal("subscriber remained healthy after failed periodic SUBACK")
+	}
+
+	sub.subscriptionRecoveryTick()
+	if !sub.IsHealthy() {
+		t.Fatal("subscriber did not recover on the fast supervisor retry")
+	}
+	if got := client.Calls(); got != 3 {
+		t.Fatalf("Subscribe calls = %d, want 3 (initial + failed reconcile + retry)", got)
+	}
+}
+
+func TestPipelineSubscriber_StartSucceedsWhenOnConnectOverlapsInitialSubscribe(t *testing.T) {
+	client := newBlockingPahoClient()
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                 "telemetry",
+			SubscribeTimeout:          2 * time.Second,
+			SubscriptionRetryInterval: time.Hour,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start() }()
+
+	select {
+	case <-client.entered:
+	case <-time.After(time.Second):
+		t.Fatal("Start did not issue the initial Subscribe")
+	}
+
+	reconnectDone := make(chan struct{})
+	go func() {
+		defer close(reconnectDone)
+		sub.OnBrokerReconnect(client)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(client.release)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Start() error = %v, want nil when OnConnect overlaps the initial SUBACK", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start hung")
+	}
+	select {
+	case <-reconnectDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnBrokerReconnect hung")
+	}
+	if !sub.IsHealthy() {
+		t.Fatal("subscriber unhealthy after overlapping OnConnect")
+	}
+}
+
+func TestPipelineSubscriber_StartRetriesStaleSUBACKFromConnectionLoss(t *testing.T) {
+	client := newBlockingPahoClient()
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                 "telemetry",
+			SubscribeTimeout:          2 * time.Second,
+			SubscriptionRetryInterval: time.Hour,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start() }()
+
+	select {
+	case <-client.entered:
+	case <-time.After(time.Second):
+		t.Fatal("Start did not issue the initial Subscribe")
+	}
+	sub.OnBrokerConnectionLost()
+	close(client.release)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Start() error = %v, want retry to succeed after a stale startup SUBACK", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start hung")
+	}
+	if got := client.Calls(); got < 2 {
+		t.Fatalf("Subscribe calls = %d, want at least 2 (stale initial + retry)", got)
+	}
+	if !sub.IsHealthy() {
+		t.Fatal("subscriber unhealthy after stale-SUBACK retry")
+	}
+}
+
+func TestPipelineSubscriber_StaleSUBACKCannotRestoreLostConnection(t *testing.T) {
+	client := newBlockingPahoClient()
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.mu.Lock()
+	sub.started = true
+	sub.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sub.OnBrokerReconnect(client)
+	}()
+	<-client.entered
+	client.SetConnected(false)
+	sub.OnBrokerConnectionLost()
+	close(client.release)
+	<-done
+
+	if sub.IsHealthy() {
+		t.Fatal("stale SUBACK restored health after a newer connection-loss event")
+	}
+	sub.mu.Lock()
+	subscribed := sub.subscribed
+	sub.mu.Unlock()
+	if subscribed {
+		t.Fatal("stale SUBACK set subscribed=true")
+	}
+}
+
+func TestPipelineSubscriber_StopPreservesPersistentSubscription(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                 "telemetry",
+			SubscriptionRetryInterval: time.Hour,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+
+	if err := sub.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	sub.Stop()
+
+	if got := client.UnsubscribeCalls(); got != 0 {
+		t.Fatalf("Unsubscribe calls = %d, want 0 so the persistent broker session survives restart", got)
+	}
+}
+
+func TestPipelineSubscriber_InitialSubscribeFailureDoesNotRunDegraded(t *testing.T) {
+	client := &erroringPahoSubscribeClient{err: errors.New("acl: not authorized")}
+	client.SetConnected(true)
+	sub := NewPipelineSubscriber(
+		client,
+		&fakePipeline{},
+		&fakeDLQ{},
+		staticResolver(1),
+		PipelineSubscriberConfig{
+			TopicBase:                 "telemetry",
+			SubscriptionRetryInterval: 5 * time.Millisecond,
+		},
+		zerolog.New(zerolog.NewTestWriter(t)),
+	)
+	t.Cleanup(sub.Stop)
+
+	if err := sub.Start(); err == nil {
+		t.Fatal("Start() error = nil, want initial SUBACK failure")
+	}
+	time.Sleep(15 * time.Millisecond)
+	if got := client.Calls(); got != 1 {
+		t.Fatalf("Subscribe calls = %d, want 1; failed startup must not enter degraded retry mode", got)
+	}
+	if sub.IsHealthy() {
+		t.Fatal("IsHealthy() = true after initial SUBACK failure")
+	}
+}
+
+func TestPipelineSubscriber_SubscribeAttemptsAreSerialized(t *testing.T) {
+	client := newBlockingPahoClient()
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.mu.Lock()
+	sub.started = true
+	sub.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		sub.OnBrokerReconnect(client)
+	}()
+	<-client.entered
+	go func() {
+		defer wg.Done()
+		sub.OnBrokerReconnect(client)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(client.release)
+	wg.Wait()
+
+	if got := client.MaxConcurrent(); got != 1 {
+		t.Fatalf("concurrent Subscribe calls = %d, want 1", got)
+	}
+	if got := client.Calls(); got != 2 {
+		t.Fatalf("Subscribe calls = %d, want 2 serialized reconnect attempts", got)
+	}
+}
+
+func TestPipelineSubscriber_LivenessFailsOnlyForRepairableWedge(t *testing.T) {
+	client := &fakePahoClient{connected: true}
+	sub := newTestSubscriber(t, &fakePipeline{}, &fakeDLQ{}, staticResolver(1))
+	sub.client = client
+	sub.cfg.LivenessFailureAfter = 10 * time.Millisecond
+	sub.mu.Lock()
+	sub.started = true
+	sub.subscribed = false
+	sub.mu.Unlock()
+
+	if err := sub.LivenessError(true); err != nil {
+		t.Fatalf("LivenessError() before grace = %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := sub.LivenessError(true); err == nil {
+		t.Fatal("LivenessError() = nil after connected-but-unsubscribed grace")
+	}
+
+	client.SetConnected(false)
+	if err := sub.LivenessError(false); err != nil {
+		t.Fatalf("LivenessError() during broker-wide outage = %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := sub.LivenessError(false); err != nil {
+		t.Fatalf("LivenessError() restarted outage timer while broker unavailable: %v", err)
+	}
+
+	if err := sub.LivenessError(true); err != nil {
+		t.Fatalf("LivenessError() immediately after broker recovery = %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := sub.LivenessError(true); err == nil {
+		t.Fatal("LivenessError() = nil for disconnected pipeline while independent client reaches broker")
+	}
+}
+
+type sequencedPahoClient struct {
+	fakePahoClient
+	tokens []pahoToken
+}
+
+type gatedPahoToken struct{ done <-chan struct{} }
+
+func (g gatedPahoToken) Wait() bool { <-g.done; return true }
+func (g gatedPahoToken) WaitTimeout(d time.Duration) bool {
+	select {
+	case <-g.done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+func (g gatedPahoToken) Done() <-chan struct{} { return g.done }
+func (g gatedPahoToken) Error() error          { return nil }
+
+func (s *sequencedPahoClient) Subscribe(topic string, qos byte, _ pahoMessageHandler) pahoToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.subscribeCalls++
+	s.lastSubscribeTop = topic
+	s.lastSubscribeQoS = qos
+	if len(s.tokens) == 0 {
+		return immediatePahoToken{}
+	}
+	token := s.tokens[0]
+	s.tokens = s.tokens[1:]
+	return token
+}
+
+type blockingPahoClient struct {
+	fakePahoClient
+	entered chan struct{}
+	release chan struct{}
+	active  int
+	max     int
+}
+
+func newBlockingPahoClient() *blockingPahoClient {
+	return &blockingPahoClient{
+		fakePahoClient: fakePahoClient{connected: true},
+		entered:        make(chan struct{}, 2),
+		release:        make(chan struct{}),
+	}
+}
+
+func (b *blockingPahoClient) Subscribe(topic string, qos byte, _ pahoMessageHandler) pahoToken {
+	b.mu.Lock()
+	b.subscribeCalls++
+	b.lastSubscribeTop = topic
+	b.lastSubscribeQoS = qos
+	b.active++
+	if b.active > b.max {
+		b.max = b.active
+	}
+	b.mu.Unlock()
+
+	b.entered <- struct{}{}
+	<-b.release
+
+	b.mu.Lock()
+	b.active--
+	b.mu.Unlock()
+	return immediatePahoToken{}
+}
+
+func (b *blockingPahoClient) MaxConcurrent() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.max
 }
 
 // erroringPahoSubscribeClient wraps fakePahoClient to return an erroring

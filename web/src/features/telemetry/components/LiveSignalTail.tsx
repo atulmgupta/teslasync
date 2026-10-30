@@ -10,20 +10,23 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Activity, ArrowDown, ArrowUpDown, Pause, Play, Radio, Trash2 } from 'lucide-react';
+import { ArrowDown, Pause, Play, Radio, Trash2 } from 'lucide-react';
 
-import { GlassPanel, Badge, Button, Input, DataTable, type Column } from '@/components/ui';
-import { StatCard, FreshnessIndicator } from '@/components/data-display';
+import { GlassPanel, Badge, Button, Input, DataTable, PanelTitle, Text, Code, type Column, IconButton } from '@/components/ui';
+import { FreshnessDot, type StatMetric } from '@/components/data-display';
+import { TelemetrySummaryBrief } from './operationalbrief-all/TelemetrySummaryBrief';
 import { FadeIn } from '@/components/motion';
-import { formatTime } from '@/lib/dateFormat';
+import { useDateFormat } from '@/hooks/useDateFormat';
 import { cn } from '@/lib/cn';
 import type { SignalEntry } from '@/types/telemetry';
 
-const TYPE_VALUE_COLOR: Record<string, string> = {
-  number: 'text-cyan-400',
-  string: 'text-green-400',
-  boolean: 'text-amber-400',
-};
+const MOBILE_SIGNAL_ROLES = {
+  signal: 'title',
+  value: 'primary',
+  time: 'meta',
+  type: 'badge',
+  freshness: 'hidden',
+} as const;
 
 export interface LiveSignalTailProps {
   entries: SignalEntry[];
@@ -58,41 +61,49 @@ export function LiveSignalTail({
   className,
 }: LiveSignalTailProps) {
   const { t } = useTranslation();
+  const { formatTime } = useDateFormat();
   const [autoScroll, setAutoScroll] = useState(true);
   const [filter, setFilter] = useState('');
   const tableRef = useRef<HTMLDivElement>(null);
 
+  // Null-safe: a caller may hand us an undefined buffer before the SSE stream
+  // has produced its first entry — never iterate a possibly-undefined list.
+  const items = useMemo(() => entries ?? [], [entries]);
+
   const filtered = useMemo(
-    () => (filter ? entries.filter((e) => e.name.toLowerCase().includes(filter.toLowerCase())) : entries),
-    [entries, filter],
+    () =>
+      filter
+        ? items.filter((e) => (e.name ?? '').toLowerCase().includes(filter.toLowerCase()))
+        : items,
+    [items, filter],
   );
 
   useEffect(() => {
     if (autoScroll && tableRef.current) tableRef.current.scrollTop = 0;
-  }, [entries, autoScroll]);
+  }, [items, autoScroll]);
 
   const columns: Column<SignalEntry>[] = useMemo(() => [
     {
       key: 'time',
       header: t('liveMonitor.time', 'Time'),
       render: (entry) => (
-        <span className="font-mono text-[var(--text-muted)] whitespace-nowrap text-xs">
+        <Text mono size="xs" color="muted" className="whitespace-nowrap">
           {formatTime(entry.timestamp)}
-        </span>
+        </Text>
       ),
     },
     {
       key: 'signal',
       header: t('liveMonitor.signal', 'Signal'),
       render: (entry) => (
-        <span className="font-mono text-[var(--text-primary)] whitespace-nowrap text-xs">{entry.name}</span>
+        <Code className="whitespace-pre-wrap break-words">{entry.name}</Code>
       ),
     },
     {
       key: 'value',
       header: t('liveMonitor.value', 'Value'),
       render: (entry) => (
-        <span className={cn('font-mono whitespace-nowrap text-xs', TYPE_VALUE_COLOR[entry.type])}>{entry.value}</span>
+        <Text mono size="xs" className="whitespace-pre-wrap break-words">{entry.value}</Text>
       ),
     },
     {
@@ -107,20 +118,37 @@ export function LiveSignalTail({
     {
       key: 'freshness',
       header: t('liveMonitor.freshness', 'Freshness'),
-      render: (entry) => <FreshnessIndicator timestamp={entry.timestamp} size="sm" />,
+      // Tail timestamps describe frames/receipt, not verified field observations.
+      render: () => <FreshnessDot updatedAt={null} isFetching={false} isStale={false} isError={false} />,
     },
-  ], [t]);
+  ], [t, formatTime]);
 
-  const uniqueSignals = useMemo(() => new Set(entries.map((e) => e.name)).size, [entries]);
+  const uniqueSignals = useMemo(() => new Set(items.map((e) => e.name)).size, [items]);
+  const metrics: readonly StatMetric[] = [
+    { metricId: 'rate', occurrenceId: 'rate', rawValue: rate,
+      label: t('liveMonitor.sigPerSec', 'Signals / sec'),
+      display: { formatter: (raw) => ({ value: String(raw), unit: '' }) },
+      description: t('liveMonitor.brief.sseRate', 'Signals per second from the live tail, averaged at 1 Hz; not an all-time ingestion rate.') },
+    { metricId: 'count', occurrenceId: 'buffer', rawValue: items.length,
+      label: t('liveMonitor.bufferSize', 'Buffer size'),
+      description: `/ ${bufferMax ?? 0}`,
+      context: t('liveMonitor.brief.bufferScope', 'Current bounded SSE tail buffer only; cleared and replaced independently of durable history.') },
+    { metricId: 'count', occurrenceId: 'unique', rawValue: uniqueSignals,
+      label: t('liveMonitor.uniqueSignals', 'Unique signals'),
+      description: t('liveMonitor.brief.bufferScope', 'Current bounded SSE tail buffer only; cleared and replaced independently of durable history.') },
+    { metricId: 'count', occurrenceId: 'filtered', rawValue: filtered.length,
+      label: t('liveMonitor.filtered', 'Filtered'),
+      description: t('liveMonitor.brief.tailFiltered', 'Buffered entries after the case-insensitive signal-name filter; not distinct signals.') },
+  ];
 
   return (
-    <FadeIn>
-      <GlassPanel className={cn('p-4 sm:p-5 space-y-3', className)}>
+    <FadeIn className="min-w-0 max-w-full">
+      <GlassPanel className={cn('min-w-0 max-w-full p-4 sm:p-5 space-y-3', className)}>
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
           {title ? (
-            <div className="flex items-center gap-2">
-              <Radio className="h-4 w-4 text-red-500 animate-pulse" />
-              <span className="section-title">{title}</span>
+            <div className="flex min-w-0 items-center gap-2">
+              <Radio className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+              <PanelTitle className="min-w-0 break-words">{title}</PanelTitle>
             </div>
           ) : null}
           <Input
@@ -129,14 +157,17 @@ export function LiveSignalTail({
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             aria-label={t('liveMonitor.filterLabel', 'Filter signals')}
-            className="w-full sm:w-64"
+            className="min-h-11 w-full sm:w-64"
           />
-          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:ms-auto">
             {headerExtra}
             <Button
               onClick={onPauseToggle}
               variant="secondary"
               size="sm"
+              className="min-h-11 md:min-h-0"
+              wrapLabel
+              aria-pressed={paused}
               icon={paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
             >
               {paused ? t('liveMonitor.resume', 'Resume') : t('liveMonitor.pause', 'Pause')}
@@ -145,58 +176,49 @@ export function LiveSignalTail({
               onClick={() => setAutoScroll((a) => !a)}
               variant="secondary"
               size="sm"
+              wrapLabel
+              aria-pressed={autoScroll}
               icon={<ArrowDown className="h-3.5 w-3.5" />}
-              className={autoScroll ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20' : ''}
+              className={cn('min-h-11 md:min-h-0', autoScroll && 'bg-[var(--surface-3)] border-[var(--border-strong)]')}
             >
               {t('liveMonitor.autoScroll', 'Auto-scroll')}
             </Button>
-            <Button
-              onClick={onClear}
-              variant="danger"
-              size="sm"
-              icon={<Trash2 className="h-3.5 w-3.5" />}
-            >
-              {t('liveMonitor.clear', 'Clear')}
-            </Button>
+            <IconButton icon={<Trash2 className="h-3.5 w-3.5" />} label={t('liveMonitor.clear', 'Clear')} onClick={onClear} confirm={{ title: t('confirm.clearStream.title', 'Clear the stream?'), message: t('confirm.clearStream.message', 'This removes the lines shown so far. New lines keep arriving.') }} />
           </div>
         </div>
 
         {showStats ? (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <StatCard
-              label={t('liveMonitor.sigPerSec', 'Signals / sec')}
-              value={rate}
-              icon={<Activity className="h-4 w-4" />}
-            />
-            <StatCard
-              label={t('liveMonitor.bufferSize', 'Buffer Size')}
-              value={entries.length}
-              unit={`/ ${bufferMax}`}
-              icon={<ArrowUpDown className="h-4 w-4" />}
-            />
-            <StatCard
-              label={t('liveMonitor.uniqueSignals', 'Unique Signals')}
-              value={uniqueSignals}
-              icon={<Activity className="h-4 w-4" />}
-            />
-            <StatCard
-              label={t('liveMonitor.filtered', 'Filtered')}
-              value={filtered.length}
-              icon={<Activity className="h-4 w-4" />}
-            />
-          </div>
+          <TelemetrySummaryBrief variant="embedded" title={t('liveMonitor.brief.tailTitle', 'Buffered tail summary')}
+            metrics={metrics} testId="live-tail-summary"
+            statusLabel={paused ? t('liveMonitor.brief.tailPaused', 'Tail paused') : t('liveMonitor.brief.tailRecording', 'Tail recording enabled')}
+            scope={t('liveMonitor.brief.sseScope', 'Current SSE session · bounded tail buffer')}
+            provenance={t('liveMonitor.brief.sseProvenance', 'Client SSE tail and locally sampled throughput')}
+            description={t('liveMonitor.brief.tailDescription', 'Pause freezes the tail presentation, not durable telemetry ingestion. Connection and per-row timestamp freshness remain separate evidence.')} />
         ) : null}
 
         <div ref={tableRef} className="overflow-auto rounded-lg border border-[var(--border-subtle)]" style={{ maxHeight }}>
           <DataTable<SignalEntry>
             tableId="telemetry:live-signal-tail"
             columns={columns}
+            mobileColumns={['signal', 'value', 'time']}
+            mobilePresentation={{
+              roles: MOBILE_SIGNAL_ROLES,
+              displayValue: (entry, key) => {
+                switch (key) {
+                  case 'signal': return entry.name;
+                  case 'value': return entry.value;
+                  case 'time': return formatTime(entry.timestamp);
+                  case 'type': return entry.type;
+                  default: return undefined;
+                }
+              },
+            }}
             data={filtered}
             keyExtractor={(entry) => entry.id}
             compact
             pagination={{ defaultPageSize: 50 }}
             emptyMessage={
-              entries.length === 0
+              items.length === 0
                 ? t('liveMonitor.waiting', 'Waiting for signals…')
                 : t('liveMonitor.noMatch', 'No signals match filter')
             }

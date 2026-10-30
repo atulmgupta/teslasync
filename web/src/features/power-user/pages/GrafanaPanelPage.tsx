@@ -7,30 +7,41 @@
 // Grafana directly.
 //
 // The JSON textarea persists to localStorage under
-// 'ai.grafanaPanel.draft' so accidental navigation does not discard a
-// long draft. The curated catalogs are static because they are the same
-// for every install; a future API-backed catalog can replace them without
+// 'ai.grafanaPanel.draft' on a best-effort basis. The curated catalogs are
+// static references; a future API-backed catalog can replace them without
 // changing this page's render tree.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import {
+  Braces, Database, LayoutDashboard, ListChecks, Table2, Trash2,
+} from 'lucide-react';
 
 import {
   AINLGrafanaPanel,
   type GrafanaPanelDraft,
-} from '@/components/ai/AINLGrafanaPanel';
-import { Stack } from '@/components/layout';
-import { Button, GlassPanel, PageTitle, PanelTitle, Textarea } from '@/components/ui';
+} from '@/components/ai';
+import { Grid, PageLayout } from '@/components/layout';
+import { Code, CopyButton, GlassPanel, Icon, PanelTitle, Text, Textarea, IconButton } from '@/components/ui';
+import { OperationalBrief, OrderedStepList, type StatMetric } from '@/components/data-display';
+import { EmptyState, InlineCallout, type CalloutVariant } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
+import { cn } from '@/lib/cn';
+import { typography } from '@/lib/tokens';
 
 // GRAFANA_PANEL_DRAFT_KEY is the canonical localStorage key for the
 // editor draft. Persisted across navigation so a user editing a long
 // JSON envelope doesn't lose progress on accidental reload.
 const GRAFANA_PANEL_DRAFT_KEY = 'ai.grafanaPanel.draft';
+const EDITOR_COLUMNS = { default: 1, xl: 3 } as const;
+const CATALOG_ENTRY_CLASS = 'min-w-0 rounded-shape-md border border-[var(--border-subtle)] bg-[var(--surface-2)]';
 
 // CuratedPanelType / CuratedDatasourceType / CuratedTable mirror
 // the Go-side AINLGrafanaPanel*Entry shapes declared in
-// internal/api/ai_nl_grafana_panel_handler.go's
+// internal/api/ainlgrafana/handler.go's
 // nlGrafanaPanelCuratedPanelTypes / DatasourceTypes / Tables. We
 // duplicate the catalogs here (instead of fetching them via a new
 // API hook) for two reasons:
@@ -87,15 +98,15 @@ const CURATED_DATASOURCE_TYPES: CuratedDatasourceType[] = [
   },
 ];
 
-const CURATED_TABLES: CuratedTable[] = [
+const curatedTables = (t: TFunction): CuratedTable[] => [
   {
     name: 'drives',
     description: 'Per-trip aggregates for completed drives',
     columns: [
       { name: 'id', type: 'bigint', description: 'primary key' },
       { name: 'vehicle_id', type: 'bigint', description: 'vehicle this drive belongs to' },
-      { name: 'started_at', type: 'timestamptz', description: 'drive start UTC' },
-      { name: 'ended_at', type: 'timestamptz', description: 'drive end UTC' },
+      { name: 'started_at', type: 'timestamptz', description: t('powerGrafana.timestampColumns.driveStart', 'Drive start instant.') },
+      { name: 'ended_at', type: 'timestamptz', description: t('powerGrafana.timestampColumns.driveEnd', 'Drive end instant.') },
       { name: 'distance_m', type: 'double precision', description: 'distance meters (SI)' },
       { name: 'duration_s', type: 'double precision', description: 'duration seconds (SI)' },
       { name: 'energy_used_wh', type: 'double precision', description: 'energy watt-hours (SI)' },
@@ -110,8 +121,8 @@ const CURATED_TABLES: CuratedTable[] = [
     columns: [
       { name: 'id', type: 'bigint', description: 'primary key' },
       { name: 'vehicle_id', type: 'bigint', description: 'vehicle being charged' },
-      { name: 'started_at', type: 'timestamptz', description: 'session start UTC' },
-      { name: 'ended_at', type: 'timestamptz', description: 'session end UTC' },
+      { name: 'started_at', type: 'timestamptz', description: t('powerGrafana.timestampColumns.sessionStart', 'Session start instant.') },
+      { name: 'ended_at', type: 'timestamptz', description: t('powerGrafana.timestampColumns.sessionEnd', 'Session end instant.') },
       { name: 'energy_added_wh', type: 'double precision', description: 'energy added watt-hours (SI)' },
       { name: 'cost_cents', type: 'bigint', description: 'session cost in user-currency cents' },
       { name: 'charger_kind', type: 'text', description: 'home, supercharger, third_party' },
@@ -136,7 +147,7 @@ const CURATED_TABLES: CuratedTable[] = [
       { name: 'id', type: 'bigint', description: 'primary key' },
       { name: 'vehicle_id', type: 'bigint', description: 'vehicle the alert fired for' },
       { name: 'alert_rule_id', type: 'bigint', description: 'alert rule that fired' },
-      { name: 'fired_at', type: 'timestamptz', description: 'fire timestamp UTC' },
+      { name: 'fired_at', type: 'timestamptz', description: t('powerGrafana.timestampColumns.alertFired', 'Alert firing instant.') },
       { name: 'level', type: 'text', description: 'info, warn, critical' },
     ],
   },
@@ -146,7 +157,7 @@ const CURATED_TABLES: CuratedTable[] = [
     columns: [
       { name: 'vehicle_id', type: 'bigint', description: 'vehicle the signal belongs to' },
       { name: 'signal_name', type: 'text', description: 'canonical signal name' },
-      { name: 'ts', type: 'timestamptz', description: 'sample timestamp UTC' },
+      { name: 'ts', type: 'timestamptz', description: t('powerGrafana.timestampColumns.sample', 'Sample instant.') },
       { name: 'num_value', type: 'double precision', description: 'numeric value (SI), null if non-numeric' },
       { name: 'str_value', type: 'text', description: 'string value, null if numeric' },
     ],
@@ -177,69 +188,93 @@ function persistJson(value: string): void {
 
 export default function GrafanaPanelPage() {
   const { t } = useTranslation();
-  usePageTitle(t('powerGrafana.title', 'Grafana Panel Builder'));
+  const tables = useMemo(() => curatedTables(t), [t]);
+  usePageTitle(t('powerGrafana.title', 'Grafana panel builder'));
+  const editorGuidanceId = useId();
 
   const [panelJson, setPanelJson] = useState<string>(() => loadPersistedJson());
-  const [statusMessage, setStatusMessage] = useState<string>('');
+  const [status, setStatus] = useState<{ variant: CalloutVariant; message: string } | null>(
+    null,
+  );
 
-  // Persist the JSON textarea contents so a long edit survives a
-  // navigation away + back. Synchronous setItem in the effect is
-  // fine — modern browsers handle 4KB writes in <1ms.
+  // Static-catalog summary counts for the KPI band. Derived from the
+  // install-wide-static catalogs above, so surfacing them never triggers a
+  // fetch — they are the same for every install.
+  const panelTypeCount = CURATED_PANEL_TYPES.length;
+  const datasourceCount = CURATED_DATASOURCE_TYPES.length;
+  const tableCount = tables.length;
+  const totalColumns = useMemo(
+    () => tables.reduce((sum, tbl) => sum + tbl.columns.length, 0),
+    [tables],
+  );
+  const catalogMetrics = useOperationalMetrics([
+    {
+      metricId: 'count', occurrenceId: 'panel-types', rawValue: panelTypeCount,
+      label: t('powerGrafana.summary.panelTypes', 'Panel types'),
+      description: t('powerGrafana.brief.panelTypes', 'Supported types in the bundled panel-builder catalog.'),
+    },
+    {
+      metricId: 'count', occurrenceId: 'datasources', rawValue: datasourceCount,
+      label: t('powerGrafana.summary.datasources', 'Datasources'),
+      description: t('powerGrafana.brief.datasources', 'Bundled datasource types with canonical UIDs; not a live connectivity check.'),
+    },
+    {
+      metricId: 'count', occurrenceId: 'tables', rawValue: tableCount,
+      label: t('powerGrafana.summary.tables', 'Tables'),
+      description: t('powerGrafana.brief.tables', 'Curated tables allowed in postgres-target SQL.'),
+    },
+    {
+      metricId: 'count', occurrenceId: 'columns', rawValue: totalColumns,
+      label: t('powerGrafana.summary.columns', 'Columns'),
+      description: t('powerGrafana.brief.columns', 'Documented columns across all bundled curated tables.'),
+    },
+  ] satisfies readonly StatMetric[]);
+
+  // Storage can be denied; keep the in-memory editor and manual copy usable.
   useEffect(() => {
     persistJson(panelJson);
   }, [panelJson]);
 
   const handleApplyAiDraft = useCallback((draft: GrafanaPanelDraft) => {
-    // Render the full panel envelope as pretty-printed JSON so the
-    // user pastes a Grafana-ready document rather than a
-    // wire-format blob. The user can still edit it before clicking
-    // Copy to clipboard.
+    // Applying is explicit; serialization does not verify Grafana import compatibility.
     setPanelJson(JSON.stringify(draft.panel, null, 2));
-    setStatusMessage('');
+    setStatus(null);
   }, []);
 
   const handleClear = useCallback(() => {
     setPanelJson('');
-    setStatusMessage('');
+    setStatus(null);
   }, []);
 
-  const handleCopy = useCallback(async () => {
-    const trimmed = panelJson.trim();
-    if (!trimmed) {
-      setStatusMessage(
-        t(
-          'powerGrafana.editor.copyEmpty',
-          'Type or paste a Grafana panel JSON envelope above before copying.',
-        ),
-      );
-      return;
-    }
+  const handleCopyError = useCallback(() => {
     if (typeof navigator === 'undefined' || !navigator.clipboard) {
-      setStatusMessage(
-        t(
+      setStatus({
+        variant: 'warning',
+        message: t(
           'powerGrafana.editor.copyUnavailable',
-          'Clipboard access is not available in this browser. Select the text manually and copy with Ctrl+C / Cmd+C.',
+          'Clipboard access is not available in this browser. Select the text manually and copy with ctrl+C / cmd+C.',
         ),
-      );
+      });
       return;
     }
-    try {
-      await navigator.clipboard.writeText(trimmed);
-      setStatusMessage(
-        t(
-          'powerGrafana.editor.copySuccess',
-          'Copied. Paste the JSON into your Grafana dashboard editor (Add panel → Edit JSON).',
-        ),
-      );
-    } catch {
-      setStatusMessage(
-        t(
-          'powerGrafana.editor.copyFailed',
-          'Clipboard write failed. Select the text manually and copy with Ctrl+C / Cmd+C.',
-        ),
-      );
-    }
-  }, [panelJson, t]);
+    setStatus({
+      variant: 'danger',
+      message: t(
+        'powerGrafana.editor.copyFailed',
+        'Clipboard write failed. Select the text manually and copy with ctrl+C / cmd+C.',
+      ),
+    });
+  }, [t]);
+
+  const handleCopied = useCallback(() => {
+    setStatus({
+      variant: 'success',
+      message: t(
+        'powerGrafana.editor.copySuccess',
+        'Copied. Paste the JSON into your Grafana dashboard editor (add panel → edit JSON).',
+      ),
+    });
+  }, [t]);
 
   const sortedPanelTypes = useMemo(
     () => [...CURATED_PANEL_TYPES].sort((a, b) => a.name.localeCompare(b.name)),
@@ -250,146 +285,259 @@ export default function GrafanaPanelPage() {
     [],
   );
   const sortedTables = useMemo(
-    () => [...CURATED_TABLES].sort((a, b) => a.name.localeCompare(b.name)),
-    [],
+    () => [...tables].sort((a, b) => a.name.localeCompare(b.name)),
+    [tables],
   );
 
   const canCopy = panelJson.trim().length > 0;
 
   return (
-    <div className="space-y-6 p-6" data-testid="power-grafana-panel-builder-root">
-      <PageTitle>{t('powerGrafana.title', 'Grafana Panel Builder')}</PageTitle>
-
-      <p className="text-sm text-[var(--text-secondary)]">
-        {t(
-          'powerGrafana.intro',
-          'Build a Grafana panel JSON envelope against the curated panel-builder catalog below. The browser does not push the panel to Grafana; copy your JSON into your existing Grafana dashboard editor.',
-        )}
-      </p>
-
-      <AINLGrafanaPanel onApply={handleApplyAiDraft} />
-
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>{t('powerGrafana.editor.title', 'Manual panel JSON editor')}</PanelTitle>
-          <Textarea
-            value={panelJson}
-            onChange={(e) => setPanelJson(e.target.value)}
-            placeholder={t(
-              'powerGrafana.editor.placeholder',
-              '{\n  "title": "Drives per day",\n  "type": "timeseries",\n  "datasource": { "type": "postgres", "uid": "tesla-postgres" },\n  "targets": [],\n  "grid_pos": { "x": 0, "y": 0, "w": 12, "h": 8 }\n}',
-            )}
-            rows={12}
-            aria-label={t('powerGrafana.editor.label', 'Grafana panel JSON editor')}
-            spellCheck={false}
+    <PageLayout
+      title={t('powerGrafana.title', 'Grafana panel builder')}
+      subtitle={t(
+        'powerGrafana.subtitle',
+        'Build a Grafana panel JSON envelope against the curated catalog, then copy it into your own dashboard.',
+      )}
+    >
+      <div className="space-y-6" data-testid="power-grafana-panel-builder-root">
+        {/* 1 — Catalog summary KPI band (derived from the static catalogs) */}
+        <FadeIn className="min-w-0 max-w-full">
+          <OperationalBrief
+            compact
+            eyebrow={t('powerGrafana.brief.eyebrow', 'Panel-builder reference')}
+            title={t('powerGrafana.summary.aria', 'Curated catalog summary')}
+            description={t('powerGrafana.brief.description', 'Counts describe the bundled builder catalog, not live Grafana panels, connected datasources or database rows.')}
+            statusLabel={t('powerGrafana.brief.status', 'Static reference')}
+            statusTone="neutral"
+            scope={t('powerGrafana.brief.scope', 'Bundled builder catalog · all entries')}
+            freshness={t('powerGrafana.brief.freshness', 'Reference data · no live measurement')}
+            provenance={t('powerGrafana.brief.provenance', 'Counts come from the bundled panel types, datasource types and curated tables. The browser never pushes panels to Grafana; copy JSON into your own dashboard.')}
+            metrics={catalogMetrics}
+            testId="power-grafana-catalog-brief"
           />
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="primary"
-              onClick={handleCopy}
-              disabled={!canCopy}
-              aria-disabled={!canCopy ? 'true' : 'false'}
-            >
-              {t('powerGrafana.editor.copy', 'Copy to clipboard')}
-            </Button>
-            <Button variant="secondary" onClick={handleClear} disabled={!canCopy}>
-              {t('powerGrafana.editor.clear', 'Clear')}
-            </Button>
-            {statusMessage && (
-              <span className="text-sm text-amber-300" role="status">
-                {statusMessage}
-              </span>
-            )}
-          </div>
-        </Stack>
-      </GlassPanel>
+        </FadeIn>
 
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>
-            {t('powerGrafana.panelTypes.title', 'Curated panel types')}
-          </PanelTitle>
-          <p className="text-sm text-[var(--text-secondary)]">
-            {t(
-              'powerGrafana.panelTypes.intro',
-              'These are the panel types the curated catalog exposes. The Helix natural-language drafter refuses any panel type outside this list.',
-            )}
-          </p>
-          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {sortedPanelTypes.map((entry) => (
-              <li key={entry.name} className="rounded-md border border-[var(--border-subtle)] p-3">
-                <div className="flex flex-col gap-1">
-                  <span className="font-mono text-sm text-cyan-300">{entry.name}</span>
-                  <span className="text-xs text-[var(--text-secondary)]">{entry.description}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </Stack>
-      </GlassPanel>
+        {/* 2 — Optional Helix natural-language drafter (hidden when AI is off) */}
+        <FadeIn delay={0.05}>
+          <AINLGrafanaPanel onApply={handleApplyAiDraft} />
+        </FadeIn>
 
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>
-            {t('powerGrafana.datasourceTypes.title', 'Curated datasource types')}
-          </PanelTitle>
-          <p className="text-sm text-[var(--text-secondary)]">
-            {t(
-              'powerGrafana.datasourceTypes.intro',
-              'These are the datasource types the curated catalog exposes, with their canonical UIDs. The Helix natural-language drafter refuses any datasource type outside this list.',
-            )}
-          </p>
-          <ul className="space-y-2">
-            {sortedDatasourceTypes.map((entry) => (
-              <li key={entry.name} className="rounded-md border border-[var(--border-subtle)] p-3">
-                <div className="flex flex-col gap-1">
-                  <span className="font-mono text-sm text-cyan-300">
-                    {entry.name}
-                    <span className="text-[var(--text-muted)]"> · </span>
-                    <span className="text-emerald-300">uid={entry.uid}</span>
-                  </span>
-                  <span className="text-xs text-[var(--text-secondary)]">{entry.description}</span>
+        {/* 3 — Editor (hero) + workflow guidance bento */}
+        <FadeIn delay={0.1} className="min-w-0 max-w-full">
+          <Grid cols={EDITOR_COLUMNS} gap={4} className="min-w-0">
+            <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5 xl:col-span-2">
+              <PanelTitle className="mb-3 flex min-w-0 items-center gap-2 break-words">
+                <Icon icon={Braces} className={typography.color.secondary} />
+                {t('powerGrafana.editor.title', 'Manual panel JSON editor')}
+              </PanelTitle>
+              <div className="space-y-4">
+                <Textarea
+                  label={t('powerGrafana.editor.label', 'Grafana panel JSON editor')}
+                  aria-describedby={editorGuidanceId}
+                  value={panelJson}
+                  onChange={(e) => { setPanelJson(e.target.value); setStatus(null); }}
+                  placeholder={t(
+                    'powerGrafana.editor.placeholder',
+                    '{\n  "title": "Drives per day",\n  "type": "timeseries",\n  "datasource": { "type": "postgres", "uid": "tesla-postgres" },\n  "targets": [],\n  "grid_pos": { "x": 0, "y": 0, "w": 12, "h": 8 }\n}',
+                  )}
+                  rows={14}
+                  aria-label={t('powerGrafana.editor.label', 'Grafana panel JSON editor')}
+                  spellCheck={false}
+                  className="font-mono"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <CopyButton
+                    text={panelJson.trim()}
+                    variant="primary"
+                    size="md"
+                    className="h-auto min-h-11 max-w-full whitespace-normal py-2 md:min-h-10"
+                    onCopy={handleCopied}
+                    onCopyError={handleCopyError}
+                    disabled={!canCopy}
+                    label={t('powerGrafana.editor.copy', 'Copy to clipboard')}
+                  />
+                  <IconButton icon={<Icon icon={Trash2} />} label={t('powerGrafana.editor.clear', 'Clear')} onClick={handleClear} disabled={!canCopy} className="min-h-11 md:min-h-10" confirm={{ title: t('confirm.clearEditor.title', 'Clear the editor?'), message: t('confirm.clearEditor.message', 'This removes the current text from the editor. It can’t be undone.') }} />
                 </div>
-              </li>
-            ))}
-          </ul>
-        </Stack>
-      </GlassPanel>
+                {status && (
+                  <InlineCallout variant={status.variant}>{status.message}</InlineCallout>
+                )}
+              </div>
+            </GlassPanel>
 
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>
-            {t('powerGrafana.tables.title', 'Curated table catalog (postgres targets)')}
-          </PanelTitle>
-          <p className="text-sm text-[var(--text-secondary)]">
-            {t(
-              'powerGrafana.tables.intro',
-              'These tables are the only tables the curated catalog exposes for postgres-target rawSql. The Helix natural-language drafter refuses any postgres query referencing tables outside this list.',
-            )}
-          </p>
-          <ul className="space-y-4">
-            {sortedTables.map((table) => (
-              <li key={table.name} className="rounded-md border border-[var(--border-subtle)] p-4">
-                <div className="flex flex-col gap-1">
-                  <span className="font-mono text-base text-cyan-300">{table.name}</span>
-                  <span className="text-sm text-[var(--text-secondary)]">{table.description}</span>
-                </div>
-                <ul className="mt-3 grid grid-cols-1 gap-1 sm:grid-cols-2">
-                  {table.columns.map((col) => (
-                    <li key={col.name} className="text-xs text-[var(--text-secondary)]">
-                      <span className="font-mono text-emerald-300">{col.name}</span>
-                      <span className="text-[var(--text-muted)]"> · </span>
-                      <span className="text-[var(--text-secondary)]">{col.type}</span>
-                      <span className="text-[var(--text-muted)]"> — </span>
-                      <span>{col.description}</span>
+            {/* Workflow guidance — reading column beside the editor */}
+            <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5">
+              <PanelTitle className="mb-3 flex min-w-0 items-center gap-2 break-words">
+                <Icon icon={ListChecks} className={typography.color.secondary} />
+                {t('powerGrafana.workflow.title', 'How it works')}
+              </PanelTitle>
+              <Text as="p" variant="bodySm" id={editorGuidanceId} className="mb-3 max-w-prose">
+                {t(
+                  'powerGrafana.intro',
+                  'Build a Grafana panel JSON envelope against the curated panel-builder catalog below. The browser does not push the panel to Grafana; copy your JSON into your existing Grafana dashboard editor.',
+                )}
+              </Text>
+              <OrderedStepList
+                aria-label={t('powerGrafana.workflow.title', 'How it works')}
+                steps={[
+                  { id: 'draft', title: t(
+                      'powerGrafana.workflow.step1',
+                      'Draft with Helix or write / paste a Grafana panel JSON envelope in the editor.',
+                    ) },
+                  { id: 'copy', title: t('powerGrafana.workflow.step2', 'Click copy to clipboard to grab the JSON.') },
+                  { id: 'paste', title: t(
+                      'powerGrafana.workflow.step3',
+                      'In Grafana, choose add panel → edit JSON and paste it in.',
+                    ) },
+                ]}
+              />
+              <InlineCallout variant="info" className="mt-4">
+                {t(
+                  'powerGrafana.workflow.note',
+                  'The browser never pushes panels to Grafana directly — you stay in control of what lands on your dashboards.',
+                )}
+              </InlineCallout>
+            </GlassPanel>
+          </Grid>
+        </FadeIn>
+
+        {/* 4 — Curated panel types + datasource types bento */}
+        <FadeIn delay={0.15} className="min-w-0 max-w-full">
+          <Grid cols={EDITOR_COLUMNS} gap={4} className="min-w-0">
+            <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5 xl:col-span-2">
+              <PanelTitle className="mb-2 flex min-w-0 items-center gap-2 break-words">
+                <Icon icon={LayoutDashboard} className={typography.color.secondary} />
+                {t('powerGrafana.panelTypes.title', 'Curated panel types')}
+              </PanelTitle>
+              <Text as="p" variant="bodySm" className="mb-4 max-w-prose">
+                {t(
+                  'powerGrafana.panelTypes.intro',
+                  'These are the panel types the curated catalog exposes. The Helix natural-language drafter refuses any panel type outside this list.',
+                )}
+              </Text>
+              {sortedPanelTypes.length === 0 ? (
+                // no-action: unreachable — sortedPanelTypes sorts the static CURATED_PANEL_TYPES constant, which never has zero entries.
+                <EmptyState
+                  icon={<LayoutDashboard className="h-8 w-8" aria-hidden="true" />}
+                  message={t('powerGrafana.panelTypes.empty', 'No panel types available.')}
+                />
+              ) : (
+                <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 3xl:grid-cols-3">
+                  {sortedPanelTypes.map((entry) => (
+                    <li
+                      key={entry.name}
+                      className={cn(CATALOG_ENTRY_CLASS, 'p-3')}
+                    >
+                      <div className="flex flex-col gap-1">
+                        <Code className="break-words [overflow-wrap:anywhere]">{entry.name}</Code>
+                        <Text as="span" variant="caption">
+                          {entry.description}
+                        </Text>
+                      </div>
                     </li>
                   ))}
                 </ul>
-              </li>
-            ))}
-          </ul>
-        </Stack>
-      </GlassPanel>
-    </div>
+              )}
+            </GlassPanel>
+
+            <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5">
+              <PanelTitle className="mb-2 flex min-w-0 items-center gap-2 break-words">
+                <Icon icon={Database} className={typography.color.secondary} />
+                {t('powerGrafana.datasourceTypes.title', 'Curated datasource types')}
+              </PanelTitle>
+              <Text as="p" variant="bodySm" className="mb-4 max-w-prose">
+                {t(
+                  'powerGrafana.datasourceTypes.intro',
+                  'These are the datasource types the curated catalog exposes, with their canonical UIDs. The Helix natural-language drafter refuses any datasource type outside this list.',
+                )}
+              </Text>
+              {sortedDatasourceTypes.length === 0 ? (
+                // no-action: unreachable — sortedDatasourceTypes sorts the static CURATED_DATASOURCE_TYPES constant, never empty.
+                <EmptyState
+                  icon={<Database className="h-8 w-8" aria-hidden="true" />}
+                  message={t('powerGrafana.datasourceTypes.empty', 'No datasource types available.')}
+                />
+              ) : (
+                <ul className="space-y-2">
+                  {sortedDatasourceTypes.map((entry) => (
+                    <li
+                      key={entry.name}
+                      className={cn(CATALOG_ENTRY_CLASS, 'p-3')}
+                    >
+                      <div className="flex flex-col gap-1">
+                        <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <Code className="break-words [overflow-wrap:anywhere]">{entry.name}</Code>
+                          <Text as="span" variant="caption" aria-hidden="true">
+                            ·
+                          </Text>
+                          <Code className={cn('break-words [overflow-wrap:anywhere]', typography.color.secondary)}>uid={entry.uid}</Code>
+                        </span>
+                        <Text as="span" variant="caption">
+                          {entry.description}
+                        </Text>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </GlassPanel>
+          </Grid>
+        </FadeIn>
+
+        {/* 5 — Curated table catalog band — auto-fit bento fills the full width */}
+        <FadeIn delay={0.2} className="min-w-0 max-w-full">
+          <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5">
+            <PanelTitle className="mb-2 flex min-w-0 items-center gap-2 break-words">
+              <Icon icon={Table2} className={typography.color.secondary} />
+              {t('powerGrafana.tables.title', 'Curated table catalog (postgres targets)')}
+            </PanelTitle>
+            <Text as="p" variant="bodySm" className="mb-4 max-w-prose">
+              {t(
+                'powerGrafana.tables.intro',
+                'These tables are the only tables the curated catalog exposes for postgres-target rawSql. The Helix natural-language drafter refuses any postgres query referencing tables outside this list.',
+              )}
+            </Text>
+            {sortedTables.length === 0 ? (
+              // no-action: unreachable — sortedTables sorts the bundled catalog, never empty.
+              <EmptyState
+                icon={<Table2 className="h-8 w-8" aria-hidden="true" />}
+                message={t('powerGrafana.tables.empty', 'No tables available.')}
+              />
+            ) : (
+              <ul className="grid min-w-0 gap-4 [grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr))]">
+                {sortedTables.map((table) => (
+                  <li
+                    key={table.name}
+                    className={cn(CATALOG_ENTRY_CLASS, 'p-4')}
+                  >
+                    <div className="flex flex-col gap-1">
+                      <Code className="break-words [overflow-wrap:anywhere]">{table.name}</Code>
+                      <Text as="span" variant="bodySm">
+                        {table.description}
+                      </Text>
+                    </div>
+                    <ul className="mt-3 space-y-1.5">
+                      {(table.columns ?? []).map((col) => (
+                        <li key={col.name} className="flex flex-wrap items-baseline gap-x-1.5">
+                          <Code className={cn('break-words [overflow-wrap:anywhere]', typography.color.secondary)}>{col.name}</Code>
+                          <Text as="span" variant="caption">
+                            {col.type}
+                          </Text>
+                          <Text as="span" variant="caption" aria-hidden="true">
+                            —
+                          </Text>
+                          <Text as="span" variant="caption">
+                            {col.description}
+                          </Text>
+                        </li>
+                      ))}
+                    </ul>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </GlassPanel>
+        </FadeIn>
+      </div>
+    </PageLayout>
   );
 }

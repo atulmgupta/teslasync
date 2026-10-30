@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Car } from 'lucide-react';
-import { Select } from '@/components/ui';
+import { Car, Check } from 'lucide-react';
+import { Combobox } from '../forms/Combobox';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { usePinned } from '@/api/hooks/usePinned';
 import { cn } from '@/lib/cn';
@@ -21,9 +21,14 @@ import { cn } from '@/lib/cn';
  */
 export interface VehiclePickerProps {
   className?: string;
+  /** Hide when there is no meaningful choice. The header keeps one vehicle visible as context. */
+  hideWhenSingle?: boolean;
 }
 
-export function VehiclePicker({ className }: VehiclePickerProps) {
+export function VehiclePicker({
+  className,
+  hideWhenSingle = true,
+}: VehiclePickerProps) {
   const { t } = useTranslation();
   const { vehicleId, setVehicleId, vehicles } = useSelectedVehicle();
   const { data: pins = [] } = usePinned('vehicle');
@@ -46,40 +51,56 @@ export function VehiclePicker({ className }: VehiclePickerProps) {
     () =>
       sorted.map((v) => {
         const isPinned = pins.some((p) => String(p.item_id) === String(v.id));
-        const base = v.display_name || v.vin || `Vehicle ${v.id}`;
+        const base =
+          v.display_name ||
+          v.vin ||
+          t('vehiclePicker.fallbackName', 'Vehicle {{id}}', { id: v.id });
         return {
           value: String(v.id),
           label: isPinned ? `📌 ${base}` : base,
         };
       }),
-    [sorted, pins],
+    [sorted, pins, t],
   );
 
-  // Hide for fleets of 0 or 1 vehicle — there's nothing meaningful to pick.
-  if (vehicles.length <= 1) return null;
+  if (vehicles.length === 0 || (hideWhenSingle && vehicles.length === 1)) {
+    return null;
+  }
 
   return (
     <div
       className={cn(
-        'flex items-center gap-2 px-3 py-2 lg:px-4 lg:py-2 border-b border-[var(--glass-border)] shrink-0',
+        'flex min-w-0 items-center gap-2 px-3 py-2 lg:px-4 lg:py-2 border-b border-[var(--border-subtle)] shrink-0',
         className,
       )}
     >
-      <Car
-        aria-hidden="true"
-        className="h-4 w-4 shrink-0 text-[var(--text-muted)]"
-      />
-      <Select
-        aria-label={t('vehiclePicker.aria', 'Select vehicle')}
-        className="flex-1 !py-1.5 text-xs"
-        value={vehicleId != null ? String(vehicleId) : ''}
-        onChange={(e) => {
-          const next = Number(e.target.value);
-          setVehicleId(Number.isFinite(next) && next > 0 ? next : null);
-        }}
-        options={options}
-      />
+      <div className="relative min-w-0 flex-1" data-role="vehicle-picker-control">
+        <Combobox
+          label={t('vehiclePicker.aria', 'Select vehicle')}
+          hideLabel
+          selectOnly
+          noClearButton
+          icon={<Car aria-hidden="true" className="h-4 w-4" />}
+          inputClassName="h-11 min-w-0 cursor-pointer truncate rounded-shape-sm border-[var(--control-border)] bg-[var(--control-bg)] ps-10 pe-9 font-medium shadow-none hover:border-[var(--control-border-hover)] hover:bg-[var(--control-bg-hover)] focus:ring-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)] forced-colors:focus-visible:outline-[Highlight] motion-reduce:transition-none md:h-9"
+          listboxClassName="mt-2 rounded-shape-lg border-[var(--border-default)] p-1 shadow-e2 sm:start-auto sm:w-72"
+          optionClassName="rounded-shape-sm min-h-11 motion-reduce:transition-none md:min-h-9"
+          value={options.find((option) => option.value === String(vehicleId)) ?? null}
+          onChange={(option) => {
+            const next = Number(option?.value);
+            setVehicleId(Number.isFinite(next) && next > 0 ? next : null);
+          }}
+          options={options}
+          maxVisibleOptions={options.length}
+          getOptionKey={(option) => option.value}
+          getOptionLabel={(option) => option.label}
+          renderOption={(option, { selected }) => (
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 flex-1 break-words">{option.label}</span>
+              <Check aria-hidden="true" className={cn('h-4 w-4 shrink-0 text-[var(--text-primary)]', !selected && 'invisible')} />
+            </span>
+          )}
+        />
+      </div>
     </div>
   );
 }
-

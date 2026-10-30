@@ -1,15 +1,40 @@
+/**
+ * Fleet rollup returned by GET /analytics/fleet
+ * (internal/api/analytics/queries.go). The Go handler emits snake_case keys
+ * (total_distance_km, avg_efficiency_wh_km, vehicle_comparison, …); the
+ * client's camelCaseKeys() transform exposes the camelCase aliases this
+ * interface declares. Distances are kilometres and efficiency is Wh/km — the
+ * analytics-layer canonical units; convert at the render boundary via
+ * useUnits(). All values are non-null (the handler math.Rounds every field).
+ */
 export interface AnalyticsSummary {
   totalVehicles: number;
   totalDrives: number;
   totalChargingSessions: number;
   totalDistanceKm: number;
   totalEnergyKwh: number;
+  /** Total energy in watt-hours (Wh, SI). Mapped from the wire's kWh. */
+  totalEnergyWh: number;
+  /** Wire kWh reading (snake_case) consumed by the hook's SI mapper. */
+  total_energy_kwh?: number;
   totalCost: number;
   avgEfficiencyWhKm: number;
-  co2SavedKg: number;
+  /**
+   * Optional: the /analytics/fleet handler does NOT emit `co2_saved_kg`, so
+   * this resolves `undefined` on the wire. Consumers (QuickStatsPage) already
+   * read it defensively as `co2SavedKg ?? 0`; typing it optional keeps the
+   * contract honest instead of promising a value the endpoint never sends.
+   */
+  co2SavedKg?: number;
   vehicleComparison: VehicleComparisonEntry[];
 }
 
+/**
+ * One row of the fleet comparison table. `id` is the vehicle identifier: the
+ * backend serialises it as a JSON number (int64), but the frontend types and
+ * keys it as a string since it is only ever used as a React `key`. `distance`
+ * is kilometres and `efficiency` is Wh/km — convert at the render boundary.
+ */
 export interface VehicleComparisonEntry {
   id: string;
   name: string;
@@ -78,6 +103,7 @@ export interface DailyMileageResponse {
 }
 
 export interface CostBreakdown {
+  vehicle_id: number;
   total_charging_cost: number;
   total_wh: number;
   total_sessions: number;
@@ -92,7 +118,9 @@ export interface CostBreakdown {
   maintenance_savings_estimate: number;
   months_of_ownership: number;
   gas_price: number;
+  gas_unit: 'gallon' | 'liter';
   gas_efficiency_mpg: number;
+  base_cost_per_kwh: number;
   monthly_breakdown: MonthlyCostEntry[];
 }
 
@@ -100,8 +128,51 @@ export interface MonthlyCostEntry {
   month: string;
   ev_cost: number;
   equiv_gas_cost: number;
+  savings: number;
   cumulative_savings: number;
   energy_wh: number;
+}
+
+export type TcoLedgerCategory =
+  | 'payment'
+  | 'insurance'
+  | 'maintenance'
+  | 'service'
+  | 'tires'
+  | 'accessories'
+  | 'depreciation'
+  | 'other';
+
+export interface TcoLedgerEntry {
+  id: number;
+  vehicle_id: number;
+  category: TcoLedgerCategory;
+  amount: number;
+  currency: string;
+  incurred_on: string;
+  note: string;
+  created_at: string;
+}
+
+export interface TcoLedgerTotals {
+  by_category: Partial<Record<TcoLedgerCategory, number>>;
+  grand_total: number;
+  entries: number;
+}
+
+export interface TcoLedgerResponse {
+  vehicle_id: number;
+  entries: TcoLedgerEntry[];
+  totals: TcoLedgerTotals;
+}
+
+export interface TcoLedgerCreate {
+  vehicle_id: number;
+  category: TcoLedgerCategory;
+  amount: number;
+  currency?: string;
+  incurred_on: string;
+  note?: string;
 }
 
 export interface TimelineEvent {
@@ -120,12 +191,17 @@ export interface StateSummary {
 export interface WeeklyDigestData {
   drives: number;
   distanceKm: number;
-  energyKwh: number;
   cost: number;
   efficiency: number;
   prevDrives: number;
   prevDistanceKm: number;
-  prevEnergyKwh: number;
   prevCost: number;
   prevEfficiency: number;
+  /** Weekly energy in watt-hours (Wh, SI). Mapped from the wire's kWh. */
+  energyWh: number;
+  /** Prior-week energy in watt-hours (Wh, SI). Mapped from the wire's kWh. */
+  prevEnergyWh: number;
+  /** Wire kWh readings (snake_case) consumed by the hook's SI mapper. */
+  energy_kwh?: number;
+  prev_energy_kwh?: number;
 }

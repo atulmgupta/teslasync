@@ -1,6 +1,24 @@
-/** Types for battery & energy domain */
+/**
+ * Battery & energy domain types.
+ *
+ * Every interface here mirrors the JSON wire contract emitted by the Go
+ * energy/battery/analytics handlers (snake_case keys — keep these in sync with
+ * the handler response maps in internal/api/{energy,battery,batterycells,
+ * batterydegradation,energyflow,rangeproj,sleep}).
+ *
+ * Units are mixed and intentional. Most figures are SI base units
+ * (`*_wh`, `*_m`, `*_wh_per_m`, `*_kg`), but a handful of fields still carry the
+ * legacy display-unit suffixes the backend continues to emit today
+ * (`*_km`, `*_min`, `*_kwh`). Read whatever the API returns verbatim — never
+ * convert inside a hook — and apply the user's unit preference at the render
+ * boundary via `useUnits()` + `@/lib/unitConversion`.
+ */
 
 export interface EnergyStats {
+  /** Echoed by the backend energy handler; optional for callers that don't need it. */
+  vehicle_id?: number;
+  /** Inclusive day count of the requested trailing window. */
+  period_days?: number;
   total_energy_used_wh: number;
   total_energy_charged_wh: number;
   total_wh: number;
@@ -72,8 +90,23 @@ export interface DegradationData {
   degradation_rate_pct_per_month: number;
   projected_80pct_date: string | null;
   projections: PredictiveProjection[];
+  horizon_outlook?: HorizonOutlook | null;
   risk_factors: RiskFactorData[];
   recommendations: string[];
+}
+
+export interface HorizonPoint {
+  years: number;
+  health_pct: number;
+  confidence_low: number;
+  confidence_high: number;
+}
+
+export interface HorizonOutlook {
+  points: HorizonPoint[];
+  data_months: number;
+  slope_per_year: number;
+  has_enough_data: boolean;
 }
 
 export interface DegradationTrend {
@@ -97,6 +130,7 @@ export interface ChargingHabits {
   deep_discharge_count: number;
   charge_to_full_count: number;
   high_soc_count: number;
+  avg_energy_per_session: number;
   total_count: number;
 }
 
@@ -115,26 +149,57 @@ export interface RiskFactorData {
 }
 
 export interface BatteryHealthAnalytics {
+  vehicle_id: number;
   current_soh: number;
-  estimated_capacity: number;
-  original_capacity: number;
-  degradation_rate_yr: number;
+  estimated_capacity_wh: number;
+  original_capacity_wh: number;
+  degradation_rate_pct_per_year: number;
   battery_age_months: number;
   total_cycles: number;
-  avg_depth_of_discharge: number;
+  avg_depth_of_discharge_pct: number;
   fast_charge_pct: number;
   full_charge_pct: number;
   charge_habits_score: number;
-  temp_exposure_score: number;
+  stress_level: 'Low' | 'Medium' | 'High';
+  temp_exposure_score: number | null;
+  temp_exposure_reason: string | null;
   history: BatteryHealthSnapshot[];
+  prediction: DegradationPrediction;
+  projections: PredictiveProjection[];
+  charging_habits: ChargingHabits;
+  risk_factors: RiskFactorData[];
+  recommendations: string[];
+  charging_analysis: BatteryChargingAnalysis;
+  capacity_source: string;
 }
 
 export interface BatteryHealthSnapshot {
   date: string;
-  odometer: number;
+  odometer_m: number;
   soh_pct: number;
   capacity_wh: number;
-  range_km: number;
+  range_m: number;
+}
+
+export interface ChargeLevelBucket {
+  min_soc_pct: number;
+  max_soc_pct: number;
+  start_count: number;
+  end_count: number;
+}
+
+export interface BatteryChargingAnalysis {
+  charge_level_distribution: ChargeLevelBucket[];
+  avg_start_soc_pct: number | null;
+  avg_end_soc_pct: number | null;
+  ac_session_count: number;
+  dc_session_count: number;
+  supercharger_count: number;
+  dc_fast_count: number;
+  deep_discharge_count: number;
+  ac_energy_wh: number;
+  dc_energy_wh: number;
+  total_sessions: number;
 }
 
 export interface EnergyFlowData {
@@ -148,22 +213,41 @@ export interface EnergyFlowData {
 }
 
 export interface VampireDrainStats {
-  avg_drain_rate: number;
-  total_range_lost: number;
-  total_hours: number;
   event_count: number;
-  avg_sentry_drain: number;
-  avg_nosentry_drain: number;
+  total_observed_hours: number;
+  avg_drain_pct_per_day: number | null;
+  median_drain_pct_per_day: number | null;
+  p95_drain_pct_per_day: number | null;
+  sample_window_days: number;
 }
 
 export interface VampireDrainEvent {
-  id: number;
-  start_date: string;
+  started_at: string;
+  ended_at: string;
   duration_hours: number;
-  battery_lost: number;
-  drain_rate_pct_per_hour: number;
-  outside_temp_avg: number | null;
-  sentry_mode: boolean;
+  start_battery_pct: number;
+  end_battery_pct: number;
+  drain_pct: number;
+  drain_pct_per_day: number;
+  /** SI degrees Celsius; currently nullable when no ambient sample is joined. */
+  ambient_temp_c_avg: number | null;
+}
+
+export interface VampireDrainEventsResponse {
+  vehicle_id: number;
+  events: VampireDrainEvent[];
+}
+
+export interface VampireDrainWatch {
+  status: 'ok' | 'watch' | 'alert';
+  threshold_pct_per_day: number;
+  avg_drain_pct_per_day: number | null;
+  events_evaluated: number;
+  breach_streak: number;
+  breaches_last_7_days: number;
+  worst_event: VampireDrainEvent | null;
+  cold_note?: string | null;
+  recommendation: string;
 }
 
 export interface ProjectedRangeData {
@@ -176,29 +260,62 @@ export interface ProjectedRangeData {
   avg_daily_km: number;
 }
 
+export interface SleepStateDistributionRow {
+  state?: string | null;
+  /** Count of FSM transitions whose destination was `state`. */
+  count?: number | null;
+  /**
+   * Reconstructed dwell minutes. The current backend intentionally emits
+   * zero until transition-pair dwell reconstruction is implemented.
+   */
+  total_minutes?: number | null;
+}
+
+export interface SleepSentryGroup {
+  sentry_mode?: boolean | null;
+  count?: number | null;
+  avg_drain_rate?: number | null;
+  avg_duration_hours?: number | null;
+  avg_battery_lost?: number | null;
+  /** Average outside temperature in SI degrees Celsius. */
+  avg_temp?: number | null;
+}
+
 export interface SleepEfficiencyData {
-  sleep_efficiency_pct: number;
-  time_to_sleep_avg_min: number;
-  sentry_on_drain_rate: number;
-  sentry_off_drain_rate: number;
-  sentry_monthly_cost: number;
-  sentry_monthly_kwh: number;
-  sentry_extra_drain_rate: number;
-  sentry_extra_monthly_kwh: number;
-  sentry_extra_monthly_cost: number;
-  state_distribution: { state: string; total_minutes: number }[];
-  sentry_comparison: { sentry_mode: boolean; avg_drain_rate: number; avg_battery_lost: number }[];
-  recent_events: SleepDrainEvent[];
+  vehicle_id?: number | null;
+  period_days?: number | null;
+  sleep_efficiency_pct?: number | null;
+  time_to_sleep_avg_min?: number | null;
+  sentry_on_drain_rate?: number | null;
+  sentry_off_drain_rate?: number | null;
+  sentry_monthly_cost?: number | null;
+  sentry_monthly_kwh?: number | null;
+  sentry_extra_drain_rate?: number | null;
+  sentry_extra_monthly_kwh?: number | null;
+  sentry_extra_monthly_cost?: number | null;
+  /** Estimated battery capacity in SI watt-hours. */
+  battery_capacity_wh?: number | null;
+  capacity_source?: string | null;
+  base_cost_per_kwh?: number | null;
+  total_events?: number | null;
+  avg_sentry_duration_hours?: number | null;
+  state_distribution?: SleepStateDistributionRow[] | null;
+  sentry_comparison?: SleepSentryGroup[] | null;
+  recent_events?: SleepDrainEvent[] | null;
 }
 
 export interface SleepDrainEvent {
-  id: number;
-  start_date: string;
-  duration_hours: number;
-  battery_lost: number;
-  drain_rate: number;
-  sentry_mode: boolean;
-  outside_temp: number | null;
+  id?: number | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  duration_hours?: number | null;
+  battery_lost?: number | null;
+  drain_rate?: number | null;
+  sentry_mode?: boolean | null;
+  /** Outside temperature in SI degrees Celsius. */
+  outside_temp?: number | null;
+  start_battery?: number | null;
+  end_battery?: number | null;
 }
 
 // Tesla Energy Site History types
@@ -308,6 +425,17 @@ export interface TeslaEnergyLiveStatus {
   raw_json?: string;
   timestamp: string;
   fetched_at: string;
+}
+
+export interface SolarChargeAdvice {
+  verdict: 'charge_now' | 'charge_soon' | 'wait' | 'no_data';
+  surplus_w: number;
+  solar_w: number;
+  home_w: number;
+  battery_charge_w: number;
+  recommended_amps: number;
+  snapshot_age_s: number;
+  explanation: string;
 }
 
 // Time-of-Use settings payload sent to Tesla API

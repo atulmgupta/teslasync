@@ -2,39 +2,48 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DoorOpen } from 'lucide-react';
 import { Badge } from '@/components/ui';
+import { useDataState } from '@/hooks/useDataState';
 import { useVehicles, useSecurityLatest } from '@/api/hooks/useVehicles';
 import { asNonEmptyString } from '@/lib/typeGuards';
 import { WidgetStatusGrid, type StatusCell } from './shared';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
 
-type DoorWindowState = 'closed' | 'open' | 'partial' | 'unknown';
+// Exported for direct unit testing of the parse/label branches; the component
+// remains the module's default export and its behaviour is unchanged.
+export type DoorWindowState = 'closed' | 'open' | 'partial' | 'unknown';
 
-function toGridStatus(state: DoorWindowState): StatusCell['status'] {
+export function toGridStatus(state: DoorWindowState): StatusCell['status'] {
   if (state === 'closed') return 'ok';
   if (state === 'open' || state === 'partial') return 'warning';
   return 'unknown';
 }
 
-function toValueLabel(state: DoorWindowState, t: (key: string, fallback: string) => string): string {
+export function toValueLabel(state: DoorWindowState, t: (key: string, fallback: string) => string): string {
   if (state === 'closed') return t('widget.doorWindow.closed', 'Closed');
   if (state === 'open') return t('widget.doorWindow.open', 'Open');
   if (state === 'partial') return t('widget.doorWindow.partial', 'Partial');
   return '—';
 }
 
-function parseWindowState(val: unknown): DoorWindowState {
+export function parseWindowState(val: unknown): DoorWindowState {
   // Backend may emit window state as a native boolean.
   if (typeof val === 'boolean') return val ? 'open' : 'closed';
   const raw = asNonEmptyString(val);
   if (!raw) return 'unknown';
-  const lower = raw.toLowerCase();
-  if (lower === 'closed') return 'closed';
+  // Tesla's WindowState enum arrives as (optionally "WindowState"-prefixed)
+  // "Closed" | "PartiallyOpen" | "Opened" | "Unknown", with a legacy "0"
+  // sentinel meaning closed. Match defensively so an "Unknown" (or a prefixed
+  // "WindowStateClosed") value is never mis-reported as an open window — the
+  // old `=== 'closed'` / fall-through-to-'open' logic flagged both as open.
+  const lower = raw.toLowerCase().replace(/windowstate/g, '');
+  if (lower.includes('closed') || lower === '0') return 'closed';
   if (lower.includes('vent') || lower.includes('partial')) return 'partial';
-  return 'open';
+  if (lower.includes('open')) return 'open';
+  return 'unknown';
 }
 
-function parseDoorStates(doorState: unknown): Record<string, DoorWindowState> {
+export function parseDoorStates(doorState: unknown): Record<string, DoorWindowState> {
   const result: Record<string, DoorWindowState> = {
     fl: 'unknown',
     fr: 'unknown',
@@ -52,12 +61,18 @@ function parseDoorStates(doorState: unknown): Record<string, DoorWindowState> {
 
   const parts = raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 
-  const hasAllClosed = parts.some((p) => p === 'all_closed' || p === 'allclosed');
+  const hasAllClosed = parts.some((p) => p === 'all_closed' || p === 'allclosed' || p === 'closed');
   if (hasAllClosed) {
     return { fl: 'closed', fr: 'closed', rl: 'closed', rr: 'closed' };
   }
 
-  if (parts.length > 0) {
+  const hasAllOpen = parts.some((p) => p === 'all_open' || p === 'allopen');
+  if (hasAllOpen) {
+    return { fl: 'open', fr: 'open', rl: 'open', rr: 'open' };
+  }
+
+  // A list of open doors is exhaustive; an unknown enum is not such a list.
+  if (parts.some((part) => part.includes('open'))) {
     result.fl = 'closed';
     result.fr = 'closed';
     result.rl = 'closed';
@@ -73,6 +88,14 @@ function parseDoorStates(doorState: unknown): Record<string, DoorWindowState> {
     else if (part.includes('front') && part.includes('right') && part.includes('open')) result.fr = 'open';
     else if (part.includes('rear') && part.includes('left') && part.includes('open')) result.rl = 'open';
     else if (part.includes('rear') && part.includes('right') && part.includes('open')) result.rr = 'open';
+    else if (part.includes('driver') && part.includes('front') && part.includes('closed')) result.fl = 'closed';
+    else if (part.includes('passenger') && part.includes('front') && part.includes('closed')) result.fr = 'closed';
+    else if (part.includes('driver') && part.includes('rear') && part.includes('closed')) result.rl = 'closed';
+    else if (part.includes('passenger') && part.includes('rear') && part.includes('closed')) result.rr = 'closed';
+    else if (part.includes('front') && part.includes('left') && part.includes('closed')) result.fl = 'closed';
+    else if (part.includes('front') && part.includes('right') && part.includes('closed')) result.fr = 'closed';
+    else if (part.includes('rear') && part.includes('left') && part.includes('closed')) result.rl = 'closed';
+    else if (part.includes('rear') && part.includes('right') && part.includes('closed')) result.rr = 'closed';
     else if (part === 'open') {
       result.fl = 'open';
       result.fr = 'open';
@@ -86,12 +109,16 @@ function parseDoorStates(doorState: unknown): Record<string, DoorWindowState> {
 
 export default function DoorWindowStatusWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
+  const vehicleQuery = useVehicles();
+  const { data: vehicles } = vehicleQuery;
+  const vehicleState = useDataState(vehicleQuery);
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
-  const { data: securityData, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch } = useSecurityLatest(id, 5_000);
+  const query = useSecurityLatest(id, 5_000);
+  const { data: securityData, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = query;
+  const state = useDataState(query, { provenance: 'live' });
+  const displayState = id === 0 && (vehicleState.fatalError || vehicleQuery.isLoading) ? vehicleState : state;
 
   const isCompact = size.cols === 1 && size.rows === 1;
-  const isTall = size.rows >= 2;
 
   const doors = useMemo(() => parseDoorStates(securityData?.door_state), [securityData?.door_state]);
 
@@ -104,80 +131,82 @@ export default function DoorWindowStatusWidget({ vehicleId, size }: WidgetProps)
 
   const openDoorCount = Object.values(doors).filter((s) => s === 'open').length;
   const openWindowCount = Object.values(windows).filter((s) => s !== 'closed' && s !== 'unknown').length;
+  const doorsKnown = Object.values(doors).every((s) => s !== 'unknown');
+  const windowsKnown = Object.values(windows).every((s) => s !== 'unknown');
 
   const doorCells = useMemo<StatusCell[]>(() => {
     const positions = ['fl', 'fr', 'rl', 'rr'] as const;
     const labels: Record<string, string> = {
-      fl: t('widget.doorWindow.fl', 'Front Left'),
-      fr: t('widget.doorWindow.fr', 'Front Right'),
-      rl: t('widget.doorWindow.rl', 'Rear Left'),
-      rr: t('widget.doorWindow.rr', 'Rear Right'),
+      fl: t('widget.doorWindow.fl', 'Front left'),
+      fr: t('widget.doorWindow.fr', 'Front right'),
+      rl: t('widget.doorWindow.rl', 'Rear left'),
+      rr: t('widget.doorWindow.rr', 'Rear right'),
     };
+    const doorLabel = t('widget.doorWindow.door', 'door');
     return positions.map((pos) => ({
       id: `door-${pos}`,
-      label: labels[pos],
+      label: `${labels[pos]} ${doorLabel}`,
       status: toGridStatus(doors[pos]),
-      value: toValueLabel(doors[pos], t),
+      statusLabel: toValueLabel(doors[pos], t),
     }));
   }, [doors, t]);
 
   const windowCells = useMemo<StatusCell[]>(() => {
     const positions = ['fl', 'fr', 'rl', 'rr'] as const;
     const labels: Record<string, string> = {
-      fl: t('widget.doorWindow.fl', 'Front Left'),
-      fr: t('widget.doorWindow.fr', 'Front Right'),
-      rl: t('widget.doorWindow.rl', 'Rear Left'),
-      rr: t('widget.doorWindow.rr', 'Rear Right'),
+      fl: t('widget.doorWindow.fl', 'Front left'),
+      fr: t('widget.doorWindow.fr', 'Front right'),
+      rl: t('widget.doorWindow.rl', 'Rear left'),
+      rr: t('widget.doorWindow.rr', 'Rear right'),
     };
+    const windowLabel = t('widget.doorWindow.window', 'window');
     return positions.map((pos) => ({
       id: `window-${pos}`,
-      label: labels[pos],
+      label: `${labels[pos]} ${windowLabel}`,
       status: toGridStatus(windows[pos]),
-      value: toValueLabel(windows[pos], t),
+      statusLabel: toValueLabel(windows[pos], t),
     }));
   }, [windows, t]);
 
+  const cells: StatusCell[] = [...doorCells, ...windowCells];
+
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.doorWindow.title', 'Door & Window Status')}
-      icon={<DoorOpen className="h-3.5 w-3.5 text-neon-cyan" />}
+      title={isCompact ? undefined : t('widget.doorWindow.title', 'Door & window status')}
+      icon={<DoorOpen className="h-3.5 w-3.5" aria-hidden="true" />}
       loading={isLoading}
-      error={error ? String(error) : null}
+      dataState={{ ...displayState, status: displayState.status === 'initial' && !isLoading && !vehicleQuery.isLoading ? 'unavailable' : displayState.status }}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => refetch()}
+      refreshIntervalMs={5_000}
+      onRefresh={() => { if (id > 0) void refetch(); else void vehicleQuery.refetch(); }}
     >
       {securityData ? (
         isCompact ? (
-          <div className="flex flex-col items-center justify-center h-full gap-1">
-            <Badge variant={openDoorCount === 0 ? 'success' : 'warning'} size="sm">
-              {openDoorCount === 0
+          <div className="flex min-w-0 flex-col items-start justify-center h-full gap-2">
+            <Badge variant={openDoorCount > 0 ? 'warning' : doorsKnown ? 'success' : 'neutral'} size="sm">
+              {openDoorCount === 0 && !doorsKnown
+                ? t('widget.doorWindow.doorsUnknown', 'Doors unknown')
+                : openDoorCount === 0
                 ? t('widget.doorWindow.doorsAllClosed', 'Doors ✓')
                 : `${openDoorCount} ${t('widget.doorWindow.doorsOpen', 'door(s) open')}`}
             </Badge>
-            <Badge variant={openWindowCount === 0 ? 'success' : 'warning'} size="sm">
-              {openWindowCount === 0
+            <Badge variant={openWindowCount > 0 ? 'warning' : windowsKnown ? 'success' : 'neutral'} size="sm">
+              {openWindowCount === 0 && !windowsKnown
+                ? t('widget.doorWindow.windowsUnknown', 'Windows unknown')
+                : openWindowCount === 0
                 ? t('widget.doorWindow.windowsAllClosed', 'Windows ✓')
                 : `${openWindowCount} ${t('widget.doorWindow.windowsOpen', 'window(s) open')}`}
             </Badge>
           </div>
         ) : (
-          <div className={isTall ? 'space-y-4' : 'space-y-2'}>
-            <div>
-              <h4 className="text-[10px] font-medium text-[var(--text-muted)] uppercase tracking-wider mb-1.5">
-                {t('widget.doorWindow.doors', 'Doors')}
-              </h4>
-              <WidgetStatusGrid cells={doorCells} cols={2} />
-            </div>
-            <div>
-              <h4 className="text-[10px] font-medium text-[var(--text-muted)] uppercase tracking-wider mb-1.5">
-                {t('widget.doorWindow.windows', 'Windows')}
-              </h4>
-              <WidgetStatusGrid cells={windowCells} cols={2} />
-            </div>
-          </div>
+          <WidgetStatusGrid
+            cells={cells}
+            cols={2}
+            compact={size.cols === 2 && size.rows === 2}
+          />
         )
       ) : (
         <WidgetStatusGrid

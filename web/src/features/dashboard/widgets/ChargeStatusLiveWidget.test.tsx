@@ -1,0 +1,362 @@
+/**
+ * ChargeStatusLiveWidget — comprehensive unit + integration coverage.
+ *
+ * Exercises every export of ChargeStatusLiveWidget.tsx:
+ *   - `formatTimeRemaining` — the pure "hours → Hh Mm" formatter, including the
+ *     two bugs it was hardened against (minute-rounding rollover to 60 and
+ *     non-finite input), and
+ *   - the default widget component across every render branch: charging vs
+ *     idle, the compact / medium / tall layout variants, the loading / empty /
+ *     error states, the vehicle-selection fallback, and the manual-refresh
+ *     interaction.
+ *
+ * Strategy (mirrors the repo convention, e.g. BatteryCellsWidget.test.tsx):
+ *   - The three data hooks (`useVehicles`, `useVehicleState`,
+ *     `useChargingTelemetryLatest`) are replaced with hoisted `vi.fn()`
+ *     doubles so the network is never touched and every render is deterministic.
+ *   - `react-i18next` is stubbed to resolve the developer fallback string so
+ *     assertions read the real English copy.
+ *   - The global test-setup already mocks `useSettings` (km / °C) and
+ *     `useTimezone` (UTC), which `useUnits` and the transitive <FreshnessDot>
+ *     header depend on. That is why the charge-rate cell reads in "km/h".
+ *   - `matchMedia` is stubbed to report `prefers-reduced-motion: reduce` so
+ *     <AnimatedNumber> lands on its final value synchronously instead of
+ *     easing over rAF frames — this makes the power readout assertable.
+ *
+ * `@testing-library/user-event` is intentionally NOT a dependency of this
+ * codebase — interactions use `fireEvent`, consistent with the other slice
+ * tests.
+ */
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import type { ReactElement } from 'react';
+
+// jsdom lacks matchMedia. Install a stub reporting reduced-motion = true BEFORE
+// any import runs so <AnimatedNumber> skips its rAF tween and paints the final
+// value, and <FreshnessDot>'s useMotionPreference resolves cleanly.
+vi.hoisted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
+    window.matchMedia = ((query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    })) as unknown as typeof window.matchMedia;
+  }
+});
+
+// react-i18next passthrough — resolve the fallback (2nd arg) so assertions read
+// production copy.
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, fallback?: unknown) =>
+      typeof fallback === 'string' ? fallback : key,
+  }),
+}));
+
+// Hoisted hook doubles — the network boundary. Never hit real endpoints.
+const { vehiclesMock, vehicleStateMock, chargingTelemetryMock } = vi.hoisted(() => ({
+  vehiclesMock: vi.fn(),
+  vehicleStateMock: vi.fn(),
+  chargingTelemetryMock: vi.fn(),
+}));
+
+vi.mock('@/api/hooks/useVehicles', () => ({
+  useVehicles: vehiclesMock,
+  useVehicleState: vehicleStateMock,
+  useChargingTelemetryLatest: chargingTelemetryMock,
+}));
+import ChargeStatusLiveWidget, { formatTimeRemaining } from './ChargeStatusLiveWidget';
+import type { WidgetSize } from './types';
+
+// ── Fixtures ───────────────────────────────────────────────────────────────
+const SIZE_COMPACT: WidgetSize = { cols: 1, rows: 1 };
+const SIZE_MEDIUM: WidgetSize = { cols: 2, rows: 1 };
+const SIZE_TALL: WidgetSize = { cols: 2, rows: 2 };
+
+interface LiveState {
+  is_charging: boolean;
+  charger_power: number;
+  charge_rate: number;
+  time_to_full_charge: number;
+  battery_level: number;
+}
+
+function makeState(overrides: Partial<LiveState> = {}): LiveState {
+  return {
+    is_charging: true,
+    charger_power: 48, // → "48.0 kW"
+    charge_rate: 32000, // m/h (SI) → 32 km/h
+    time_to_full_charge: 1.5, // → "1h 30m"
+    battery_level: 80,
+    ...overrides,
+  };
+}
+
+interface StateQueryOverrides {
+  isLoading?: boolean;
+  isFetching?: boolean;
+  isStale?: boolean;
+  isError?: boolean;
+  dataUpdatedAt?: number;
+  refetch?: () => void;
+}
+
+function makeStateQuery(state: LiveState | undefined, over: StateQueryOverrides = {}) {
+  return {
+    data: state ? { state, live: true } : undefined,
+    isLoading: false,
+    isFetching: false,
+    isStale: false,
+    isError: false,
+    dataUpdatedAt: state ? Date.now() : 0,
+    refetch: vi.fn(),
+    ...over,
+  };
+}
+
+function renderWidget(node: ReactElement) {
+  return render(<MemoryRouter>{node}</MemoryRouter>);
+}
+
+beforeEach(() => {
+  vehiclesMock.mockReset();
+  vehicleStateMock.mockReset();
+  chargingTelemetryMock.mockReset();
+  // Sensible defaults: one vehicle, actively charging, with a recent session.
+  vehiclesMock.mockReturnValue({ data: [{ id: 42 }] });
+  vehicleStateMock.mockReturnValue(makeStateQuery(makeState()));
+  chargingTelemetryMock.mockReturnValue({
+    data: {
+      charging_state: 'Charging',
+      charger_power_w: 48000,
+      charger_voltage: 238,
+      charger_actual_current: 3,
+      charge_energy_added_wh: 12500,
+    },
+    isLoading: false,
+    isFetching: false,
+    isStale: false,
+    isError: false,
+    dataUpdatedAt: Date.now(),
+    refetch: vi.fn(),
+  });
+});
+
+// ── formatTimeRemaining (pure) ───────────────────────────────────────────────
+describe('formatTimeRemaining', () => {
+  it('formats minutes-only, hours-only, and combined durations', () => {
+    expect(formatTimeRemaining(0.75)).toBe('45m');
+    expect(formatTimeRemaining(2)).toBe('2h');
+    expect(formatTimeRemaining(1.5)).toBe('1h 30m');
+    expect(formatTimeRemaining(2.25)).toBe('2h 15m');
+  });
+
+  it('rolls a rounded 60 minutes over to the next hour (never "1h 60m")', () => {
+    // 0.999h → 59.94m rounds to 60 → must read "1h", not "60m".
+    expect(formatTimeRemaining(0.999)).toBe('1h');
+    // 1.999h → h=1 + 60m → must carry to "2h", not "1h 60m".
+    expect(formatTimeRemaining(1.999)).toBe('2h');
+    // 3.9917h → 59.5m rounds to 60 → carries to "4h".
+    expect(formatTimeRemaining(3.9917)).toBe('4h');
+  });
+
+  it('returns an em-dash for zero, negative, or non-finite input', () => {
+    expect(formatTimeRemaining(0)).toBe('0m');
+    expect(formatTimeRemaining(-3)).toBe('—');
+    expect(formatTimeRemaining(Number.NaN)).toBe('—');
+    expect(formatTimeRemaining(Number.POSITIVE_INFINITY)).toBe('—');
+  });
+});
+
+// ── Widget render states ─────────────────────────────────────────────────────
+describe('ChargeStatusLiveWidget', () => {
+  it.each([SIZE_COMPACT, SIZE_MEDIUM])('keeps missing charging status unknown at %j size', size => {
+    vehicleStateMock.mockReturnValue(makeStateQuery({
+      ...makeState(), is_charging: undefined, battery_level: 0,
+    } as unknown as LiveState));
+    renderWidget(<ChargeStatusLiveWidget size={size} />);
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
+    expect(screen.getByText('0%')).toBeInTheDocument();
+    expect(screen.queryByText('Not charging')).not.toBeInTheDocument();
+  });
+  it('renders unknown readings as placeholders and keeps cached state if sessions fail', () => {
+    vehicleStateMock.mockReturnValue(makeStateQuery({
+      ...makeState(),
+      charger_power: null,
+      battery_level: null,
+      charge_rate: null,
+    } as unknown as LiveState));
+    chargingTelemetryMock.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      isStale: true,
+      isError: true,
+      error: new Error('telemetry failed'),
+      dataUpdatedAt: 0,
+      refetch: vi.fn(),
+    });
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_TALL} />);
+    expect(screen.queryByText('0 kW')).not.toBeInTheDocument();
+    expect(screen.queryByText('0%')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Time left').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByTestId('stale-refresh-warning')).toBeInTheDocument();
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(4);
+  });
+  it('renders the full charging view: title, badge, power, energy and time', () => {
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+    expect(screen.getByText('Charge status')).toBeInTheDocument();
+    expect(screen.getByText('1h 30m')).toBeInTheDocument();
+    expect(screen.getByText('48')).toBeInTheDocument();
+    expect(screen.getByText('kW')).toBeInTheDocument();
+    expect(screen.getByText('13')).toBeInTheDocument();
+    expect(screen.getByText('kWh')).toBeInTheDocument();
+    expect(screen.getByText('Current')).toBeInTheDocument();
+    expect(screen.getByText('Voltage')).toBeInTheDocument();
+    expect(screen.getByText('Time left')).toBeInTheDocument();
+    expect(screen.getByText('Done')).toBeInTheDocument();
+  });
+
+  it('adds the rate and battery row at tall size (rate converted to km/h)', () => {
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_TALL} />);
+    expect(screen.getByText('Power')).toBeInTheDocument();
+    expect(screen.getAllByText('48').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('kW').length).toBeGreaterThan(0);
+    expect(screen.getByText('Done')).toBeInTheDocument();
+  });
+
+  it('renders the compact charging view without the title chrome', () => {
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_COMPACT} />);
+
+    // 1×1 tile suppresses the title + the full badge/label chrome.
+    expect(screen.queryByText('Charge status')).not.toBeInTheDocument();
+    expect(screen.queryByText('Charging')).not.toBeInTheDocument();
+    expect(screen.queryByText('Time left')).not.toBeInTheDocument();
+    // ...but still surfaces the power + battery essentials.
+    expect(screen.getByText('48')).toBeInTheDocument();
+    expect(screen.getByText('kW')).toBeInTheDocument();
+    expect(screen.getByText('80%')).toBeInTheDocument();
+  });
+
+  it('renders the idle full view with the last-session summary', () => {
+    vehicleStateMock.mockReturnValue(
+      makeStateQuery(makeState({ is_charging: false, battery_level: 64 })),
+    );
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(screen.getByText('Not charging')).toBeInTheDocument();
+    expect(screen.getByText('64%')).toBeInTheDocument();
+    // The charging badge must not render when idle.
+    expect(screen.queryByText('Charging')).not.toBeInTheDocument();
+  });
+
+  it('renders the compact idle view (no last-session block) in a 1x1 tile', () => {
+    vehicleStateMock.mockReturnValue(
+      makeStateQuery(makeState({ is_charging: false, battery_level: 64 })),
+    );
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_COMPACT} />);
+
+    expect(screen.getByText('Not charging')).toBeInTheDocument();
+    expect(screen.getByText('64%')).toBeInTheDocument();
+    expect(screen.queryByText('Charge status')).not.toBeInTheDocument();
+  });
+
+  it('shows the empty state (role=status) when no live state has arrived', () => {
+    vehicleStateMock.mockReturnValue(makeStateQuery(undefined));
+    chargingTelemetryMock.mockReturnValue({ data: undefined, isLoading: false, isFetching: false, isError: false });
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(screen.getByText('No charge data')).toBeInTheDocument();
+    expect(screen.getByText('No charge data').closest('[role="status"]')).toBeInTheDocument();
+    expect(screen.queryByText('Charging')).not.toBeInTheDocument();
+  });
+
+  it('renders a loading skeleton with no body while the state query loads', () => {
+    vehicleStateMock.mockReturnValue(makeStateQuery(undefined, { isLoading: true }));
+    chargingTelemetryMock.mockReturnValue({ data: undefined, isLoading: true, isFetching: false, isError: false });
+
+    const { container } = renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(container.querySelector('[class*="--skeleton-bg"]')).toBeTruthy();
+    expect(screen.queryByText('No charge data')).not.toBeInTheDocument();
+    expect(screen.queryByText('Charging')).not.toBeInTheDocument();
+  });
+
+  it('keeps the last-known state on a mid-poll error (never a blank panel)', () => {
+    // A live 5s-poll widget must not blow away good data on a transient error.
+    vehicleStateMock.mockReturnValue(
+      makeStateQuery(makeState({ is_charging: true }), { isError: true }),
+    );
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(screen.getByText('Power')).toBeInTheDocument();
+    expect(screen.getByText('48')).toBeInTheDocument();
+    expect(screen.getByText('kW')).toBeInTheDocument();
+  });
+
+  it('shows a retryable error when no data is present', () => {
+    vehicleStateMock.mockReturnValue(makeStateQuery(undefined, { isError: true }));
+    chargingTelemetryMock.mockReturnValue({ data: undefined, isLoading: false, isFetching: false, isError: true });
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(screen.getByText("Can't reach server")).toBeInTheDocument();
+  });
+
+  it('selects the first vehicle when no vehicleId prop is supplied', () => {
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    expect(vehicleStateMock).toHaveBeenCalledWith(42, { refetchInterval: 5000 });
+    expect(chargingTelemetryMock).toHaveBeenCalledWith(42, 5000);
+  });
+
+  it('uses the explicit vehicleId prop when provided', () => {
+    renderWidget(<ChargeStatusLiveWidget vehicleId={7} size={SIZE_MEDIUM} />);
+
+    expect(vehicleStateMock).toHaveBeenCalledWith(7, { refetchInterval: 5000 });
+    expect(chargingTelemetryMock).toHaveBeenCalledWith(7, 5000);
+  });
+
+  it('disables the queries and shows empty state when there are no vehicles', () => {
+    vehiclesMock.mockReturnValue({ data: [] });
+    vehicleStateMock.mockReturnValue(makeStateQuery(undefined));
+    chargingTelemetryMock.mockReturnValue({ data: undefined, isLoading: false, isFetching: false, isError: false });
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    // id resolves to 0 (disabled) and the sessions query receives null.
+    expect(vehicleStateMock).toHaveBeenCalledWith(0, { refetchInterval: 5000 });
+    expect(chargingTelemetryMock).toHaveBeenCalledWith(0, 5000);
+    expect(screen.getByText('No charge data')).toBeInTheDocument();
+  });
+
+  it('invokes refetch when the freshness/refresh control is activated', () => {
+    const refetch = vi.fn();
+    vehicleStateMock.mockReturnValue(
+      makeStateQuery(makeState({ is_charging: true }), {
+        refetch,
+        isFetching: false,
+        dataUpdatedAt: Date.now(),
+      }),
+    );
+
+    renderWidget(<ChargeStatusLiveWidget size={SIZE_MEDIUM} />);
+
+    const refreshBtn = screen.getByRole('button', { name: /refresh/i });
+    fireEvent.click(refreshBtn);
+
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+});

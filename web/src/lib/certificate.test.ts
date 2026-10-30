@@ -39,6 +39,8 @@ describe('generateCarbonCertificate', () => {
   it('includes the vehicle name', () => {
     generateCarbonCertificate(baseData)
     expect(capturedHTML).toContain('Model Y')
+    expect(capturedHTML).toMatch(/<link rel="stylesheet" href="[^"]+\/print\.css">/)
+    expect(capturedHTML).not.toContain('<style>')
   })
 
   it('calculates CO2 saved correctly', () => {
@@ -74,6 +76,14 @@ describe('generateCarbonCertificate', () => {
     expect(capturedHTML).toContain('Alice')
   })
 
+  it('HTML-escapes vehicle and owner names in the print document', () => {
+    generateCarbonCertificate({ ...baseData, vehicleName: '<img src=x>', ownerName: '<script>alert(1)</script>' })
+    expect(capturedHTML).not.toContain('<img src=x>')
+    expect(capturedHTML).not.toContain('<script>alert(1)</script>')
+    expect(capturedHTML).toContain('&lt;img src=x&gt;')
+    expect(capturedHTML).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+  })
+
   it('falls back to "TeslaSync User" when no owner name', () => {
     generateCarbonCertificate(baseData)
     expect(capturedHTML).toContain('TeslaSync User')
@@ -84,6 +94,11 @@ describe('generateCarbonCertificate', () => {
     // Should not throw
     expect(() => generateCarbonCertificate(baseData)).not.toThrow()
     expect(writeSpy).not.toHaveBeenCalled()
+  })
+
+  it('keeps audit markers out of the print document', () => {
+    generateCarbonCertificate(baseData)
+    expect(capturedHTML).not.toContain('tz-number-format')
   })
 
   it('contains certificate heading and TeslaSync branding', () => {

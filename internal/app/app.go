@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/ev-dev-labs/teslasync/internal/api"
+	apidatarepair "github.com/ev-dev-labs/teslasync/internal/api/datarepair"
 	apitelem "github.com/ev-dev-labs/teslasync/internal/api/telemetry"
 	"github.com/ev-dev-labs/teslasync/internal/audit"
 	"github.com/ev-dev-labs/teslasync/internal/cache"
@@ -22,6 +23,7 @@ import (
 	dbobs "github.com/ev-dev-labs/teslasync/internal/database/observability"
 	signaldb "github.com/ev-dev-labs/teslasync/internal/database/signal"
 	systemdb "github.com/ev-dev-labs/teslasync/internal/database/system"
+	dbuser "github.com/ev-dev-labs/teslasync/internal/database/user"
 	"github.com/ev-dev-labs/teslasync/internal/dataquality"
 	"github.com/ev-dev-labs/teslasync/internal/events"
 	"github.com/ev-dev-labs/teslasync/internal/flags"
@@ -84,12 +86,13 @@ type App struct {
 	InboundAPILogger   api.APICallLogger
 	OutboundAPILogSink httputil.APICallSink
 
-	// Telemetry pipeline (set only when cfg.FleetTelemetry.Enabled)
+	// Live read layers exist independently of Fleet Telemetry ownership.
 	TelemetryHandler    *apitelem.Handler
 	SignalStore         *sigsvc.Store
 	SignalHistoryWriter *signaldb.SignalHistoryWriter
 	StateReader         *sigsvc.LogStateReader
 	LiveSignalStore     sigsvc.LiveSignalStore
+	redisSignalCache    *sigsvc.RedisSignalCache
 
 	// Fleet telemetry pipeline subscriber resources
 	pipelineSubscriber *mqtt.PipelineSubscriber
@@ -118,6 +121,7 @@ type App struct {
 	SLOTracker        *slo.Tracker
 	DataQualityScorer *dataquality.Scorer
 	SyntheticRunner   *synthetic.Runner
+	DataRepairScanner *apidatarepair.Scanner
 
 	// Workers
 	Worker         *worker.Worker
@@ -125,9 +129,18 @@ type App struct {
 	GasPriceWorker *worker.GasPriceWorker
 
 	// Health watchdog state — kept on App so the watchdog goroutine
-	// can mutate it without an unbounded closure capture.
-	prevHealthState map[string]resilience.ComponentStatus
-	notifRepo       *dbnotif.NotificationRepo
+	// can mutate it without an unbounded closure capture. healthTracker
+	// converts raw HealthMonitor snapshots into edge-triggered,
+	// cooldown-debounced outage/recovery notification events (see
+	// health_notify.go); notifRepo/prefRepo are reused to fan those
+	// events out to enabled, preference-matching channels.
+	healthTracker       *componentHealthTracker
+	notifRepo           *dbnotif.NotificationRepo
+	prefRepo            *dbnotif.NotificationPreferenceRepo
+	onboardingRepo      *dbuser.OnboardingRepo
+	onboardingStateRepo *dbuser.OnboardingStateRepo
+	healthNotifications *componentNotificationCache
+	eventAlerts         *eventAlertObserver
 
 	// OpenAPI spec (best-effort; nil if not found at startup)
 	openAPISpec []byte
@@ -138,6 +151,19 @@ type App struct {
 
 	// HTTP server (assigned in Run)
 	server *http.Server
+
+	// drainServer is the ISOLATED internal listener that serves the
+	// Kubernetes preStop hook. It is deliberately separate from `server`
+	// so the pod-fatal drain endpoint is never published by the Service
+	// or the Ingress. See internal/app/drain.go.
+	//
+	// drainMu guards the pointer and drainOnce makes teardown idempotent:
+	// [App.Run] owns the ordered shutdown, but Close() and tests may also
+	// reach it, and an unsynchronised pointer produced a real
+	// double-shutdown race.
+	drainMu     sync.Mutex
+	drainOnce   sync.Once
+	drainServer *http.Server
 }
 
 // namedCloser pairs a closer fn with a label so shutdown logging is

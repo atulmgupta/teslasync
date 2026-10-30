@@ -1,14 +1,14 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Map as MapIcon } from 'lucide-react';
 import { CircleMarker } from '@/components/maps';
-import { Badge } from '@/components/ui';
 import { useVehiclePositions, useVehicles } from '@/api/hooks/useVehicles';
 import { WidgetShell } from './WidgetShell';
 import { WidgetMapView } from './shared';
 import type { WidgetProps } from './types';
+import { useDataState } from '@/hooks/useDataState';
+import { useRangeState } from '@/hooks/useRangeState';
 
-interface ClusterPoint {
+export interface ClusterPoint {
   lat: number;
   lon: number;
   count: number;
@@ -20,13 +20,15 @@ interface ClusterPoint {
  * Grid-based density clustering: bucket positions by rounded lat/lon,
  * count visits per bucket, then normalise to 0–1 intensity.
  */
-function clusterPositions(
+export function clusterPositions(
   positions: { latitude: number; longitude: number }[],
   precision: number,
 ): ClusterPoint[] {
   const buckets = new Map<string, { lat: number; lon: number; count: number }>();
 
   for (const p of positions) {
+    if (!p || !Number.isFinite(p.latitude) || !Number.isFinite(p.longitude) ||
+      Math.abs(p.latitude) > 90 || Math.abs(p.longitude) > 180) continue;
     if (p.latitude === 0 && p.longitude === 0) continue;
     const key = `${(p.latitude * precision | 0)}:${(p.longitude * precision | 0)}`;
     const existing = buckets.get(key);
@@ -56,8 +58,8 @@ function clusterPositions(
   return result;
 }
 
-function centroid(points: ClusterPoint[]): [number, number] {
-  if (points.length === 0) return [37.7749, -122.4194]; // fallback SF
+export function centroid(points: ClusterPoint[]): [number, number] | null {
+  if (points.length === 0) return null;
   let latSum = 0;
   let lonSum = 0;
   for (const p of points) {
@@ -68,12 +70,14 @@ function centroid(points: ClusterPoint[]): [number, number] {
 }
 
 /** Map intensity (0–1) to an RGBA colour string (cool cyan → hot magenta) */
-function intensityColor(intensity: number): string {
+export function intensityColor(intensity: number): string {
+  // Clamp so malformed intensities can never emit out-of-gamut channels.
+  const k = intensity < 0 ? 0 : intensity > 1 ? 1 : intensity;
   // Low: teal-500 → Mid: amber-500 → High: rose-500
-  const r = Math.round(20 + intensity * 225);
-  const g = Math.round(184 - intensity * 120);
-  const b = Math.round(166 + intensity * 60);
-  return `rgba(${r},${g},${b},${0.35 + intensity * 0.55})`;
+  const r = Math.round(20 + k * 225);
+  const g = Math.round(184 - k * 120);
+  const b = Math.round(166 + k * 60);
+  return `rgba(${r},${g},${b},${0.35 + k * 0.55})`;
 }
 
 export default function PositionHeatmapWidget({ vehicleId, size }: WidgetProps) {
@@ -81,17 +85,34 @@ export default function PositionHeatmapWidget({ vehicleId, size }: WidgetProps) 
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
+  const query = useVehiclePositions(id);
   const {
     data: positions,
     isLoading,
     isFetching,
     isStale,
     isError,
+    error,
     dataUpdatedAt,
     refetch,
-  } = useVehiclePositions(id);
-
-  const safePositions = positions ?? [];
+  } = query;
+  const { startInstant, endInstantExclusive } = useRangeState({ defaultPresetId: '30d' });
+  const safePositions = useMemo(() => {
+    const items = Array.isArray(positions) ? positions : [];
+    const startMs = Date.parse(startInstant);
+    const endMs = Date.parse(endInstantExclusive);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return items;
+    return items.filter((position) => {
+      const timestamp = position.ts;
+      if (!timestamp) return true;
+      const timestampMs = Date.parse(timestamp);
+      return !Number.isFinite(timestampMs) || (timestampMs >= startMs && timestampMs < endMs);
+    });
+  }, [positions, startInstant, endInstantExclusive]);
+  const dataState = useDataState({
+    ...query,
+    data: (error || isError) && safePositions.length === 0 ? undefined : !isLoading && !query.isPending ? query.data ?? null : query.data,
+  }, { provenance: 'historical' });
 
   // Higher precision = finer grid; use coarser grid for compact
   const isCompact = size.cols <= 1;
@@ -103,13 +124,16 @@ export default function PositionHeatmapWidget({ vehicleId, size }: WidgetProps) 
     [safePositions, precision],
   );
 
-  const center = useMemo(() => centroid(clusters), [clusters]);
-
-  const totalPositions = safePositions.length;
+  const center = useMemo<[number, number]>(() => centroid(clusters) ?? [0, 0], [clusters]);
   const isEmpty = clusters.length === 0;
 
   const shellProps = {
+    title: t('widget.positionHeatmap.title', 'Position heatmap'),
     loading: isLoading,
+    dataState,
+    // Forward the fetch error so a failure surfaces the shared QueryError
+    // panel instead of masquerading as the "No position data" empty state.
+    error: dataState.fatalError ? String(dataState.fatalError) : null,
     updatedAt: dataUpdatedAt,
     isFetching,
     isStale,
@@ -120,13 +144,7 @@ export default function PositionHeatmapWidget({ vehicleId, size }: WidgetProps) 
   // ─── Compact layout (1-col) ───
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps} noPadding
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
+      <WidgetShell {...shellProps} noPadding>
         <WidgetMapView
           center={center}
           zoom={11}
@@ -155,18 +173,7 @@ export default function PositionHeatmapWidget({ vehicleId, size }: WidgetProps) 
   // ─── Standard / Wide layout ───
   return (
     <WidgetShell
-      title={t('widget.positionHeatmap.title', 'Position Heatmap')}
-      icon={<MapIcon className="h-3.5 w-3.5 text-neon-cyan" />}
       noPadding
-      actions={
-        isWide && totalPositions > 0 ? (
-          <Badge variant="neutral" size="sm">
-            {t('widget.positionHeatmap.count', '{{count}} positions', {
-              count: totalPositions,
-            })}
-          </Badge>
-        ) : undefined
-      }
       {...shellProps}
     >
       <WidgetMapView

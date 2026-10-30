@@ -1,6 +1,6 @@
 import { type ReactNode } from 'react';
-import { CopyButton } from '@/components/ui';
-import { cn } from '@/lib/cn';
+import { useTranslation } from 'react-i18next';
+import { CodeBlock as SharedCodeBlock } from '@/components/ui';
 
 interface CodeBlockProps {
   /** Language hint from the markdown fence (e.g. "ts", "go", "bash"). */
@@ -28,21 +28,18 @@ interface CodeBlockProps {
  * short snippets the assistant emits.
  */
 export function CodeBlock({ language, text, children, className }: CodeBlockProps) {
+  const { t } = useTranslation();
   const langLabel = language?.trim() || 'text';
   return (
-    <div
-      className={cn(
-        'relative rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-overlay)] my-2 overflow-hidden',
-        className,
-      )}
+    <SharedCodeBlock
+      language={language}
+      text={text ?? ''}
+      ariaLabel={t('chatbot.aria.codeBlock', '{{language}} code snippet', {
+        language: langLabel,
+      })}
+      className={className}
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px] uppercase tracking-wider text-[var(--text-secondary)]">
-        <span className="font-mono">{langLabel}</span>
-        <CopyButton text={text} iconOnly variant="ghost" size="sm" />
-      </div>
-      <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-[var(--text-primary)] font-mono">
-        <code>{children ?? text}</code>
-      </pre>
-    </div>
+      {children}
+    </SharedCodeBlock>
   );
 }

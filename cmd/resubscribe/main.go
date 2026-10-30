@@ -48,8 +48,11 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"github.com/ev-dev-labs/teslasync/internal/adapter/teslausage"
 	"github.com/ev-dev-labs/teslasync/internal/config"
 	"github.com/ev-dev-labs/teslasync/internal/database"
+	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
+	teslabudgetdb "github.com/ev-dev-labs/teslasync/internal/database/teslabudget"
 	vehicledb "github.com/ev-dev-labs/teslasync/internal/database/vehicle"
 	"github.com/ev-dev-labs/teslasync/internal/resilience"
 	"github.com/ev-dev-labs/teslasync/internal/tesla"
@@ -204,6 +207,12 @@ func run(args []string, stdout, stderr *os.File, getenv func(string) string) int
 	defer db.Close()
 
 	teslaClient := tesla.NewClient(cfg.Tesla)
+	teslaClient.SetEndpointControlsReader(settingsdb.NewSettingsRepo(db))
+	teslausage.BindClient(ctx, teslaClient, db)
+	budgetPolicy := tesla.NewBudgetPolicy(cfg.Tesla.DailyBudgetUSD, cfg.Tesla.CommandReserveUSD)
+	if budgetPolicy.Enabled() {
+		teslaClient.SetRequestBudget(teslabudgetdb.New(db.Pool, budgetPolicy))
+	}
 	vehicleRepo := vehicledb.NewVehicleRepo(db)
 
 	rc := runConfig{
@@ -475,7 +484,11 @@ func buildFieldMap(b *teslaconfig.Builder) map[string]tesla.FleetTelemetryField 
 	entries := b.SubscriptionFields()
 	out := make(map[string]tesla.FleetTelemetryField, len(entries))
 	for _, e := range entries {
-		out[e.Name] = tesla.FleetTelemetryField{IntervalSeconds: e.IntervalSeconds}
+		out[e.Name] = tesla.FleetTelemetryField{
+			IntervalSeconds: e.IntervalSeconds,
+			MinimumDelta:    e.MinimumDelta,
+			IncludeFields:   append([]string(nil), e.IncludeFields...),
+		}
 	}
 	return out
 }

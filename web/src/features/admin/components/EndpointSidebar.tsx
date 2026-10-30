@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, Search } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { Button as UiButton, Input as UiInput } from '@/components/ui';
+import { Button as UiButton, Input as UiInput, Text } from '@/components/ui';
 
 /* ─── types ───────────────────────────────────────────────────────────── */
 
@@ -53,7 +53,7 @@ export function MethodBadge({ method, className }: { method: string; className?:
   return (
     <span
       className={cn(
-        'inline-flex items-center justify-center px-1.5 py-0.5 rounded text-[9px] font-mono font-bold w-12 text-center shrink-0',
+        'inline-flex items-center justify-center px-1.5 py-0.5 rounded text-2xs font-mono font-bold w-12 text-center shrink-0',
         METHOD_COLORS[method] ?? 'bg-gray-500/20 text-[var(--text-muted)]',
         className,
       )}
@@ -80,6 +80,13 @@ function TagGroup({
 }) {
   const [open, setOpen] = useState(defaultOpen);
 
+  // Reveal the group that owns the currently selected endpoint even when the
+  // selection changes after mount (e.g. history replay picks an endpoint in a
+  // collapsed group) — otherwise the highlighted row stays hidden.
+  useEffect(() => {
+    if (selected?.tag === tag) setOpen(true);
+  }, [selected, tag]);
+
   return (
     <div>
       <UiButton
@@ -90,15 +97,17 @@ function TagGroup({
         className="!h-auto !w-full !justify-start !rounded-none !px-3 !py-2 text-left hover:!bg-white/[0.03]"
       >
         <ChevronDown
+          aria-hidden="true"
           className={cn(
             'h-3 w-3 text-[var(--text-muted)] transition-transform duration-normal',
             open && 'rotate-180',
           )}
         />
-        <span className="flex-1 text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-wider">
+        <Text size="xs" weight="semibold" color="secondary" className="flex-1 tracking-wider">
           {tag}
-        </span>
-        <span className="text-[10px] text-[var(--text-muted)] font-mono">{endpoints.length}</span>
+        </Text>
+        {' '}
+        <Text size="2xs" color="muted" mono>{endpoints.length}</Text>
       </UiButton>
       {open && (
         <div>
@@ -111,6 +120,7 @@ function TagGroup({
                   type="button"
                   variant="ghost"
                   onClick={() => onSelect(ep)}
+                  aria-current={isSelected ? 'true' : undefined}
                   className={cn(
                     '!h-auto !w-full !justify-start !rounded-none !px-3 !py-1.5 text-left text-xs',
                     'hover:!bg-white/[0.05]',
@@ -119,9 +129,10 @@ function TagGroup({
                   title={ep.summary}
                 >
                   <MethodBadge method={ep.method} />
-                  <span className="truncate text-[var(--text-secondary)] font-mono text-[11px]">
+                  {' '}
+                  <Text size="xs" color="secondary" mono className="truncate">
                     {ep.path}
-                  </span>
+                  </Text>
                 </UiButton>
               );
             })}
@@ -138,9 +149,10 @@ export default function EndpointSidebar({ endpoints, selected, onSelect }: Endpo
   const [search, setSearch] = useState('');
 
   const filtered = useMemo(() => {
-    if (!search.trim()) return endpoints;
+    const list = endpoints ?? [];
+    if (!search.trim()) return list;
     const q = search.toLowerCase();
-    return endpoints.filter(
+    return list.filter(
       e =>
         (e.path ?? '').toLowerCase().includes(q) ||
         (e.summary ?? '').toLowerCase().includes(q) ||
@@ -167,15 +179,16 @@ export default function EndpointSidebar({ endpoints, selected, onSelect }: Endpo
           value={search}
           onChange={e => setSearch(e.target.value)}
           placeholder={t('playground.search', 'Search endpoints...')}
-          icon={<Search className="h-3.5 w-3.5" />}
+          aria-label={t('playground.search', 'Search endpoints...')}
+          icon={<Search className="h-3.5 w-3.5" aria-hidden="true" />}
           className="!text-xs !py-1.5 !bg-white/[0.03]"
         />
       </div>
 
       {/* Endpoint count */}
-      <div className="px-3 py-1.5 text-[10px] text-[var(--text-muted)] border-b border-white/[0.04]">
+      <Text as="div" size="2xs" color="muted" className="px-3 py-1.5 border-b border-white/[0.04]">
         {filtered.length} {t('playground.endpoints', 'endpoints')}
-      </div>
+      </Text>
 
       {/* Tag groups */}
       <div className="flex-1 overflow-y-auto">
@@ -191,9 +204,9 @@ export default function EndpointSidebar({ endpoints, selected, onSelect }: Endpo
         ))}
 
         {filtered.length === 0 && (
-          <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+          <Text as="p" variant="caption" className="px-3 py-6 text-center">
             {t('playground.noResults', 'No matching endpoints')}
-          </div>
+          </Text>
         )}
       </div>
     </div>

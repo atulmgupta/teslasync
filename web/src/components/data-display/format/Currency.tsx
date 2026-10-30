@@ -1,5 +1,6 @@
 import { useFormatting } from '@/hooks/useFormatting';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { currencyDecimals } from '@/lib/numberFormat';
 
 interface CurrencyProps {
   /**
@@ -8,7 +9,7 @@ interface CurrencyProps {
    * currency symbol from settings.
    */
   value?: number | null;
-  /** Decimal places to render (defaults to 2 — the standard for fiat amounts). */
+  /** Decimal places to render (defaults to the user's setting). */
   precision?: number;
   /**
    * Override the symbol prefix. Useful when a chart axis or tooltip needs a
@@ -25,24 +26,28 @@ interface CurrencyProps {
  * formats the numeric portion with the global locale (so 1 234,56 € works in
  * de-DE just like $1,234.56 in en-US).
  *
- * Always exposes the canonical numeric value via the `title` attribute so
- * tooltips remain unambiguous regardless of locale.
+ * The hover title uses the same precision and locale as the visible amount.
  */
 export function Currency({
   value,
-  precision = 2,
+  precision,
   symbolOverride,
   className,
   fallback = '—',
 }: CurrencyProps) {
   const { currencySymbol } = useFormatting();
+  const { fmtNumber, precision: settingsPrecision } = useNumberFormatting();
   if (value == null || !Number.isFinite(value)) {
     return <span className={className}>{fallback}</span>;
   }
+  // Preserve explicit overrides, with invalid requests falling back to settings.
+  const safePrecision = precision != null && Number.isFinite(precision)
+    ? Math.min(20, Math.max(0, Math.floor(precision)))
+    : settingsPrecision;
   const symbol = symbolOverride ?? currencySymbol;
-  const display = fmtNumber(value, precision);
+  const display = fmtNumber(value, currencyDecimals(value, safePrecision));
   return (
-    <span className={className} title={`${symbol}${value.toFixed(precision)}`}>
+    <span className={className} title={`${symbol}${display}`}>
       {symbol}{display}
     </span>
   );

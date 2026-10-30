@@ -17,14 +17,16 @@
  * collapses to a single column.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Calendar as CalendarIcon, ChevronDown } from 'lucide-react';
-import { DayPicker, type DateRange } from 'react-day-picker';
+import type { DateRange } from 'react-day-picker';
 import 'react-day-picker/dist/style.css';
 import { Button } from '@/components/ui/Button';
+import { Checkbox } from '@/components/ui/Checkbox';
 import { Popover } from '@/components/ui/Popover';
 import { cn } from '@/lib/cn';
+import { formatDayKeyRange } from '@/lib/dateFormat';
 import {
   DATE_PRESETS,
   DEFAULT_PRESET_IDS,
@@ -32,6 +34,16 @@ import {
   matchPresetId,
   resolveAllTimeStart,
 } from '@/lib/datePresets';
+import { useWorkspaceScope } from '@/hooks/useWorkspaceScope';
+import {
+  WORKSPACE_SCOPED_CONTROL,
+  type WorkspaceScopedComponent,
+} from '@/lib/workspaceScope';
+
+const LazyDayPicker = lazy(async () => {
+  const module = await import('react-day-picker');
+  return { default: module.DayPicker };
+});
 
 export interface RangePickerValue {
   start: string;
@@ -73,6 +85,14 @@ export interface RangePickerProps {
    * (e.g. `?days=N`) and cannot honor an arbitrary custom range.
    */
   presetsOnly?: boolean;
+  /** Use "local" only when this range is intentionally independent of the shell range. */
+  scope?: 'workspace' | 'local';
+  /**
+   * IANA timezone for preset civil dates (Today / 7d / …). Vehicle pages
+   * should pass the vehicle tz so evening local charges are not dropped
+   * when the browser is on UTC.
+   */
+  timezone?: string;
 }
 
 function isoFromDate(d: Date): string {
@@ -95,18 +115,7 @@ function diffDaysInclusive(start: string, end: string): number {
 }
 
 function formatRange(start: string, end: string, locale: string): string {
-  const s = dateFromIso(start);
-  const e = dateFromIso(end);
-  const sameYear = s.getFullYear() === e.getFullYear();
-  const sameDay = start === end;
-  const fmt = (d: Date, withYear: boolean) =>
-    new Intl.DateTimeFormat(locale, {
-      month: 'short',
-      day: 'numeric',
-      ...(withYear ? { year: 'numeric' } : {}),
-    }).format(d);
-  if (sameDay) return fmt(s, true);
-  return `${fmt(s, !sameYear)} – ${fmt(e, true)}`;
+  return formatDayKeyRange(start, end, { locale });
 }
 
 export function RangePicker({
@@ -123,8 +132,11 @@ export function RangePicker({
   className,
   triggerTestId,
   presetsOnly = false,
+  scope = 'workspace',
+  timezone,
 }: RangePickerProps) {
   const { t, i18n } = useTranslation();
+  const workspaceScope = useWorkspaceScope();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
 
@@ -157,8 +169,8 @@ export function RangePicker({
     if (!preset) return;
     const r =
       preset.id === 'all'
-        ? { start: resolveAllTimeStart(minDate), end: preset.resolve().end }
-        : preset.resolve();
+        ? { start: resolveAllTimeStart(minDate), end: preset.resolve(undefined, timezone).end }
+        : preset.resolve(undefined, timezone);
     onChange(r, preset.id);
     setOpen(false);
   };
@@ -195,11 +207,21 @@ export function RangePicker({
   const minDateObj = minDate ? dateFromIso(minDate) : undefined;
   const maxDateObj = maxDate ? dateFromIso(maxDate) : new Date();
 
+  if (
+    scope === 'workspace' &&
+    workspaceScope.managed &&
+    workspaceScope.range
+  ) {
+    return null;
+  }
+
   return (
     <>
-      <button
+      <Button
         ref={triggerRef}
         type="button"
+        variant="secondary"
+        size={size}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t('date.range.trigger', 'Date range')}
@@ -207,10 +229,8 @@ export function RangePicker({
         data-testid={triggerTestId}
         onClick={() => setOpen((o) => !o)}
         className={cn(
-          'inline-flex items-center gap-1.5 rounded-lg ring-1 ring-white/[0.08] bg-white/[0.04] text-left',
-          'hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
-          'forced-colors:border forced-colors:border-[ButtonBorder]',
-          size === 'md' ? 'h-10 px-3 text-sm' : 'h-8 px-2.5 text-xs',
+          'h-11 min-h-11 min-w-11 justify-start gap-1.5 text-left md:min-h-0 md:min-w-0',
+          size === 'md' ? 'px-3 text-sm md:h-10' : 'px-2.5 text-xs md:h-8',
           className,
         )}
       >
@@ -218,7 +238,7 @@ export function RangePicker({
         <span className="font-medium text-[var(--text-primary)] truncate">{triggerLabel}</span>
         <span className="text-[var(--text-muted)] hidden sm:inline truncate">· {triggerSubLabel}</span>
         <ChevronDown className="h-3 w-3 text-[var(--text-muted)] shrink-0" aria-hidden="true" />
-      </button>
+      </Button>
 
       <Popover
         open={open}
@@ -226,7 +246,8 @@ export function RangePicker({
         anchorRef={triggerRef}
         align={align}
         ariaLabel={t('date.range.popoverLabel', 'Date range picker')}
-        className="w-[min(96vw,640px)] p-0"
+        avoidMobileChrome
+        className="w-[min(96vw,820px)] max-h-[calc(100dvh-6rem)] overflow-y-auto p-0"
       >
         <div className="flex flex-col md:flex-row">
           {/* Preset list */}
@@ -248,7 +269,7 @@ export function RangePicker({
                       'w-full text-left rounded-md px-3 py-1.5 text-xs whitespace-nowrap',
                       'hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500',
                       active
-                        ? 'bg-blue-600 text-white hover:bg-blue-600'
+                        ? 'bg-blue-600 text-[var(--text-on-accent)] hover:bg-blue-600'
                         : 'text-[var(--text-primary)]',
                     )}
                   >
@@ -263,38 +284,53 @@ export function RangePicker({
           {!presetsOnly && (
             <div className="flex flex-col flex-1 min-w-0">
               <div className="p-2">
-                <DayPicker
-                  mode="range"
-                  selected={staged}
-                  onSelect={setStaged}
-                  numberOfMonths={typeof window !== 'undefined' && window.innerWidth >= 768 ? 2 : 1}
-                  fromDate={minDateObj}
-                  toDate={maxDateObj}
-                  showOutsideDays={false}
-                  className="rdp-tesla"
-                  weekStartsOn={(i18n.language?.startsWith('en') ? 0 : 1) as 0 | 1}
-                />
+                <Suspense
+                  fallback={
+                    <div
+                      role="status"
+                      aria-label={t('date.range.loadingCalendar', 'Loading calendar…')}
+                      className="min-h-72 animate-pulse rounded-shape-md bg-[var(--surface-2)] motion-reduce:animate-none"
+                    />
+                  }
+                >
+                  <LazyDayPicker
+                    mode="range"
+                    selected={staged}
+                    onSelect={setStaged}
+                    numberOfMonths={typeof window !== 'undefined' && window.innerWidth >= 768 ? 2 : 1}
+                    startMonth={minDateObj}
+                    endMonth={maxDateObj}
+                    disabled={minDateObj
+                      ? [{ before: minDateObj }, { after: maxDateObj }]
+                      : { after: maxDateObj }}
+                    showOutsideDays={false}
+                    className="rdp-tesla"
+                    weekStartsOn={(i18n.language?.startsWith('en') ? 0 : 1) as 0 | 1}
+                  />
+                </Suspense>
               </div>
 
               <div className="flex flex-col gap-2 border-t border-[var(--glass-border)] px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
                 {enableCompare ? (
-                  <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
+                  <div className="text-xs text-[var(--text-secondary)]">
+                    <Checkbox
+                      size="sm"
                       checked={compare}
-                      onChange={(e) => onCompareChange?.(e.target.checked)}
-                      className="h-3.5 w-3.5"
+                      onChange={(checked) => onCompareChange?.(checked)}
+                      label={t('date.range.compare', 'Compare to previous period')}
                     />
-                    {t('date.range.compare', 'Compare to previous period')}
-                  </label>
+                  </div>
                 ) : (
-                  <span className="text-[10px] text-[var(--text-muted)]">
+                  <span className="text-2xs text-[var(--text-muted)]">
                     {stagedDays
                       ? t('date.range.summaryDays', '{{count}} days', { count: stagedDays })
                       : ''}
                   </span>
                 )}
                 <div className="flex items-center justify-end gap-2">
+                  <Button type="button" size="sm" variant="ghost" onClick={() => setStaged(undefined)}>
+                    {t('date.range.newRange', 'New range')}
+                  </Button>
                   <Button type="button" size="sm" variant="ghost" onClick={handleCancel}>
                     {t('date.range.cancel', 'Cancel')}
                   </Button>
@@ -316,3 +352,7 @@ export function RangePicker({
     </>
   );
 }
+
+(RangePicker as typeof RangePicker & WorkspaceScopedComponent)[
+  WORKSPACE_SCOPED_CONTROL
+] = 'range';

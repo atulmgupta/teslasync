@@ -1,142 +1,73 @@
 // Manual SQL editor surface mounted at /power/sql.
 //
-// The baseline UI is a manual SQL textarea, curated schema catalog viewer,
-// and Apply target. The optional AI drafter (AINLSqlPlayground) is rendered
-// alongside via withAiFeature, so it is absent in off-mode and propose-only
-// in on-mode. The user must explicitly click Apply to editor to copy the
-// LLM proposal into the textarea, then explicitly click Run.
+// The baseline UI is a manual SQL textarea, a curated schema catalog viewer,
+// and a read-only composing workflow. The optional AI drafter
+// (AINLSqlPlayground) is rendered alongside via withAiFeature, so it is absent
+// in off-mode and propose-only in on-mode. The user must explicitly click
+// "Apply to editor" to copy the LLM proposal into the textarea, then explicitly
+// click Run.
 //
-// This page does NOT expose a SQL execution endpoint. The Run button shows a
+// This page does NOT expose a SQL execution endpoint. The Run button surfaces a
 // deterministic help message instructing the user to copy the query into a
-// read-only DB tool. A future typed read-only execution endpoint can replace
-// that handler without changing this page's structure or the AI drafter's
-// contract.
+// read-only DB tool (a Copy button makes that one click). A future typed
+// read-only execution endpoint can replace that handler without changing this
+// page's structure or the AI drafter's contract.
 //
 // State persistence: SQL textarea contents are persisted to localStorage under
-// the canonical 'ai.sqlPlayground.draft' key.
+// the canonical 'ai.sqlPlayground.draft' key so a long query survives an
+// accidental reload.
 //
-// Visual layout:
-//   - Page header (title + AI drafter section conditionally
-//     mounted via withAiFeature)
-//   - Manual SQL editor (Textarea + Run button + Clear button)
-//   - Curated schema catalog viewer (a table-by-table list of
-//     column metadata so the user can write SQL deterministically
-//     without consulting external docs)
+// Modern-UI layout (full-width responsive bento). The page is a thin
+// orchestrator; each section is a shared component or an extracted sibling in
+// ../components:
+//   - PageContainer header (title + subtitle)
+//   - CatalogKpiBand: catalog stats (tables, columns, access mode, units)
+//   - AINLSqlPlayground: AI drafter (mounted, hidden in off-mode)
+//   - Query workspace bento: the manual SQL editor (hero, spans 2 cols on xl)
+//     beside a QueryReferencePanel with tips + a copy-ready example
+//   - Curated schema catalog: an auto-fit grid of SchemaCatalogCard that
+//     reflows into more columns as the viewport widens
 //
 // ADR-015 alignment:
-//   - I3 baseline intact: this page renders the manual SQL editor
-//     + curated catalog regardless of the AI feature toggle's
-//     state. The AI drafter section is opt-in propose-only
-//     suggestion layered alongside.
-//   - I5 hidden UI:       AINLSqlPlayground is wrapped by
-//     withAiFeature so the entire AI section is absent from the
-//     DOM in off-mode.
-//   - I8 propose-only:    the page never auto-executes the LLM's
-//     proposal. The user must explicitly click Apply to editor
-//     and then explicitly click Run.
+//   - I3 baseline intact: this page renders the manual SQL editor + curated
+//     catalog regardless of the AI feature toggle's state. The AI drafter
+//     section is an opt-in propose-only suggestion layered alongside.
+//   - I5 hidden UI:    AINLSqlPlayground is wrapped by withAiFeature so the
+//     entire AI section is absent from the DOM in off-mode.
+//   - I8 propose-only: the page never auto-executes the LLM's proposal. The
+//     user must explicitly click Apply to editor and then explicitly click Run.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Database, Info, Play, TerminalSquare, Trash2 } from 'lucide-react';
 
 import {
   AINLSqlPlayground,
   type ReadonlySQLDraft,
-} from '@/components/ai/AINLSqlPlayground';
-import { Stack } from '@/components/layout';
-import { Button, GlassPanel, PageTitle, PanelTitle, Textarea } from '@/components/ui';
+} from '@/components/ai';
+import { Grid, PageLayout } from '@/components/layout';
+import {
+  Button,
+  CopyButton,
+  GlassPanel,
+  Icon,
+  PanelTitle,
+  SectionTitle,
+  Text,
+  Textarea, IconButton } from '@/components/ui';
+import { InlineCallout } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
 import { usePageTitle } from '@/hooks/usePageTitle';
+
+import { CatalogKpiBand } from '../components/CatalogKpiBand';
+import { QueryReferencePanel } from '../components/QueryReferencePanel';
+import { SchemaCatalogCard } from '../components/SchemaCatalogCard';
+import { CURATED_CATALOG } from '../components/sqlCatalog';
 
 // Canonical localStorage key for the SQL draft. Persisted across navigation
 // so a user typing a long query doesn't lose progress on accidental reload.
 const SQL_PLAYGROUND_DRAFT_KEY = 'ai.sqlPlayground.draft';
-
-// CuratedTable is a static descriptor mirroring the Go-side
-// AINLSQLSchemaCatalogEntry shape declared in
-// internal/api/ai_nl_sql_playground_handler.go's
-// nlSqlPlaygroundCuratedCatalog. We duplicate the catalog here
-// (instead of fetching it via a new API hook) for two reasons:
-//
-//   1. The catalog is install-wide-static — it does not vary per
-//      user / per vehicle / per tenant. Fetching it would add a
-//      round-trip without any actual dynamism.
-//   2. A future dynamic catalog can swap the static array for a hook response
-//      without churning this page's render tree.
-interface CuratedColumn {
-  name: string;
-  type: string;
-  description: string;
-}
-interface CuratedTable {
-  name: string;
-  description: string;
-  columns: CuratedColumn[];
-}
-
-const CURATED_CATALOG: CuratedTable[] = [
-  {
-    name: 'drives',
-    description: 'Per-trip aggregates for completed drives',
-    columns: [
-      { name: 'id', type: 'bigint', description: 'primary key' },
-      { name: 'vehicle_id', type: 'bigint', description: 'vehicle this drive belongs to' },
-      { name: 'started_at', type: 'timestamptz', description: 'drive start UTC' },
-      { name: 'ended_at', type: 'timestamptz', description: 'drive end UTC' },
-      { name: 'distance_m', type: 'double precision', description: 'distance meters (SI)' },
-      { name: 'duration_s', type: 'double precision', description: 'duration seconds (SI)' },
-      { name: 'energy_used_wh', type: 'double precision', description: 'energy watt-hours (SI)' },
-      { name: 'regen_wh', type: 'double precision', description: 'regen watt-hours' },
-      { name: 'avg_speed_mps', type: 'double precision', description: 'avg speed m/s (SI)' },
-      { name: 'max_speed_mps', type: 'double precision', description: 'max speed m/s' },
-    ],
-  },
-  {
-    name: 'charging_sessions',
-    description: 'Per-charge aggregates for completed charging sessions',
-    columns: [
-      { name: 'id', type: 'bigint', description: 'primary key' },
-      { name: 'vehicle_id', type: 'bigint', description: 'vehicle being charged' },
-      { name: 'started_at', type: 'timestamptz', description: 'session start UTC' },
-      { name: 'ended_at', type: 'timestamptz', description: 'session end UTC' },
-      { name: 'energy_added_wh', type: 'double precision', description: 'energy added watt-hours (SI)' },
-      { name: 'cost_cents', type: 'bigint', description: 'session cost in user-currency cents' },
-      { name: 'charger_kind', type: 'text', description: 'home, supercharger, third_party' },
-      { name: 'max_power_w', type: 'double precision', description: 'peak power watts' },
-    ],
-  },
-  {
-    name: 'vehicles',
-    description: 'Vehicle metadata',
-    columns: [
-      { name: 'id', type: 'bigint', description: 'primary key' },
-      { name: 'vin', type: 'text', description: 'Tesla VIN (PII)' },
-      { name: 'display_name', type: 'text', description: 'user-chosen display name (PII)' },
-      { name: 'model', type: 'text', description: 'model code' },
-      { name: 'color', type: 'text', description: 'exterior color slug' },
-    ],
-  },
-  {
-    name: 'alerts',
-    description: 'User-defined alerts that have fired',
-    columns: [
-      { name: 'id', type: 'bigint', description: 'primary key' },
-      { name: 'vehicle_id', type: 'bigint', description: 'vehicle the alert fired for' },
-      { name: 'alert_rule_id', type: 'bigint', description: 'alert rule that fired' },
-      { name: 'fired_at', type: 'timestamptz', description: 'fire timestamp UTC' },
-      { name: 'level', type: 'text', description: 'info, warn, critical' },
-    ],
-  },
-  {
-    name: 'signal_log_view',
-    description: 'Telemetry signal history exposed as a stable view',
-    columns: [
-      { name: 'vehicle_id', type: 'bigint', description: 'vehicle the signal belongs to' },
-      { name: 'signal_name', type: 'text', description: 'canonical signal name' },
-      { name: 'ts', type: 'timestamptz', description: 'sample timestamp UTC' },
-      { name: 'num_value', type: 'double precision', description: 'numeric value (SI), null if non-numeric' },
-      { name: 'str_value', type: 'text', description: 'string value, null if numeric' },
-    ],
-  },
-];
+const WORKSPACE_COLUMNS = { default: 1, xl: 3 } as const;
 
 function loadPersistedSql(): string {
   if (typeof window === 'undefined') return '';
@@ -162,26 +93,42 @@ function persistSql(value: string): void {
 
 export default function SqlPlaygroundPage() {
   const { t } = useTranslation();
-  usePageTitle(t('powerSql.title', 'SQL Playground'));
+  usePageTitle(t('powerSql.title', 'SQL playground'));
 
   const [sql, setSql] = useState<string>(() => loadPersistedSql());
   const [runMessage, setRunMessage] = useState<string>('');
+  const [copyFailed, setCopyFailed] = useState(false);
 
-  // Persist the SQL textarea contents so a long query survives a
-  // navigation away + back. Synchronous setItem in the effect is
-  // fine — modern browsers handle 4KB writes in <1ms.
+  // Persist the SQL textarea contents so a long query survives a navigation
+  // away + back. Synchronous setItem in the effect is fine — modern browsers
+  // handle 4KB writes in <1ms.
   useEffect(() => {
     persistSql(sql);
   }, [sql]);
 
   const handleApplyAiDraft = useCallback((draft: ReadonlySQLDraft) => {
-    setSql(draft.sql);
+    // The draft arrives from an SSE tool_result payload — defend the render
+    // against a malformed frame whose `sql` is missing so the controlled
+    // Textarea never flips to an uncontrolled `undefined` value.
+    setSql(draft.sql ?? '');
     setRunMessage('');
+    setCopyFailed(false);
+  }, []);
+
+  // Editing the query invalidates any run guidance shown for the *previous*
+  // query — clear it so a stale "copy this into your DB client" callout never
+  // lingers over a changed (or emptied) editor. A stable identity also keeps
+  // the Textarea's onChange reference constant across renders.
+  const handleSqlChange = useCallback((e: ChangeEvent<HTMLTextAreaElement>) => {
+    setSql(e.target.value);
+    setRunMessage('');
+    setCopyFailed(false);
   }, []);
 
   const handleClear = useCallback(() => {
     setSql('');
     setRunMessage('');
+    setCopyFailed(false);
   }, []);
 
   const handleRun = useCallback(() => {
@@ -211,92 +158,133 @@ export default function SqlPlaygroundPage() {
     [],
   );
 
+  // KPI band values — real facts derived from the static catalog, not fetched.
+  const tableCount = CURATED_CATALOG.length;
+  const columnCount = useMemo(
+    () => CURATED_CATALOG.reduce((sum, tbl) => sum + (tbl.columns?.length ?? 0), 0),
+    [],
+  );
+
   const canRun = sql.trim().length > 0;
+  const canClear = sql.length > 0;
 
   return (
-    <div className="space-y-6 p-6" data-testid="power-sql-playground-root">
-      <PageTitle>{t('powerSql.title', 'SQL Playground')}</PageTitle>
+    <PageLayout
+      title={t('powerSql.title', 'SQL playground')}
+      subtitle={t(
+        'powerSql.subtitle',
+        'Compose read-only SELECT / WITH queries against the curated schema catalog. Queries never execute in the browser — copy them into your database client.',
+      )}
+    >
+      <div className="space-y-6" data-testid="power-sql-playground-root">
+        {/* 1 — KPI band: real catalog stats, reflows 2 → 4 columns */}
+        <FadeIn className="min-w-0 max-w-full">
+          <CatalogKpiBand tableCount={tableCount} columnCount={columnCount} />
+        </FadeIn>
 
-      <p className="text-sm text-[var(--text-secondary)]">
-        {t(
-          'powerSql.intro',
-          'Write read-only SELECT or WITH queries against the curated schema catalog below. Queries do NOT execute from the browser; copy your query into your preferred database client.',
-        )}
-      </p>
+        {/* 2 — AI drafter (absent from the DOM in off-mode via withAiFeature) */}
+        <AINLSqlPlayground onApply={handleApplyAiDraft} />
 
-      <AINLSqlPlayground onApply={handleApplyAiDraft} />
+        {/* 3 — Query workspace: editor hero + reference panel */}
+        <FadeIn delay={0.1} className="min-w-0 max-w-full">
+          <section
+            aria-label={t('powerSql.workspace.label', 'Query workspace')}
+            className="min-w-0"
+          >
+            <Grid cols={WORKSPACE_COLUMNS} gap={4} className="min-w-0">
+            <GlassPanel className="min-w-0 max-w-full space-y-3 p-4 sm:p-5 xl:col-span-2">
+              <PanelTitle className="flex min-w-0 items-center gap-2 break-words">
+                <Icon icon={TerminalSquare} size="md" className="text-[var(--text-secondary)]" />
+                {t('powerSql.editor.title', 'Manual SQL editor')}
+              </PanelTitle>
+              <Textarea
+                label={t('powerSql.editor.label', 'SQL query editor')}
+                value={sql}
+                onChange={handleSqlChange}
+                placeholder={t(
+                  'powerSql.editor.placeholder',
+                  'SELECT COUNT(*) FROM drives WHERE started_at >= NOW() - INTERVAL \'7 days\'',
+                )}
+                rows={12}
+                aria-label={t('powerSql.editor.label', 'SQL query editor')}
+                spellCheck={false}
+                className="font-mono"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  wrapLabel
+                  className="min-h-11 min-w-11 md:min-h-10 md:min-w-0"
+                  onClick={handleRun}
+                  disabled={!canRun}
+                  aria-disabled={!canRun ? 'true' : 'false'}
+                  icon={<Icon icon={Play} size="md" />}
+                >
+                  {t('powerSql.editor.run', 'Run')}
+                </Button>
+                <IconButton icon={<Icon icon={Trash2} size="md" />} label={t('powerSql.editor.clear', 'Clear')} onClick={handleClear} disabled={!canClear} className="min-h-11 min-w-11 md:min-h-10 md:min-w-0" confirm={{ title: t('confirm.clearEditor.title', 'Clear the editor?'), message: t('confirm.clearEditor.message', 'This removes the current text from the editor. It can’t be undone.') }} />
+                <CopyButton
+                  text={sql}
+                  variant="outline"
+                  size="md"
+                  className="min-h-11 min-w-11 md:min-h-10 md:min-w-0"
+                  disabled={!canRun}
+                  label={t('powerSql.editor.copy', 'Copy query')}
+                  onCopy={() => setCopyFailed(false)}
+                  onCopyError={() => setCopyFailed(true)}
+                  title={t(
+                    'powerSql.editor.copyTitle',
+                    'Copy the query to paste into your database client',
+                  )}
+                />
+              </div>
+              {runMessage && (
+                <InlineCallout
+                  variant="warning"
+                  icon={<Icon icon={Info} size="md" />}
+                  testId="power-sql-run-message"
+                >
+                  {runMessage}
+                </InlineCallout>
+              )}
+              {copyFailed && (
+                <InlineCallout variant="warning">
+                  {t(
+                    'powerSql.editor.copyFailed',
+                    'Clipboard write failed. Select the text manually and copy with ctrl+C / cmd+C.',
+                  )}
+                </InlineCallout>
+              )}
+            </GlassPanel>
 
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>{t('powerSql.editor.title', 'Manual SQL editor')}</PanelTitle>
-          <Textarea
-            value={sql}
-            onChange={(e) => setSql(e.target.value)}
-            placeholder={t(
-              'powerSql.editor.placeholder',
-              'SELECT COUNT(*) FROM drives WHERE started_at >= NOW() - INTERVAL \'7 days\'',
-            )}
-            rows={10}
-            aria-label={t('powerSql.editor.label', 'SQL query editor')}
-            spellCheck={false}
-          />
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="primary"
-              onClick={handleRun}
-              disabled={!canRun}
-              aria-disabled={!canRun ? 'true' : 'false'}
-            >
-              {t('powerSql.editor.run', 'Run')}
-            </Button>
-            <Button variant="secondary" onClick={handleClear} disabled={!canRun}>
-              {t('powerSql.editor.clear', 'Clear')}
-            </Button>
-            {runMessage && (
-              <span className="text-sm text-amber-300" role="status">
-                {runMessage}
-              </span>
-            )}
-          </div>
-        </Stack>
-      </GlassPanel>
+            <QueryReferencePanel />
+            </Grid>
+          </section>
+        </FadeIn>
 
-      <GlassPanel>
-        <Stack className="gap-4">
-          <PanelTitle>
-            {t('powerSql.catalog.title', 'Curated schema catalog')}
-          </PanelTitle>
-          <p className="text-sm text-[var(--text-secondary)]">
-            {t(
-              'powerSql.catalog.intro',
-              'These tables are the only tables the curated catalog exposes. The Helix natural-language drafter refuses any query referencing tables outside this list.',
-            )}
-          </p>
-          <ul className="space-y-4">
-            {sortedTables.map((table) => (
-              <li key={table.name} className="rounded-md border border-[var(--border-subtle)] p-4">
-                <div className="flex flex-col gap-1">
-                  <span className="font-mono text-base text-cyan-300">
-                    {table.name}
-                  </span>
-                  <span className="text-sm text-[var(--text-secondary)]">{table.description}</span>
-                </div>
-                <ul className="mt-3 grid grid-cols-1 gap-1 sm:grid-cols-2">
-                  {table.columns.map((col) => (
-                    <li key={col.name} className="text-xs text-[var(--text-secondary)]">
-                      <span className="font-mono text-emerald-300">{col.name}</span>
-                      <span className="text-[var(--text-muted)]"> · </span>
-                      <span className="text-[var(--text-secondary)]">{col.type}</span>
-                      <span className="text-[var(--text-muted)]"> — </span>
-                      <span>{col.description}</span>
-                    </li>
-                  ))}
-                </ul>
-              </li>
-            ))}
-          </ul>
-        </Stack>
-      </GlassPanel>
-    </div>
+        {/* 4 — Curated schema catalog: auto-fit bento of table cards */}
+        <FadeIn delay={0.2} className="min-w-0 max-w-full">
+          <section className="min-w-0" aria-label={t('powerSql.catalog.title', 'Curated schema catalog')}>
+            <div className="mb-1 flex items-center gap-2">
+              <Icon icon={Database} size="md" className="text-[var(--text-secondary)]" />
+              <SectionTitle>
+                {t('powerSql.catalog.title', 'Curated schema catalog')}
+              </SectionTitle>
+            </div>
+            <Text variant="bodySm" as="p" className="mb-4 max-w-3xl">
+              {t(
+                'powerSql.catalog.intro',
+                'These tables are the only tables the curated catalog exposes. The Helix natural-language drafter refuses any query referencing tables outside this list.',
+              )}
+            </Text>
+            <div className="grid min-w-0 gap-4 [grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr))]">
+              {sortedTables.map((table) => (
+                <SchemaCatalogCard key={table.name} table={table} />
+              ))}
+            </div>
+          </section>
+        </FadeIn>
+      </div>
+    </PageLayout>
   );
 }

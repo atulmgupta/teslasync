@@ -1,28 +1,22 @@
 import { useTranslation } from 'react-i18next';
 import { Navigation2 } from 'lucide-react';
-import { AnimatedNumber } from '@/components/data-display';
-import { Badge } from '@/components/ui';
 import { EmptyState } from '@/components/feedback';
 import { useLocationSnapshotLatest, useVehicles } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+
 import { WidgetShell } from './WidgetShell';
 import { WidgetBigNumber } from './shared';
 import type { WidgetProps } from './types';
 import { convertDistanceFromSI } from '@/lib/unitConversion';
-
-function locationBadge(
-  snapshot: { located_at_home?: boolean; located_at_work?: boolean; located_at_favorite?: boolean } | null | undefined,
-  t: (key: string, fallback: string) => string,
-): { emoji: string; label: string; variant: 'success' | 'warning' | 'neutral' } {
-  if (snapshot?.located_at_home) return { emoji: '🏠', label: t('widget.destinationETA.home', 'Home'), variant: 'success' };
-  if (snapshot?.located_at_work) return { emoji: '🏢', label: t('widget.destinationETA.work', 'Work'), variant: 'neutral' };
-  if (snapshot?.located_at_favorite) return { emoji: '⭐', label: t('widget.destinationETA.favorite', 'Favorite'), variant: 'neutral' };
-  return { emoji: '📍', label: t('widget.destinationETA.other', 'Other'), variant: 'warning' };
-}
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+import { dashboardTokens } from '../lib/dashboardTokens';
+import { useDateFormat } from '@/hooks/useDateFormat';
 
 export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
+  const { formatTime } = useDateFormat();
   const { data: vehicles } = useVehicles();
   const vid = vehicleId ?? vehicles?.[0]?.id;
   const { unitPrefs } = useUnits();
@@ -30,6 +24,7 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
 
   const distanceUnit = unitPrefs.distance;
 
+  const query = useLocationSnapshotLatest(vid ?? 0);
   const {
     data: snapshot,
     isLoading,
@@ -39,7 +34,8 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
     isError,
     dataUpdatedAt,
     refetch,
-  } = useLocationSnapshotLatest(vid ?? 0);
+  } = query;
+  const dataState = useDataState({ ...query, data: (isError || error) && !snapshot ? undefined : !isLoading && !query.isPending ? snapshot ?? null : snapshot });
 
   const isCompact = size.cols <= 1;
 
@@ -47,20 +43,24 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
     snapshot.destination_name != null &&
     snapshot.destination_name !== '';
 
-  const milesToArrival = snapshot?.miles_to_arrival ?? 0;
-  const minutesToArrival = snapshot?.minutes_to_arrival ?? 0;
+  const milesToArrival = snapshot?.miles_to_arrival != null && Number.isFinite(snapshot.miles_to_arrival) && snapshot.miles_to_arrival >= 0 ? snapshot.miles_to_arrival : null;
+  const minutesToArrival = snapshot?.minutes_to_arrival != null && Number.isFinite(snapshot.minutes_to_arrival) && snapshot.minutes_to_arrival >= 0 ? snapshot.minutes_to_arrival : null;
   const destinationName = snapshot?.destination_name ?? '—';
 
-  const displayDistance = toDistanceDisplay(milesToArrival);
-  const progressPercent = isNavigating && milesToArrival > 0
-    ? Math.max(0, Math.min(100, 100 - (milesToArrival / (milesToArrival + 1)) * 100))
-    : 0;
-
-  const locBadge = locationBadge(snapshot, t);
+  const displayDistance = milesToArrival != null ? toDistanceDisplay(milesToArrival) : null;
+  // Only blank the whole widget on an INITIAL load failure — i.e. when there is
+  // no cached snapshot to fall back on. This widget refetches on an interval, so
+  // once a snapshot is on screen a transient background-refetch error must not
+  // wipe otherwise-valid numbers; it is surfaced through the freshness
+  // indicator's error state instead (WidgetShell forwards `isError` to
+  // <FreshnessDot>).
+  const blockingError = !snapshot && error ? String(error) : null;
 
   const shellProps = {
+    title: t('widget.destinationETA.title', 'Destination ETA'),
     loading: isLoading,
-    error: error ? String(error) : null,
+    dataState,
+    error: blockingError,
     updatedAt: dataUpdatedAt ?? 0,
     isFetching,
     isStale,
@@ -72,13 +72,7 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
   if (isCompact) {
     if (!snapshot) {
       return (
-        <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
+        <WidgetShell {...shellProps}>
           <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
             icon={<Navigation2 className="h-5 w-5" />}
             message={t('widget.destinationETA.noData', 'No location data')}
@@ -90,15 +84,9 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
 
     if (isNavigating) {
       return (
-        <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
+        <WidgetShell {...shellProps}>
           <WidgetBigNumber
-            value={Math.round(minutesToArrival)}
+            value={minutesToArrival != null ? fmtNumber(minutesToArrival, 0) : null}
             unit={t('widget.destinationETA.min', 'min')}
             label={t('widget.destinationETA.eta', 'ETA')}
           />
@@ -107,21 +95,14 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
     }
 
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
-        <div className="flex h-full flex-col items-center justify-center gap-1 min-h-[44px]">
-          <span className="text-2xl" role="img" aria-label={locBadge.label}>
-            {locBadge.emoji}
-          </span>
-          <Badge variant={locBadge.variant === 'success' ? 'success' : locBadge.variant === 'warning' ? 'warning' : 'neutral'} size="sm">
-            {locBadge.label}
-          </Badge>
-        </div>
+      <WidgetShell {...shellProps}>
+        <EmptyState
+          variant="informational"
+          icon={<Navigation2 className="h-5 w-5" />}
+          message={t('widget.destinationETA.noNav', 'No active navigation')}
+          description={t('widget.destinationETA.noNavDescription', 'Start a route in the car to see distance and arrival time here.')}
+          className="py-4"
+        />
       </WidgetShell>
     );
   }
@@ -130,7 +111,6 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
   if (!snapshot) {
     return (
       <WidgetShell
-        title={t('widget.destinationETA.title', 'Destination ETA')}
         icon={<Navigation2 className="h-3.5 w-3.5 text-cyan-400" />}
         {...shellProps}
       >
@@ -146,82 +126,56 @@ export default function DestinationETAWidget({ vehicleId, size }: WidgetProps) {
   if (!isNavigating) {
     return (
       <WidgetShell
-        title={t('widget.destinationETA.title', 'Destination ETA')}
         icon={<Navigation2 className="h-3.5 w-3.5 text-cyan-400" />}
         {...shellProps}
       >
-        <div className="flex h-full flex-col items-center justify-center gap-2">
-          <span className="text-3xl" role="img" aria-label={locBadge.label}>
-            {locBadge.emoji}
-          </span>
-          <Badge variant={locBadge.variant === 'success' ? 'success' : locBadge.variant === 'warning' ? 'warning' : 'neutral'} size="sm">
-            {locBadge.label}
-          </Badge>
-          <span className="text-xs text-[var(--text-muted)]">
-            {t('widget.destinationETA.noNav', 'No active navigation')}
-          </span>
-        </div>
+        <EmptyState
+          variant="informational"
+          icon={<Navigation2 className="h-5 w-5" />}
+          message={t('widget.destinationETA.noNav', 'No active navigation')}
+          description={t('widget.destinationETA.noNavDescription', 'Start a route in the car to see distance and arrival time here.')}
+          className="py-4"
+        />
       </WidgetShell>
     );
   }
 
   // Navigating — full layout
-  const etaHours = Math.floor(minutesToArrival / 60);
-  const etaMins = Math.round(minutesToArrival % 60);
-  const etaDisplay = etaHours > 0
-    ? `${fmtInt(etaHours)}h ${fmtInt(etaMins)}m`
-    : `${fmtInt(etaMins)}m`;
+  const arrivalTime = minutesToArrival != null
+    ? formatTime(Date.now() + minutesToArrival * 60_000)
+    : null;
 
   return (
     <WidgetShell
-      title={t('widget.destinationETA.title', 'Destination ETA')}
       icon={<Navigation2 className="h-3.5 w-3.5 text-cyan-400" />}
       {...shellProps}
     >
-      <div className="flex h-full flex-col justify-between gap-2">
-        {/* Destination name */}
-        <div className="flex items-center gap-2 min-h-[44px]">
-          <Navigation2 className="h-4 w-4 shrink-0 text-cyan-400" />
-          <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-            {destinationName}
+      <div className="flex h-full min-h-0 flex-col justify-center gap-3 px-1">
+        <div className={`${dashboardTokens.metricLabel} truncate`} title={destinationName}>
+          {destinationName}
+        </div>
+
+        <div className="flex min-w-0 items-end justify-between gap-3">
+          <WidgetBigNumber
+            value={minutesToArrival != null ? fmtNumber(minutesToArrival, 0) : null}
+            label={t('widget.destinationETA.eta', 'ETA')}
+            unit={t('widget.destinationETA.min', 'min')}
+            animated={false}
+          />
+          <div className="min-w-0 text-right">
+            {arrivalTime && (
+              <div className={dashboardTokens.secondaryMetric}>{arrivalTime}</div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex min-w-0 items-baseline justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
+          <span className={dashboardTokens.metricLabel}>{t('widget.destinationETA.remaining', 'Remaining')}</span>
+          <span className={dashboardTokens.secondaryMetric}>
+            {displayDistance != null ? `${fmtNumber(displayDistance, 0)} ${distanceUnit}` : '—'}
           </span>
         </div>
 
-        {/* ETA countdown + distance */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex flex-col items-center gap-0.5">
-            <AnimatedNumber
-              value={Math.round(minutesToArrival)}
-              className="text-3xl font-bold text-cyan-400"
-            />
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {etaDisplay}
-            </span>
-          </div>
-
-          <div className="flex flex-col items-center gap-0.5">
-            <span className="text-xl font-semibold tabular-nums text-[var(--text-primary)]">
-              {fmtNumber(displayDistance, 1)}
-            </span>
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {distanceUnit}
-            </span>
-          </div>
-        </div>
-
-        {/* Progress bar */}
-        <div className="flex flex-col gap-1">
-          <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all duration-slow"
-              style={{ width: `${progressPercent}%` }}
-            />
-          </div>
-          <div className="flex justify-between text-[10px] text-[var(--text-muted)]">
-            <span>{t('widget.destinationETA.remaining', 'Remaining')}</span>
-            <span>{fmtNumber(displayDistance, 1)} {distanceUnit}</span>
-          </div>
-        </div>
       </div>
     </WidgetShell>
   );

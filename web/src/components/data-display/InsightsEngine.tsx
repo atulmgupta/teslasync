@@ -2,18 +2,19 @@
 // @ts-nocheck -- legacy API types; will be rewired in a later phase
 import { useMemo } from 'react'
 import {
-  Lightbulb, TrendingUp, TrendingDown, ArrowRight, DollarSign,
+  Lightbulb, ArrowRight, DollarSign, TrendingUp, TrendingDown,
   Battery, BatteryCharging, Zap, Shield, Car, Clock, Leaf,
 } from 'lucide-react'
 import { GlassPanel } from '@/components/ui'
 import { FadeIn } from '@/components/motion'
-import { fmtNumber } from '@/lib/numberFormat'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting'
 import { useFormatting } from '@/hooks/useFormatting'
 import { trendColor } from '@/lib/colors'
 import type {
   Drive, ChargingSession, EnergyStats, BatteryReport,
   MileageStats, VampireDrainStats,
 } from '@/api/client'
+import { COLOR, DATA_VISUAL_COLORS } from '@/lib/colors'
 
 // ─── Types ────────────────────────────────────────────────────
 
@@ -42,21 +43,21 @@ interface Insight {
 // ─── Severity → border colour ─────────────────────────────────
 
 const SEVERITY_BORDER: Record<Severity, string> = {
-  info:    '#00f0ff',
-  success: '#10b981',
-  warning: '#f59e0b',
-  alert:   '#ef4444',
+  info:    DATA_VISUAL_COLORS.info,
+  success: COLOR.GOOD,
+  warning: COLOR.WARN,
+  alert:   COLOR.BAD,
 }
 
 const TREND_ICON: Record<Trend, { Icon: React.ElementType; color: string }> = {
-  up:      { Icon: TrendingUp,   color: '#10b981' },
-  down:    { Icon: TrendingDown,  color: '#ef4444' },
+  up:      { Icon: TrendingUp,    color: COLOR.GOOD },
+  down:    { Icon: TrendingDown,  color: COLOR.BAD },
   neutral: { Icon: ArrowRight,    color: 'var(--text-secondary)' },
 }
 
 // ─── Analysis helpers ─────────────────────────────────────────
 
-function analyzeChargingCost(sessions: ChargingSession[], formatCurrency: (amount: number, decimals?: number) => string): Insight | null {
+function analyzeChargingCost(sessions: ChargingSession[], formatCurrency: (amount: number, decimals?: number) => string, { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   const withCost = sessions.filter(s => s.cost != null && s.charge_energy_added > 0)
   if (withCost.length < 2) return null
 
@@ -73,14 +74,14 @@ function analyzeChargingCost(sessions: ChargingSession[], formatCurrency: (amoun
   const homeCost = home.length > 0 ? avgCost(home) : null
   const scCost = supercharger.length > 0 ? avgCost(supercharger) : null
 
-  let description = `Your average charging cost is ${formatCurrency(overall, 2)}/kWh.`
+  let description = `Your average charging cost is ${formatCurrency(overall)}/kWh.`
   let trend: Trend = 'neutral'
   let trendGood = true
 
   if (homeCost != null && scCost != null && scCost > 0) {
     const savings = ((scCost - homeCost) / scCost) * 100
     if (savings > 0) {
-      description += ` Home charging saves you ${fmtNumber(savings, 0)}% compared to Supercharging.`
+      description += ` Home charging saves you ${fmtNumber(savings)}% compared to Supercharging.`
       trend = 'up'
     } else {
       description += ` Your home electricity rate is higher than Supercharger rates — consider off-peak charging.`
@@ -100,7 +101,7 @@ function analyzeChargingCost(sessions: ChargingSession[], formatCurrency: (amoun
   }
 }
 
-function analyzeEfficiencyTrend(drives: Drive[]): Insight | null {
+function analyzeEfficiencyTrend(drives: Drive[], { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   const valid = drives
     .filter(d => d.distance_m > 0 && d.energy_used_wh != null)
   if (valid.length < 4) return null
@@ -119,7 +120,7 @@ function analyzeEfficiencyTrend(drives: Drive[]): Insight | null {
   const changePct = ((older - recent) / older) * 100
 
   const improved = changePct > 0
-  const magnitude = fmtNumber(Math.abs(changePct), 1)
+  const magnitude = fmtNumber(Math.abs(changePct))
 
   return {
     id: 'efficiency-trend',
@@ -134,7 +135,7 @@ function analyzeEfficiencyTrend(drives: Drive[]): Insight | null {
   }
 }
 
-function analyzeBatteryHealth(report: BatteryReport): Insight | null {
+function analyzeBatteryHealth(report: BatteryReport, { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   if (!report.health_score) return null
 
   const healthPct = report.current_capacity_pct
@@ -162,14 +163,14 @@ function analyzeBatteryHealth(report: BatteryReport): Insight | null {
     id: 'battery-health',
     icon: Battery,
     title: 'Battery Health',
-    description: `Battery health is at ${fmtNumber(healthPct, 1)}%. Degradation rate is ${fmtNumber(yearlyRate, 1)}% per year — your battery is aging ${agingQuality}.`,
+    description: `Battery health is at ${fmtNumber(healthPct)}%. Degradation rate is ${fmtNumber(yearlyRate)}% per year — your battery is aging ${agingQuality}.`,
     trend: degradation > 8 ? 'down' : 'up',
     trendGood: degradation <= 8,
     severity,
   }
 }
 
-function analyzeOptimalCharging(sessions: ChargingSession[]): Insight | null {
+function analyzeOptimalCharging(sessions: ChargingSession[], { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   const withEnd = sessions.filter(s => s.end_battery_level != null)
   if (withEnd.length < 3) return null
 
@@ -177,12 +178,12 @@ function analyzeOptimalCharging(sessions: ChargingSession[]): Insight | null {
   const above80 = withEnd.filter(s => s.end_battery_level! > 80).length
   const above80Pct = (above80 / withEnd.length) * 100
 
-  let description = `You charge most often to ${fmtNumber(avgEndLevel, 0)}%.`
+  let description = `You charge most often to ${fmtNumber(avgEndLevel)}%.`
   let severity: Severity = 'info'
   let trendGood = true
 
   if (above80Pct > 50) {
-    description += ` ${fmtNumber(above80Pct, 0)}% of your charges exceed 80%. For battery longevity, consider keeping charges between 20–80%.`
+    description += ` ${fmtNumber(above80Pct)}% of your charges exceed 80%. For battery longevity, consider keeping charges between 20–80%.`
     severity = 'warning'
     trendGood = false
   } else {
@@ -201,40 +202,28 @@ function analyzeOptimalCharging(sessions: ChargingSession[]): Insight | null {
   }
 }
 
-function analyzeVampireDrain(stats: VampireDrainStats): Insight | null {
-  if (stats.event_count < 1) return null
+function analyzeVampireDrain(stats: VampireDrainStats, { fmtNumber, fmtInt }: ReturnType<typeof useNumberFormatting>): Insight | null {
+  const average = stats.avg_drain_pct_per_day
+  if (stats.event_count < 1 || average == null || !Number.isFinite(average)) return null
 
-  const sentryDrain = stats.avg_sentry_drain
-  const noSentryDrain = stats.avg_nosentry_drain
-
-  if (sentryDrain <= 0 && noSentryDrain <= 0) return null
-
-  const diff = sentryDrain - noSentryDrain
-  const diffPct = noSentryDrain > 0 ? (diff / noSentryDrain) * 100 : 0
-  const dailyRangeLoss = sentryDrain * 24
-
-  let description: string
-  let severity: Severity = 'info'
-
-  if (diffPct > 20) {
-    description = `Sentry Mode increases battery drain by ${fmtNumber(diffPct, 0)}%. Consider disabling it at home to save ~${fmtNumber(dailyRangeLoss, 1)} km of range daily.`
-    severity = 'warning'
-  } else {
-    description = `Average vampire drain is ${fmtNumber(stats.avg_drain_rate, 2)} %/hr. Total range lost to idle drain: ${fmtNumber(stats.total_range_lost, 1)} km across ${stats.event_count} events.`
-  }
+  const elevated = average >= 3
+  const p95 = stats.p95_drain_pct_per_day
+  const description = p95 != null
+    ? `Average parked drain is ${fmtNumber(average)}% per day; P95 is ${fmtNumber(p95)}% across ${fmtInt(stats.event_count)} observed windows.`
+    : `Average parked drain is ${fmtNumber(average)}% per day across ${fmtInt(stats.event_count)} observed windows.`
 
   return {
     id: 'vampire-drain',
     icon: Shield,
     title: 'Vampire Drain',
     description,
-    trend: diffPct > 20 ? 'down' : 'neutral',
-    trendGood: diffPct <= 20,
-    severity,
+    trend: elevated ? 'down' : 'neutral',
+    trendGood: !elevated,
+    severity: elevated ? 'warning' : 'info',
   }
 }
 
-function analyzeDrivingPatterns(drives: Drive[]): Insight | null {
+function analyzeDrivingPatterns(drives: Drive[], { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   if (drives.length < 3) return null
 
   const totalDist = drives.reduce((a, d) => a + d.distance_m, 0)
@@ -262,14 +251,14 @@ function analyzeDrivingPatterns(drives: Drive[]): Insight | null {
     id: 'driving-patterns',
     icon: Car,
     title: 'Driving Patterns',
-    description: `You drive an average of ${fmtNumber(avgDaily / 1000, 1)} km/day. Your most active day is ${busiestDay}. Peak driving time: ${peakHour}:00–${peakEnd}:00.`,
+    description: `You drive an average of ${fmtNumber(avgDaily / 1000)} km/day. Your most active day is ${busiestDay}. Peak driving time: ${peakHour}:00–${peakEnd}:00.`,
     trend: 'neutral',
     trendGood: true,
     severity: 'info',
   }
 }
 
-function analyzeCostSavings(energy: EnergyStats, formatCurrency: (amount: number, decimals?: number) => string): Insight | null {
+function analyzeCostSavings(energy: EnergyStats, formatCurrency: (amount: number, decimals?: number) => string, { fmtNumber }: ReturnType<typeof useNumberFormatting>): Insight | null {
   if (energy.total_energy_used_kwh <= 0) return null
 
   // Average gas car: 8.5 L/100km, avg gas price ~$1.50/L
@@ -283,14 +272,14 @@ function analyzeCostSavings(energy: EnergyStats, formatCurrency: (amount: number
     id: 'cost-savings',
     icon: Leaf,
     title: 'EV Cost Savings',
-    description: `You've saved approximately ${formatCurrency(savings, 0)} vs. gasoline based on ${fmtNumber(energy.total_energy_used_kwh, 0)} kWh consumed over ${fmtNumber(energy.total_distance_km, 0)} km. That's also ${fmtNumber(energy.co2_saved_kg, 0)} kg of CO₂ saved!`,
+    description: `You've saved approximately ${formatCurrency(savings)} vs. gasoline based on ${fmtNumber(energy.total_energy_used_kwh)} kWh consumed over ${fmtNumber(energy.total_distance_km)} km. That's also ${fmtNumber(energy.co2_saved_kg)} kg of CO₂ saved!`,
     trend: 'up',
     trendGood: true,
     severity: 'success',
   }
 }
 
-function analyzeRangeOptimization(energy: EnergyStats, battery?: BatteryReport): Insight | null {
+function analyzeRangeOptimization(energy: EnergyStats, { fmtNumber }: ReturnType<typeof useNumberFormatting>, battery?: BatteryReport): Insight | null {
   if (energy.avg_efficiency_wh_km <= 0) return null
 
   const effWhKm = energy.avg_efficiency_wh_km
@@ -306,7 +295,7 @@ function analyzeRangeOptimization(energy: EnergyStats, battery?: BatteryReport):
     id: 'range-optimization',
     icon: Clock,
     title: 'Range Optimization',
-    description: `At your average efficiency of ${fmtNumber(effWhKm, 0)} Wh/km, your effective range is ~${fmtNumber(effectiveRange, 0)} km (${fmtNumber(rangePct, 0)}% of rated range). ${
+    description: `At your average efficiency of ${fmtNumber(effWhKm)} Wh/km, your effective range is ~${fmtNumber(effectiveRange)} km (${fmtNumber(rangePct)}% of rated range). ${
       rangePct < 85
         ? 'Consider preconditioning and reducing highway speed for better range.'
         : 'Your driving style is range-efficient — great work!'
@@ -321,44 +310,45 @@ function analyzeRangeOptimization(energy: EnergyStats, battery?: BatteryReport):
 
 export function InsightsEngine({ data }: { data: InsightData }) {
   const { formatCurrency } = useFormatting()
+  const numbers = useNumberFormatting()
   const insights = useMemo(() => {
     const results: Insight[] = []
 
     if (data.chargingSessions?.length) {
-      const c = analyzeChargingCost(data.chargingSessions, formatCurrency)
+      const c = analyzeChargingCost(data.chargingSessions, formatCurrency, numbers)
       if (c) results.push(c)
     }
     if (data.drives?.length) {
-      const e = analyzeEfficiencyTrend(data.drives)
+      const e = analyzeEfficiencyTrend(data.drives, numbers)
       if (e) results.push(e)
     }
     if (data.batteryReport) {
-      const b = analyzeBatteryHealth(data.batteryReport)
+      const b = analyzeBatteryHealth(data.batteryReport, numbers)
       if (b) results.push(b)
     }
     if (data.chargingSessions?.length) {
-      const o = analyzeOptimalCharging(data.chargingSessions)
+      const o = analyzeOptimalCharging(data.chargingSessions, numbers)
       if (o) results.push(o)
     }
     if (data.vampireDrainStats) {
-      const v = analyzeVampireDrain(data.vampireDrainStats)
+      const v = analyzeVampireDrain(data.vampireDrainStats, numbers)
       if (v) results.push(v)
     }
     if (data.drives?.length) {
-      const p = analyzeDrivingPatterns(data.drives)
+      const p = analyzeDrivingPatterns(data.drives, numbers)
       if (p) results.push(p)
     }
     if (data.energyStats) {
-      const s = analyzeCostSavings(data.energyStats, formatCurrency)
+      const s = analyzeCostSavings(data.energyStats, formatCurrency, numbers)
       if (s) results.push(s)
     }
     if (data.energyStats) {
-      const r = analyzeRangeOptimization(data.energyStats, data.batteryReport ?? undefined)
+      const r = analyzeRangeOptimization(data.energyStats, numbers, data.batteryReport ?? undefined)
       if (r) results.push(r)
     }
 
     return results
-  }, [data, formatCurrency])
+  }, [data, formatCurrency, numbers])
 
   if (insights.length === 0) return null
 
@@ -420,5 +410,3 @@ export function InsightsEngine({ data }: { data: InsightData }) {
     </FadeIn>
   )
 }
-
-

@@ -3,14 +3,13 @@ package charging
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/ev-dev-labs/teslasync/internal/api/apibulk"
 	"github.com/ev-dev-labs/teslasync/internal/api/httpx"
 	"github.com/ev-dev-labs/teslasync/internal/database"
+	"github.com/ev-dev-labs/teslasync/internal/platform/httputil"
 	"github.com/rs/zerolog/log"
 )
 
@@ -19,6 +18,10 @@ import (
 type chargingBulkStore interface {
 	FilterExistingIDs(ctx context.Context, ids []int64) ([]int64, error)
 	BulkDelete(ctx context.Context, ids []int64) (int64, error)
+}
+
+type chargingBulkDeleteReturning interface {
+	BulkDeleteReturning(ctx context.Context, ids []int64) ([]int64, error)
 }
 
 func (h *ChargingHandler) chargingBulkRepo() chargingBulkStore {
@@ -32,7 +35,7 @@ func (h *ChargingHandler) chargingBulkRepo() chargingBulkStore {
 //
 // Contract:
 //   - Body: {"ids":[1,2,3]}, capped at MaxBulkIDs (500). Empty or oversized → 400.
-//   - Response: {"deleted": <int>, "failed": [{"id": <int>, "reason": "not_found"}]}.
+//   - Response: {"requested": <int>, "deleted": <int>, "failed": [{"id": <int>, "reason": "not_found"|"conflict"}]}.
 //   - Pre-validates which IDs exist via FilterExistingIDs so the caller can
 //     pair `failed[]` per id without parsing detail strings.
 //   - All deletes happen in a single Postgres transaction; a failure
@@ -52,14 +55,20 @@ func (h *ChargingHandler) BulkDelete(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to validate charging sessions for bulk delete")
 		return
 	}
-	failed := apibulk.ComputeMissingIDs(ids, existing)
-
-	deleted, err := store.BulkDelete(r.Context(), existing)
+	deletedIDs := existing
+	var deleted int64
+	if returningStore, ok := store.(chargingBulkDeleteReturning); ok {
+		deletedIDs, err = returningStore.BulkDeleteReturning(r.Context(), existing)
+		deleted = int64(len(deletedIDs))
+	} else {
+		deleted, err = store.BulkDelete(r.Context(), existing)
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("bulk delete charging sessions")
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to bulk delete charging sessions")
 		return
 	}
+	failed := apibulk.ComputeDeleteFailures(ids, existing, deletedIDs)
 
 	if h.db != nil {
 		logAuditFromRequest(h.db, r, h.forwardAuthHeader, "bulk_delete", "charging_session", nil,
@@ -67,8 +76,9 @@ func (h *ChargingHandler) BulkDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, apibulk.OperationResult{
-		Deleted: &deleted,
-		Failed:  failed,
+		Requested: int64(len(ids)),
+		Deleted:   &deleted,
+		Failed:    failed,
 	})
 }
 
@@ -77,34 +87,6 @@ func nullableStr(s string) any {
 		return nil
 	}
 	return s
-}
-
-func actorFromRequest(r *http.Request, headerName string) string {
-	if r == nil || headerName == "" {
-		return ""
-	}
-	return strings.TrimSpace(r.Header.Get(headerName))
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			xff = xff[:i]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
-		}
-	}
-	if r.RemoteAddr == "" {
-		return ""
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
 }
 
 func logAuditFromRequest(db *database.DB, r *http.Request, headerName, action, resource string, entityID *int64, detail string) {
@@ -116,12 +98,12 @@ func logAuditFromRequest(db *database.DB, r *http.Request, headerName, action, r
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`
 	_, err := db.Pool.Exec(r.Context(), query,
 		time.Now().UTC(),
-		actorFromRequest(r, headerName),
+		httputil.ActorIdentity(r, headerName),
 		action,
 		resource,
 		entityID,
 		detail,
-		nullableStr(clientIP(r)),
+		nullableStr(httputil.ClientIP(r, httputil.ClientIPOptions{TrustXForwardedFor: true})),
 		nullableStr(r.UserAgent()),
 	)
 	if err != nil {

@@ -1,0 +1,85 @@
+import { LayoutCard } from '@/components/layout';
+import { useTranslation } from 'react-i18next';
+
+import {
+  Badge,
+  MetricLabel,
+  Text,
+} from '@/components/ui';
+import type { UnitFormatter } from '@/hooks/useUnits';
+import { formatDateTime } from '@/lib/dateFormat';
+
+import type { CabinThermalSummary } from '../../lib/cabinThermal';
+import { CabinThermalSectionBody } from './CabinThermalSectionBody';
+import type { CabinThermalQueryState } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+
+interface CabinThermalAcceptedDirectoryProps {
+  summary: CabinThermalSummary;
+  state: CabinThermalQueryState;
+  locale: string;
+  formatTemperature: UnitFormatter;
+  formatDuration: UnitFormatter;
+}
+
+function EventMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <MetricLabel>{label}</MetricLabel>
+      <Text as="p" variant="bodySm" className="mt-0.5 font-mono tabular-nums">
+        {value}
+      </Text>
+    </div>
+  );
+}
+
+export function CabinThermalAcceptedDirectory({
+  summary,
+  state,
+  locale,
+  formatTemperature,
+  formatDuration,
+}: CabinThermalAcceptedDirectoryProps) {
+  const { fmtInt, fmtPercent } = useNumberFormatting();
+  const { t } = useTranslation();
+  const events = [...summary.events].reverse().slice(0, 20);
+  const omitted = summary.events.length - events.length;
+
+  return (
+    <section data-testid="cabin-thermal-accepted-directory">
+      <LayoutCard title={t('cabinThermal.accepted.title', 'Accepted-event directory')}>
+        <Text as="p" variant="caption" className="mb-4">
+          {t(
+            'cabinThermal.accepted.subtitle',
+            'Newest accepted fits only; showing {{shown}} with {{omitted}} older accepted fits omitted.',
+            { shown: fmtInt(events.length), omitted: fmtInt(omitted) },
+          )}
+        </Text>
+        <CabinThermalSectionBody summary={summary} state={state} requirement="accepted">
+          <ol className="max-h-[30rem] space-y-2 overflow-y-auto pr-1">
+            {events.map((event, index) => (
+              <li key={`${event.startTs}-${index}`} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Text as="p" variant="label">{formatDateTime(event.startTs, { locale })}</Text>
+                  <Badge variant="success">
+                    {event.cooling
+                      ? t('cabinThermal.direction.cooling', 'Cooling')
+                      : t('cabinThermal.direction.warming', 'Warming')}
+                  </Badge>
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+                  <EventMetric label={t('cabinThermal.accepted.samples', 'Samples')} value={fmtInt(event.samples)} />
+                  <EventMetric label={t('cabinThermal.accepted.duration', 'Duration')} value={formatDuration(event.durationMin * 60)} />
+                  <EventMetric label={t('cabinThermal.accepted.start', 'Start cabin')} value={formatTemperature(event.startInsideC)} />
+                  <EventMetric label={t('cabinThermal.accepted.end', 'End cabin')} value={formatTemperature(event.endInsideC)} />
+                  <EventMetric label={t('cabinThermal.accepted.tau', 'Fitted τ')} value={formatDuration(event.tauMin * 60)} />
+                  <EventMetric label={t('cabinThermal.accepted.r2', 'R²')} value={fmtPercent(event.r2 * 100)} />
+                </div>
+              </li>
+            ))}
+          </ol>
+        </CabinThermalSectionBody>
+      </LayoutCard>
+    </section>
+  );
+}

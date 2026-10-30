@@ -8,12 +8,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -57,9 +59,26 @@ const (
 	truncationMarker = "... [truncated]"
 )
 
+type verifiedAppKeyContextKey struct{}
+
+type verifiedAppKey struct {
+	id   int64
+	name string
+}
+
 // redactKeyPattern matches header names, query parameter names and JSON keys
-// that may carry secret material; matching values are replaced with REDACTED.
-var redactKeyPattern = regexp.MustCompile(`(?i)token|key|secret|password|cookie`)
+// that may carry credentials or private vehicle/identity data; matching values
+// are replaced with REDACTED before optional diagnostic body capture.
+var redactKeyPattern = regexp.MustCompile(`(?i)(?:^|[_-])(?:access[_-]?token|access[_-]?key|account[_-]?key|api[_-]?key|auth|authorization|cookie|email|key|keys|latitude|longitude|location|p256dh|password|private[_-]?key|refresh[_-]?token|secret|signing[_-]?key|subject|token|user[_-]?key|vin)(?:$|[_-])`)
+
+// opaqueVehicleManagementPathPattern identifies pricing and state-changing
+// payer requests whose undocumented payloads and responses must never be
+// captured. An optional trailing slash is covered so a router redirect or 404
+// cannot persist a submitted opaque object. The local vehicle id remains
+// available to the handler's structured operation/status log.
+var opaqueVehicleManagementPathPattern = regexp.MustCompile(
+	`^/api/v1/(?:tesla/vehicle-pricing|vehicles/[^/]+/enterprise-payer)/?$`,
+)
 
 // APICallLogger is the writer port the middleware depends on.
 //
@@ -134,7 +153,7 @@ func DefaultAPILogSkip(path string) bool {
 		"/api/v1/system/status":
 		return true
 	}
-	return false
+	return opaqueVehicleManagementPathPattern.MatchString(path)
 }
 
 // APICallLogMiddleware enqueues one sanitized log entry per non-skipped request.
@@ -156,6 +175,8 @@ func APICallLogMiddleware(logger APICallLogger, captureBodies bool, skip func(pa
 
 			start := time.Now()
 			ww := chimw.NewWrapResponseWriter(w, r.ProtoMajor)
+			key := &verifiedAppKey{}
+			r = r.WithContext(context.WithValue(r.Context(), verifiedAppKeyContextKey{}, key))
 
 			var (
 				reqBuf  *cappedBuffer
@@ -194,12 +215,22 @@ func APICallLogMiddleware(logger APICallLogger, captureBodies bool, skip func(pa
 				sanitizedURL, _ := redactURLAndHeaders(r)
 
 				entry := &teslamodel.APICallLog{
-					Ts:         start.UTC(),
-					Service:    APILogServiceTag,
-					HTTPMethod: r.Method,
-					Endpoint:   sanitizedURL,
-					StatusCode: int16(ww.Status()),
-					DurationMs: int32(duration.Milliseconds()),
+					Ts:              start.UTC(),
+					Service:         APILogServiceTag,
+					HTTPMethod:      r.Method,
+					Endpoint:        sanitizedURL,
+					StatusCode:      int16(ww.Status()),
+					DurationMs:      int32(duration.Milliseconds()),
+					RequestHeaders:  httputil.SafeHeaders(r.Header),
+					ResponseHeaders: httputil.SafeHeaders(ww.Header()),
+				}
+				delete(entry.RequestHeaders, "App-Key-ID")
+				delete(entry.RequestHeaders, "App-Key-Name")
+				if key.id > 0 {
+					entry.RequestHeaders["App-Key-ID"] = strconv.FormatInt(key.id, 10)
+					entry.RequestHeaders["App-Key-Name"] = key.name
+				} else {
+					delete(entry.RequestHeaders, httputil.AppInstallationHeader)
 				}
 				if entry.StatusCode == 0 {
 					entry.StatusCode = http.StatusOK

@@ -8,17 +8,17 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Clock, Search } from 'lucide-react';
+import { Check, Clock, Search, X } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { Drawer, Badge, Button as UiButton, Input as UiInput } from '@/components/ui';
+import { Badge, Button as UiButton, Input as UiInput, Text } from '@/components/ui';
 import { VisuallyHidden } from '@/components/a11y';
+import { PillFilterBar } from '@/components/forms';
 import { WIDGET_REGISTRY } from '../widgets/registry';
-import { DASHBOARD_PRESETS } from '../hooks/useDashboardLayout';
-import type { WidgetCategory, WidgetDef } from '../widgets/types';
+import { WIDGET_DND_MIME, type WidgetCategory, type WidgetDef } from '../widgets/types';
 
 const CATEGORY_LABELS: Record<WidgetCategory, string> = {
   vehicle: 'Vehicle',
-  battery: 'Battery & Range',
+  battery: 'Battery & range',
   energy: 'Energy',
   driving: 'Driving',
   charging: 'Charging',
@@ -81,18 +81,22 @@ interface WidgetPickerProps {
   open: boolean;
   onClose: () => void;
   onAddWidgets: (widgetIds: string[]) => void;
-  onApplyPreset: (presetId: string) => void;
   activeWidgetIds: string[];
+  onDragWidgetStart?: (widgetId: string) => void;
+  onDragWidgetEnd?: () => void;
 }
 
 export function WidgetPicker({
   open,
   onClose,
   onAddWidgets,
-  onApplyPreset,
   activeWidgetIds,
+  onDragWidgetStart,
+  onDragWidgetEnd,
 }: WidgetPickerProps) {
   const { t } = useTranslation('dashboard');
+  const categoryLabel = (category: WidgetCategory) =>
+    t(`widgets.categories.${category}`, CATEGORY_LABELS[category]);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<WidgetCategory | 'all'>('all');
   const [addedThisSessionIds, setAddedThisSessionIds] = useState<string[]>([]);
@@ -101,7 +105,7 @@ export function WidgetPicker({
   const inputRef = useRef<HTMLInputElement>(null);
   const widgetButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
-  // Reset search and auto-focus when drawer opens
+  // Reset search and auto-focus when the dock opens
   useEffect(() => {
     if (open) {
       setSearch('');
@@ -109,13 +113,35 @@ export function WidgetPicker({
       setAddedThisSessionIds([]);
       setAnnouncement('');
       setRecentlyAddedIds(loadRecentlyAdded());
-      // Small delay to let the drawer animate in before focusing
+      // Small delay to let the dock animate in before focusing
       const timer = setTimeout(() => inputRef.current?.focus(), 100);
       return () => clearTimeout(timer);
     }
     setAddedThisSessionIds([]);
     setAnnouncement('');
   }, [open]);
+
+  // Escape clears search first, then closes the dock on the next press.
+  // The input's native listener stops propagation before the window listener.
+  useEffect(() => {
+    if (!open) return;
+    const input = inputRef.current;
+    const handleNativeEscape = (e: HTMLElementEventMap['keydown']) => {
+      if (e.key === 'Escape' && input?.value) {
+        e.stopPropagation();
+        setSearch('');
+      }
+    };
+    const handleClose = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    input?.addEventListener('keydown', handleNativeEscape);
+    window.addEventListener('keydown', handleClose);
+    return () => {
+      input?.removeEventListener('keydown', handleNativeEscape);
+      window.removeEventListener('keydown', handleClose);
+    };
+  }, [open, onClose]);
 
   const query = search.trim().toLowerCase();
 
@@ -263,14 +289,9 @@ export function WidgetPicker({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLInputElement>) => {
-      if (e.key === 'Escape') {
-        if (search) {
-          e.stopPropagation();
-          setSearch('');
-        }
-        // If search is already empty, let the event bubble to close the drawer
-        return;
-      }
+      // Escape-to-clear is handled by the native listener above so it can
+      // pre-empt the dock's Escape-to-close. Here we only handle Enter:
+      // when a search resolves to a single addable widget, Enter adds it.
       if (e.key === 'Enter' && query) {
         const addable = filteredWidgets.filter((w) => !activeWidgetIdSet.has(w.id));
         if (addable.length === 1) {
@@ -278,7 +299,7 @@ export function WidgetPicker({
         }
       }
     },
-    [search, query, filteredWidgets, activeWidgetIdSet, handleAdd],
+    [query, filteredWidgets, activeWidgetIdSet, handleAdd],
   );
 
   const handleWidgetKeyDown = useCallback(
@@ -303,14 +324,21 @@ export function WidgetPicker({
           else widgetButtonRefs.current.delete(w.id);
         }}
         disabled={isAdded}
+        draggable={!isAdded}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(WIDGET_DND_MIME, w.id);
+          event.dataTransfer.effectAllowed = 'copy';
+          onDragWidgetStart?.(w.id);
+        }}
+        onDragEnd={onDragWidgetEnd}
         onClick={() => handleAdd(w)}
         onKeyDown={(event) => handleWidgetKeyDown(event, w)}
         className={cn(
-          'h-auto w-full flex-col items-stretch justify-start gap-0 rounded-xl border p-3 text-left transition-all',
+          'group relative h-auto w-full flex-col items-stretch justify-start gap-0 rounded-xl border p-3 text-left transition-all',
           'bg-white/[0.03] border-white/[0.06]',
           isAdded
             ? 'opacity-40 cursor-not-allowed'
-            : 'hover:bg-white/[0.06] hover:border-white/[0.12] cursor-pointer',
+            : 'hover:bg-white/[0.06] hover:border-white/[0.12] cursor-grab active:cursor-grabbing',
         )}
       >
         <div className="flex items-start gap-3">
@@ -327,11 +355,14 @@ export function WidgetPicker({
             <p className="text-xs text-[var(--text-muted)] mt-0.5">
               {highlightMatch(w.description, query)}
             </p>
-            <p className="text-[10px] text-[var(--text-muted)] mt-1">
-              {w.defaultSize.cols}×{w.defaultSize.rows} grid
+            <p className="text-2xs text-[var(--text-muted)] mt-1">
+              {t('widgets.gridFootprint', '{{cols}}×{{rows}} grid', {
+                cols: w.defaultSize.cols,
+                rows: w.defaultSize.rows,
+              })}
               {query && (
                 <span className="ml-2 text-[var(--text-muted)]">
-                  {CATEGORY_LABELS[w.category]}
+                  {categoryLabel(w.category)}
                 </span>
               )}
             </p>
@@ -346,132 +377,81 @@ export function WidgetPicker({
     ? t('widgets.addedCount_one', '{{count}} widget added', { count: addedThisSessionCount })
     : t('widgets.addedCount_other', '{{count}} widgets added', { count: addedThisSessionCount });
 
+  if (!open) return null;
   return (
-    <Drawer
-      open={open}
-      onClose={onClose}
-      title={t('dashboard.addWidget', 'Add Widget')}
-      footer={addedThisSessionCount > 0 ? (
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
-            <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-            <span>{addedCountText}</span>
-          </div>
-          <UiButton size="sm" onClick={onClose}>
-            {t('dashboard.done', 'Done')}
-          </UiButton>
-        </div>
-      ) : undefined}
+    <section
+      role="complementary"
+      aria-label={t('dashboard.addWidget', 'Add widget')}
+      data-testid="widget-picker-dock"
+      className="widget-picker-dock flex min-h-0 w-full shrink-0 flex-col overflow-hidden rounded-xl border border-[var(--border-default)] bg-[var(--surface-1)] max-h-[60dvh] xl:sticky xl:top-4 xl:h-[calc(100dvh-8rem)] xl:max-h-none xl:w-[340px]"
     >
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-default)] px-4 py-3">
+        <div className="min-w-0">
+          <Text as="h2" variant="bodySm" className="font-semibold">{t('dashboard.addWidget', 'Add widget')}</Text>
+          <Text as="p" variant="caption">
+            {t('widgets.pickerDescription', 'Choose the operational signals and workflows that belong on this dashboard.')}
+          </Text>
+        </div>
+        <UiButton type="button" variant="ghost" size="sm" onClick={onClose} aria-label={t('dashboard.closeWidgetPicker', 'Close widget picker')} className="h-9 w-9 shrink-0 p-0">
+          <X className="h-4 w-4" aria-hidden="true" />
+        </UiButton>
+      </div>
       <VisuallyHidden as="div" liveRegion>
         {announcement}
       </VisuallyHidden>
-      <div className="space-y-4">
-        {/* Search input — sticky at top */}
-        <div className="sticky top-0 z-10 pb-3">
-          <UiInput
-            ref={inputRef}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={t('widgets.search', 'Search widgets... (e.g. battery, chart, map)')}
-            icon={<Search className="h-4 w-4" />}
-            className="w-full"
-          />
-          <span className="text-[10px] text-[var(--text-muted)] mt-1 block">
-            {filteredWidgets.length} {t('widgets.available', 'widgets available')}
-          </span>
-        </div>
+      <div className="shrink-0 border-b border-[var(--border-default)] bg-[var(--surface-1)] px-4 py-3">
+        <UiInput
+          ref={inputRef}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={handleKeyDown}
+          aria-label={t('widgets.searchLabel', 'Search widgets')}
+          placeholder={t('widgets.search', 'Search widgets... (e.g. battery, chart, map)')}
+          icon={<Search className="h-4 w-4" />}
+          className="w-full"
+        />
+        <span className="mt-1 block text-2xs text-[var(--text-muted)]">
+          {filteredWidgets.length} {t('widgets.available', 'widgets available')}
+        </span>
+      </div>
+      <div data-testid="widget-picker-list" className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
 
-        {/* Category filter pills */}
-        <div
-          className="flex flex-wrap gap-1.5"
-          role="tablist"
-          aria-label={t('widgets.categoryFilter', 'Filter by category')}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={categoryFilter === 'all'}
-            onClick={() => setCategoryFilter('all')}
-            className={cn(
-              'h-7 rounded-full border px-3 text-[11px] font-medium transition-colors',
-              categoryFilter === 'all'
-                ? 'border-[var(--theme-primary)]/40 bg-[var(--theme-primary)]/15 text-[var(--theme-primary)]'
-                : 'border-[var(--border-subtle)] bg-white/[0.03] text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-white',
-            )}
-          >
-            {t('widgets.allCategories', 'All')}
-          </button>
-          {availableCategories.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              role="tab"
-              aria-selected={categoryFilter === cat}
-              onClick={() => setCategoryFilter(cat)}
-              className={cn(
-                'h-7 rounded-full border px-3 text-[11px] font-medium transition-colors',
-                categoryFilter === cat
-                  ? 'border-[var(--theme-primary)]/40 bg-[var(--theme-primary)]/15 text-[var(--theme-primary)]'
-                  : 'border-[var(--border-subtle)] bg-white/[0.03] text-[var(--text-secondary)] hover:bg-white/[0.06] hover:text-white',
-              )}
-            >
-              {CATEGORY_LABELS[cat]}
-            </button>
-          ))}
-        </div>
+        {/* Categories are filters, not document tabs: pressed state communicates
+            the active scope without implying a separate tabpanel relationship. */}
+        <PillFilterBar
+          semanticMode="filters"
+          scrollable={false}
+          className="flex-wrap"
+          ariaLabel={t('widgets.categoryFilter', 'Filter by category')}
+          activeKey={categoryFilter}
+          onChange={(key) => {
+            if (key === 'all') setCategoryFilter('all');
+            else {
+              const category = availableCategories.find((candidate) => candidate === key);
+              if (category) setCategoryFilter(category);
+            }
+          }}
+          items={[
+            { key: 'all', label: t('widgets.allCategories', 'All') },
+            ...availableCategories.map((category) => ({
+              key: category,
+              label: categoryLabel(category),
+            })),
+          ]}
+        />
 
         {/* Recently Added — only on the unfiltered, unsearched view */}
         {recentlyAddedVisible.length > 0 && (
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3 flex items-center gap-2">
+            <h3 className="text-xs font-semibold tracking-wider text-[var(--text-muted)] mb-3 flex items-center gap-2">
               <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-              {t('widgets.recentlyAdded', 'Recently Added')}
+              {t('widgets.recentlyAdded', 'Recently added')}
             </h3>
             <div className="grid grid-cols-1 gap-2">
               {recentlyAddedVisible.map(renderWidgetCard)}
             </div>
             <div className="h-px bg-white/[0.06] mt-4" />
           </div>
-        )}
-
-        {/* Layout Presets — hide when searching or filtering by category */}
-        {!query && categoryFilter === 'all' && (
-          <>
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3">
-                {t('dashboard.presets', 'Layout Presets')}
-              </h3>
-              <div className="grid grid-cols-1 gap-2">
-                {DASHBOARD_PRESETS.map((preset) => (
-                  <UiButton
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    key={preset.id}
-                    onClick={() => {
-                      onApplyPreset(preset.id);
-                      onClose();
-                    }}
-                    className={cn(
-                      'h-auto w-full flex-col items-stretch justify-start gap-0 rounded-xl border p-3 text-left transition-all',
-                      'bg-white/[0.03] border-white/[0.06]',
-                      'hover:bg-white/[0.06] hover:border-white/[0.12] cursor-pointer',
-                    )}
-                  >
-                    <span className="text-sm font-medium text-[var(--text-primary)]">
-                      {preset.name}
-                    </span>
-                    <p className="text-[10px] text-[var(--text-muted)] mt-0.5">
-                      {preset.widgets.length} {t('dashboard.widgets', 'widgets')}
-                    </p>
-                  </UiButton>
-                ))}
-              </div>
-            </div>
-            <div className="h-px bg-white/[0.06]" />
-          </>
         )}
 
         {/* Widgets — flat list when searching, grouped by category otherwise */}
@@ -491,7 +471,7 @@ export function WidgetPicker({
                     size="sm"
                     disabled={addableSearchWidgets.length === 0}
                     onClick={() => handleAddMany(addableSearchWidgets.map((widget) => widget.id))}
-                    className="h-7 px-2 text-[10px] text-[var(--text-secondary)] hover:text-white"
+                    className="h-7 px-2 text-2xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
                     {t('widgets.addAllCount', '+ Add all {{count}}', {
                       count: addableSearchWidgets.length,
@@ -514,15 +494,15 @@ export function WidgetPicker({
             return (
               <div key={cat}>
                 <div className="mb-3 flex items-center justify-between gap-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    {CATEGORY_LABELS[cat]}
+                  <h3 className="text-xs font-semibold tracking-wider text-[var(--text-muted)]">
+                    {categoryLabel(cat)}
                   </h3>
                     <UiButton
                     variant="ghost"
                     size="sm"
                     disabled={addableCategoryWidgets.length === 0}
                     onClick={() => handleAddMany(addableCategoryWidgets.map((widget) => widget.id))}
-                    className="h-7 px-2 text-[10px] text-[var(--text-secondary)] hover:text-white"
+                    className="h-7 px-2 text-2xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
                     {t('widgets.addAllCount', '+ Add all {{count}}', {
                       count: addableCategoryWidgets.length,
@@ -537,6 +517,15 @@ export function WidgetPicker({
           })
         )}
       </div>
-    </Drawer>
+      {addedThisSessionCount > 0 && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--border-default)] px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
+            <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+            <span>{addedCountText}</span>
+          </div>
+          <UiButton size="sm" onClick={onClose}>{t('dashboard.done', 'Done')}</UiButton>
+        </div>
+      )}
+    </section>
   );
 }

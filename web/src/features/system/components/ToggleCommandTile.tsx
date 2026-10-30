@@ -1,91 +1,158 @@
-import { useState } from 'react';
+import { useCallback, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/cn';
-import { Button as ControlButton, GlassPanel } from '@/components/ui';
+import { Button as ControlButton, GlassPanel, Text } from '@/components/ui';
 import { Loader2, Star } from 'lucide-react';
 import type { CommandDef, VehicleState } from '../commands';
+import { isVehicleStateFieldCurrent, type VerifiedVehicleStateField } from '@/api/hooks/useVehicles';
 
 interface ToggleCommandTileProps {
   def: CommandDef;
   state: VehicleState | null;
+  stateTrust?: Parameters<typeof isVehicleStateFieldCurrent>[0];
   onExecute: (command: string, params?: Record<string, unknown>) => void;
   onRequestDialog: (def: CommandDef) => void;
   loading: boolean;
+  disabled?: boolean;
+  disabledReason?: string;
   lastStatus?: string;
   isFavorite: boolean;
   onToggleFavorite: () => void;
 }
 
 const onStyles = {
-  default: { panel: 'border-neon-cyan/20 bg-neon-cyan/5', icon: 'bg-neon-cyan/20 text-neon-cyan', dot: 'bg-neon-cyan', text: 'text-neon-cyan' },
-  danger:  { panel: 'border-neon-red/20 bg-neon-red/5',   icon: 'bg-neon-red/20 text-neon-red',   dot: 'bg-neon-red',  text: 'text-neon-red' },
-  success: { panel: 'border-neon-green/20 bg-neon-green/5', icon: 'bg-neon-green/20 text-neon-green', dot: 'bg-neon-green', text: 'text-neon-green' },
+  default: { panel: 'border-neon-cyan/20 bg-neon-cyan/5', icon: 'bg-neon-cyan/20 text-neon-cyan', dot: 'bg-neon-cyan', text: 'text-cyan-300' },
+  danger:  { panel: 'border-neon-red/20 bg-neon-red/5',   icon: 'bg-neon-red/20 text-neon-red',   dot: 'bg-neon-red',  text: 'text-rose-300' },
+  success: { panel: 'border-neon-green/20 bg-neon-green/5', icon: 'bg-neon-green/20 text-neon-green', dot: 'bg-neon-green', text: 'text-emerald-300' },
 } as const;
 
-export function ToggleCommandTile({ def, state, onExecute, onRequestDialog, loading, lastStatus, isFavorite, onToggleFavorite }: ToggleCommandTileProps) {
+export function ToggleCommandTile({ def, state, stateTrust, onExecute, onRequestDialog, loading, disabled = false, disabledReason, lastStatus, isFavorite, onToggleFavorite }: ToggleCommandTileProps) {
   const { t } = useTranslation();
-  const [localToggle, setLocalToggle] = useState(false);
-
-  const isOn = def.stateField && state
-    ? Boolean((state as unknown as Record<string, unknown>)[def.stateField])
-    : localToggle;
+  const reading = def.stateField && state
+    ? (state as unknown as Record<string, unknown>)[def.stateField]
+    : undefined;
+  const knownReading = typeof reading === 'boolean' ? reading : null;
+  const current = !!def.stateField && knownReading !== null &&
+    isVehicleStateFieldCurrent(stateTrust, def.stateField as VerifiedVehicleStateField);
+  const isOn = current ? knownReading : null;
 
   const variant = def.variant ?? 'default';
-  const styles = onStyles[variant];
-  const Icon = isOn ? def.icon : (def.iconOff ?? def.icon);
+  // An API-driven command list may carry a variant we don't have styles for;
+  // fall back to the default palette rather than crashing on `styles.panel`.
+  const styles = onStyles[variant] ?? onStyles.default;
+  const Icon = isOn === false ? (def.iconOff ?? def.icon) : def.icon;
+  const label = t(def.labelKey, def.labelFallback);
 
-  const handleClick = () => {
-    if (loading) return;
+  const requestIntent = useCallback((on: boolean) => {
+    if (loading || disabled) return;
 
-    if (isOn) {
-      if (!def.stateField) setLocalToggle(false);
-      onExecute(def.commandOff!);
+    if (!on) {
+      // A toggle that is on but declares no `commandOff` has nothing to send;
+      // bail instead of dispatching an undefined command to the fleet API.
+      if (!def.commandOff) return;
+      onExecute(def.commandOff);
+    } else if (def.inputConfig) {
+      onRequestDialog(def);
     } else {
-      if (def.inputConfig) {
-        onRequestDialog(def);
-      } else {
-        if (!def.stateField) setLocalToggle(true);
-        onExecute(def.command, def.params);
-      }
+      onExecute(def.command, def.params);
     }
-  };
+  }, [loading, disabled, def, onExecute, onRequestDialog]);
+
+  const handleActivate = useCallback(() => {
+    // Unknown/retained state cannot choose an inverse physical action.
+    if (isOn !== null) requestIntent(!isOn);
+  }, [isOn, requestIntent]);
+
+  // Keyboard parity for the sanctioned role="button" tile (mirrors CommandTile).
+  // Ignore key events bubbling up from the nested favorite control so pressing
+  // Enter/Space while it is focused never also toggles the command.
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        handleActivate();
+      }
+    },
+    [handleActivate],
+  );
 
   return (
     <GlassPanel
+      role="button"
+      tabIndex={loading || disabled || isOn === null ? -1 : 0}
+      aria-label={label}
+      aria-pressed={isOn ?? undefined}
+      aria-busy={loading || undefined}
+      aria-disabled={loading || disabled || undefined}
+      title={disabled ? disabledReason : undefined}
       className={cn(
-        'p-4 flex flex-col items-center gap-2 transition-all duration-normal text-center min-h-[100px] justify-center cursor-pointer relative group',
+        'p-3 sm:p-4 flex flex-col items-center gap-2 transition-all duration-normal text-center min-h-[116px] justify-center cursor-pointer relative group',
+        'outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[var(--theme-primary)]',
         isOn ? styles.panel : 'hover:border-[var(--border-subtle)]',
-        loading && 'opacity-50',
+        (loading || disabled) && 'opacity-50 cursor-not-allowed',
       )}
-      onClick={handleClick}
+      onClick={handleActivate}
+      onKeyDown={handleKeyDown}
     >
       <ControlButton
         type="button"
         variant="ghost"
         size="sm"
         onClick={(e) => { e.stopPropagation(); onToggleFavorite(); }}
+        aria-pressed={isFavorite}
         className={cn(
-          'absolute left-1.5 top-1.5 h-auto rounded p-0.5 transition-opacity hover:bg-transparent',
-          isFavorite ? 'opacity-100 text-amber-300' : 'opacity-0 group-hover:opacity-50 text-[var(--text-muted)]',
+          'absolute left-0 top-0 min-h-11 min-w-11 rounded p-0 transition-opacity hover:bg-transparent',
+          isFavorite
+            ? 'opacity-100 text-amber-300'
+            : 'opacity-60 text-[var(--text-muted)] focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-60',
         )}
         aria-label={t('commands.toggleFavorite', 'Toggle favorite')}
       >
-        <Star className={cn('h-3 w-3', isFavorite && 'fill-current')} />
+        <Star aria-hidden="true" className={cn('h-3.5 w-3.5', isFavorite && 'fill-current')} />
       </ControlButton>
 
-      <div className={cn('absolute top-2 right-2 h-2 w-2 rounded-full', isOn ? styles.dot : 'bg-[var(--surface-2)]')} />
+      <div aria-hidden="true" className={cn('absolute top-2 right-2 h-2 w-2 rounded-full', isOn ? styles.dot : 'bg-[var(--surface-2)]')} />
 
       <div className={cn('rounded-xl p-2.5 transition-colors', isOn ? styles.icon : 'bg-[var(--surface-2)] text-[var(--text-muted)]')}>
-        {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Icon className="h-5 w-5" />}
+        {loading ? <Loader2 aria-hidden="true" className="h-5 w-5 animate-spin" /> : <Icon aria-hidden="true" className="h-5 w-5" />}
       </div>
-      <span className="text-xs font-medium text-[var(--text-primary)]">{t(def.labelKey, def.labelFallback)}</span>
-      <span className={cn('text-[10px] font-medium', isOn ? styles.text : 'text-[var(--text-muted)]')}>
-        {isOn ? t('commands.on', 'ON') : t('commands.off', 'OFF')}
-      </span>
+      <Text size="xs" weight="medium" color="primary">{label}</Text>
+      <Text data-testid="command-toggle-reading" size="2xs" weight="medium" className={isOn ? styles.text : 'text-[var(--text-muted)]'}>
+        {isOn !== null
+          ? isOn ? t('commands.on', 'ON') : t('commands.off', 'OFF')
+          : knownReading !== null
+            ? t('commands.hero.lastKnownStatus', 'Last known: {{status}}', {
+                status: knownReading ? t('commands.on', 'ON') : t('commands.off', 'OFF'),
+              })
+            : t('commands.readiness.stateUnknown', 'State unknown')}
+      </Text>
+      <div className="flex flex-wrap justify-center gap-2" role="group" aria-label={label}>
+        <ControlButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="min-h-11 min-w-11"
+          disabled={loading || disabled}
+          onClick={(event) => { event.stopPropagation(); requestIntent(true); }}
+        >
+          {t('commands.on', 'ON')}
+        </ControlButton>
+        {def.commandOff && (
+          <ControlButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="min-h-11 min-w-11"
+            disabled={loading || disabled}
+            onClick={(event) => { event.stopPropagation(); requestIntent(false); }}
+          >
+            {t('commands.off', 'OFF')}
+          </ControlButton>
+        )}
+      </div>
       {lastStatus && (
-        <span className={cn('text-[9px]',
-          lastStatus.startsWith('✓') ? 'text-neon-green/60' : 'text-neon-red/60',
-        )}>{lastStatus}</span>
+        <Text size="2xs" className={lastStatus.startsWith('✓') ? 'text-emerald-300' : 'text-rose-300'}>{lastStatus}</Text>
       )}
     </GlassPanel>
   );

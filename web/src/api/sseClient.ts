@@ -14,6 +14,8 @@
  * `internal/api/sse_handler.go::SignalChangeEvent` is the on-wire shape:
  *
  *   {
+ *     "stream_id":  <server-epoch>,
+ *     "sequence":   <monotonic integer>,
  *     "vehicle_id": <int64>,
  *     "field":      <proto-name>,
  *     "kind":       <protomodel.ValueKind>,
@@ -34,6 +36,8 @@
  * the protomodel bucket, or destructure `envelope.value` for the
  * primitive.
  */
+
+import { createEventStream } from '../lib/eventStream'
 
 const SSE_EVENTS_PATH = '/api/v1/events'
 const SIGNAL_CHANGE_EVENT = 'signal_change'
@@ -86,6 +90,8 @@ export type SIValue =
  * a string. Callers can parse it with `Date.parse(ts)` when needed.
  */
 export interface SignalEnvelope {
+  stream_id: string
+  sequence: number
   vehicle_id: number
   field: string
   kind: SignalKind
@@ -211,6 +217,10 @@ export function parseEnvelope(raw: string): SignalEnvelope | Error {
     return new Error('sse: missing or invalid vehicle_id')
   }
   return {
+    stream_id: typeof payload.stream_id === 'string' ? payload.stream_id : '',
+    sequence: typeof payload.sequence === 'number' && Number.isSafeInteger(payload.sequence)
+      ? payload.sequence
+      : 0,
     vehicle_id: payload.vehicle_id,
     field: payload.field,
     kind,
@@ -258,7 +268,7 @@ export function subscribeSignals(
   const filterByField = fieldFilter.size > 0
   const filterByVehicle = vehicleId > 0
 
-  const source = new EventSource(endpoint)
+  const source = createEventStream(endpoint)
 
   const onMessage = (ev: MessageEvent<string>) => {
     const data = typeof ev.data === 'string' ? ev.data : String(ev.data ?? '')

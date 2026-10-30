@@ -7,6 +7,15 @@
  * All API calls should go through {@link resilientFetch}.
  */
 
+import { broadcast } from './broadcast'
+import { authHeaders, clearAccessToken, getServerBaseUrl, isRemoteMode } from './serverConnection'
+import { purgeServiceWorkerApiCache } from '@/sw/purgeApiCache'
+// HELP-12. `demoMode` imports nothing from this module, so there is no cycle;
+// it is a leaf that reads `import.meta.env` and validates it.
+import { demoCredentialsMode, getDemoApiBase } from './demoMode'
+import { getErrorMessage } from './errorMessage'
+import { assertDocumentActive } from './documentCancellation'
+
 type RequestStatus = 'online' | 'offline'
 
 // --- Snake-case to camelCase transformer ---
@@ -35,7 +44,9 @@ export function camelCaseKeys(obj: unknown): unknown {
 
 // --- API Base URL ---
 // Injected at runtime by Nginx via sub_filter into index.html.
-// Falls back to empty string (relative paths) if not set.
+// A meta value avoids introducing a deployment-specific inline script, which
+// keeps the production CSP free of script-src 'unsafe-inline'. The legacy
+// window value remains a fallback for existing non-Nginx deployments.
 declare global {
   interface Window {
     __TESLASYNC_API_BASE__?: string
@@ -43,12 +54,19 @@ declare global {
 }
 
 export function getApiBase(): string {
-  return (window.__TESLASYNC_API_BASE__ || '').replace(/\/+$/, '')
+  // Generic native shells (docs/apps.md): a picked server origin wins over
+  // every same-origin default. Demo mode still overrides downstream.
+  const remote = getServerBaseUrl()
+  if (remote !== '') return remote
+  const metaValue = typeof document === 'undefined'
+    ? ''
+    : document.querySelector('meta[name="teslasync-api-base"]')?.getAttribute('content') ?? ''
+  return (metaValue || window.__TESLASYNC_API_BASE__ || '').trim().replace(/\/+$/, '')
 }
 
 // --- Offline Detection ---
 
-let _status: RequestStatus = navigator.onLine ? 'online' : 'offline'
+let _status: RequestStatus = typeof navigator === 'undefined' || navigator.onLine ? 'online' : 'offline'
 const _listeners = new Set<(s: RequestStatus) => void>()
 
 function setStatus(s: RequestStatus) {
@@ -57,8 +75,12 @@ function setStatus(s: RequestStatus) {
   _listeners.forEach(fn => fn(s))
 }
 
-window.addEventListener('online', () => setStatus('online'))
-window.addEventListener('offline', () => setStatus('offline'))
+// Playwright loads app modules in Node (no window); SSR likewise. Keep the
+// import side-effect free outside the DOM.
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => setStatus('online'))
+  window.addEventListener('offline', () => setStatus('offline'))
+}
 
 /** Returns the current network connection status ('online' | 'offline'). */
 export function getConnectionStatus(): RequestStatus { return _status }
@@ -142,6 +164,30 @@ export function getReauthUrl(): string | null {
  * App.tsx consumes that key on first mount post-auth.
  */
 export function navigateToReauth(): void {
+  // Identity transition: the cached authenticated API reads on disk belong to
+  // the session we are leaving. Purge them BEFORE navigating so a different
+  // user (or the same user after a permission change) can never be served the
+  // previous identity's vehicle list, drives, or notification counts from
+  // Cache Storage. The worker-side purge is dispatched synchronously and the
+  // worker outlives this document, so it completes even though we navigate on
+  // the next line. See `sw/purgeApiCache.ts`.
+  purgeServiceWorkerApiCache()
+  // Tell sibling tabs to do the same. Cache Storage is shared per-origin, so
+  // the purge above already covers them, but a peer tab must also drop its
+  // in-memory query cache and re-run its own purge in case this tab was
+  // uncontrolled. `auth.logout` is the established topic for that.
+  try {
+    broadcast({ type: 'auth.logout' })
+  } catch {
+    // The bus is best-effort; never let it block a sign-out.
+  }
+
+  if (isRemoteMode()) {
+    clearAccessToken()
+    window.location.assign('/?connect=1')
+    return
+  }
+
   try {
     sessionStorage.setItem(RETURN_URL_KEY, window.location.href)
   } catch {
@@ -261,11 +307,45 @@ function maybeDispatchSessionExpired(path: string): void {
 
 // --- Resilient Fetch ---
 
+/**
+ * Decode the same flat or httputil error envelope for both HTTP transports.
+ * Only malformed JSON falls back; cancellation and other read failures escape.
+ */
+export async function parseError(
+  res: Response,
+): Promise<{ message: string; code?: string; upstream?: string }> {
+  const fallback = res.statusText || `HTTP ${res.status}`
+  const contentType = res.headers.get('content-type') ?? ''
+  if (contentType.includes('json')) {
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err
+    }
+    const record = body !== null && typeof body === 'object' && !Array.isArray(body)
+      ? body as Record<string, unknown>
+      : {}
+    const nested = record.error !== null && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? record.error as Record<string, unknown>
+      : {}
+    const message = getErrorMessage(record.error, fallback)
+    const rawCode = typeof record.code === 'string' && record.code.trim() !== ''
+      ? record.code
+      : nested.code
+    const code = typeof rawCode === 'string' && rawCode.trim() !== '' ? rawCode : undefined
+    const upstream = typeof record.upstream === 'string' ? record.upstream : undefined
+    return { message, code, upstream }
+  }
+  return { message: getErrorMessage(await res.text(), fallback) }
+}
+
 interface ResilientOptions extends RequestInit {
   retries?: number        // max retries (default 1)
   retryDelay?: number     // initial delay ms (default 1000)
   timeout?: number        // request timeout ms (default 15000)
   dedupKey?: string       // dedup key for GET requests
+  acceptedStatuses?: readonly number[]
 }
 
 // The retry loop uses `abortableSleep` so retries respond immediately
@@ -528,6 +608,7 @@ export async function resilientFetch<T>(
     retryDelay = 1000,
     timeout = 15000,
     dedupKey,
+    acceptedStatuses = [],
     ...fetchOpts
   } = options
 
@@ -540,10 +621,28 @@ export async function resilientFetch<T>(
     ? (dedupKey || ((!fetchOpts.method || fetchOpts.method === 'GET') ? path : ''))
     : ''
   if (key) {
-    return dedup(key, () => _doFetch<T>(path, fetchOpts, retries, retryDelay, timeout))
+    return dedup(
+      key,
+      () =>
+        _doFetch<T>(
+          path,
+          fetchOpts,
+          retries,
+          retryDelay,
+          timeout,
+          acceptedStatuses,
+        ),
+    )
   }
 
-  return _doFetch<T>(path, fetchOpts, retries, retryDelay, timeout)
+  return _doFetch<T>(
+    path,
+    fetchOpts,
+    retries,
+    retryDelay,
+    timeout,
+    acceptedStatuses,
+  )
 }
 
 /**
@@ -645,7 +744,9 @@ async function _doFetch<T>(
   retries: number,
   retryDelay: number,
   timeout: number,
+  acceptedStatuses: readonly number[],
 ): Promise<T> {
+  assertDocumentActive()
   let lastError: Error | null = null
 
   // Pull the user-provided signal out of the spread so we can merge
@@ -668,6 +769,7 @@ async function _doFetch<T>(
   }
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    assertDocumentActive()
     // If the caller cancelled before this
     // attempt (e.g. between a 401 refresh + retry, or after an offline
     // check), bail out without issuing more network work.
@@ -687,9 +789,24 @@ async function _doFetch<T>(
     const merged = combineSignals([userSignal, controller.signal])
 
     try {
-      const res = await fetch(`${getApiBase()}/api/v1${path}`, {
-        headers: { 'Content-Type': 'application/json' },
-        ...restOpts,
+      // HELP-12: a fully-validated demo base is authoritative here too —
+      // otherwise the retry/fallback path would silently reach the real API
+      // while the direct path went to the fixtures, which is exactly the
+      // "synthetic banner over production data" failure demo mode must not
+      // have. `getDemoApiBase()` is null unless demo mode is completely
+      // configured, so normal-mode traffic is unchanged.
+      const demoBase = getDemoApiBase()
+      const url = demoBase !== null
+        ? `${demoBase}${path}`
+        : `${getApiBase()}/api/v1${path}`
+      // Preserve the historical shape: caller headers replace (not merge
+      // with) the Content-Type default. authHeaders only overlays the
+      // stored access token and is a no-op without one.
+      const { headers: optHeaders, ...restFetch } = restOpts
+      const res = await fetch(url, {
+        headers: authHeaders(optHeaders ?? { 'Content-Type': 'application/json' }),
+        ...restFetch,
+        ...(isRemoteMode() ? { credentials: 'omit' as const } : demoCredentialsMode() ? { credentials: demoCredentialsMode() } : {}),
         signal: merged.signal,
       })
 
@@ -716,10 +833,9 @@ async function _doFetch<T>(
         throw new ApiError('Authentication session expired', 401)
       }
 
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }))
-        const errCode = typeof err.code === 'string' ? err.code : undefined
-        const apiErr = new ApiError(err.error || `HTTP ${res.status}`, res.status, errCode)
+      if (!res.ok && !acceptedStatuses.includes(res.status)) {
+        const { message, code: errCode, upstream: errorUpstream } = await parseError(res)
+        const apiErr = new ApiError(message, res.status, errCode)
 
         // Tesla third-party token expiry.
         // The backend signals this via { code: 'TESLA_TOKEN_EXPIRED' } in
@@ -771,7 +887,7 @@ async function _doFetch<T>(
         // placeholder is rendered instead of a generic server-error.
         if (res.status === 503 && errCode === 'UPSTREAM_BREAKER_OPEN') {
           const retryAfterSec = parseRetryAfterHeader(res.headers.get('Retry-After'))
-          const upstream = typeof err.upstream === 'string' ? err.upstream : 'tesla'
+          const upstream = errorUpstream ?? 'tesla'
           dispatchUpstreamDownEvent(upstream, retryAfterSec)
           throw new UpstreamUnavailableError(
             apiErr.message || 'Upstream temporarily unavailable',
@@ -786,6 +902,7 @@ async function _doFetch<T>(
       const parsed = camelCaseKeys(await res.json())
       return parsed as T
     } catch (err) {
+      assertDocumentActive()
       if (err instanceof ApiError) throw err
 
       // Distinguish user-cancel from internal timeout.
@@ -793,6 +910,7 @@ async function _doFetch<T>(
       // unchanged: no retry, no 408 conversion, no CORS probe — the user
       // has navigated away or the query was cancelled by TanStack Query.
       if (userSignal?.aborted) {
+        if ((err as { name?: unknown } | null)?.name === 'AbortError') throw err
         const aborted = err instanceof Error
           ? err
           : new DOMException('aborted', 'AbortError')
@@ -807,18 +925,26 @@ async function _doFetch<T>(
       // Skip the probe entirely if the caller has cancelled — the probe
       // would be wasted work and could trigger the auth-expired flow on a
       // page the user has already left.
-      if (err instanceof TypeError && !userSignal?.aborted) {
+      if (err instanceof TypeError && !userSignal?.aborted && navigator.onLine) {
+        let probeUnreachable = false
         try {
-          const probe = await fetch(`${getApiBase()}/api/v1/system/version`, { method: 'HEAD' })
-          if (!probe.ok || (probe.headers.get('content-type') ?? '').includes('text/html')) {
+          const probe = await fetch(`${getApiBase()}/api/v1/system/version`, {
+            method: 'GET',
+            redirect: 'manual',
+          })
+          if (probe.status === 401 || probe.status === 403 || probe.type === 'opaqueredirect'
+            || (probe.headers.get('content-type') ?? '').includes('text/html')) {
             handleAuthExpired()
             throw new ApiError('Authentication session expired', 401)
           }
         } catch (probeErr) {
           if (probeErr instanceof ApiError) throw probeErr
-          handleAuthExpired()
-          throw new ApiError('Authentication session expired', 401)
+          probeUnreachable = true
         }
+        // A failed probe is not evidence of expired credentials. Keep cached
+        // content and surface the offline notice even if navigator.onLine
+        // still reports a connection to a network without this server.
+        if (probeUnreachable) setStatus('offline')
       }
 
       // DOMException may not extend Error in
@@ -831,6 +957,9 @@ async function _doFetch<T>(
             ? (err as { name: string }).name
             : ''
       const isAbort = errName === 'AbortError'
+
+      // A body-reader cancellation is not an internal request timeout.
+      if (isAbort && controller.signal.reason !== TIMEOUT_ABORT_REASON) throw err
 
       lastError = err instanceof Error ? err : new Error(String(err))
 

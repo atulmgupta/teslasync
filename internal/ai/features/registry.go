@@ -101,8 +101,8 @@ var Registry = map[string]Feature{
 	// LLM chatbot route stub used by the AI-off contract.
 	"chatbot-llm": {
 		ID:          "chatbot-llm",
-		Name:        "LLM Chatbot",
-		Description: "Conversational fleet assistant powered by an LLM. Falls back to the heuristic chatbot when AI is off.",
+		Name:        "Helix chat (side panel)",
+		Description: "Evidence-first conversational agent with live fleet tools, cross-domain analysis, TeslaSync knowledge retrieval, visible provenance, and a deterministic fallback when AI is off.",
 		Tier:        "U",
 		DefaultOn:   false,
 		NeedsRAG:    true,
@@ -425,11 +425,10 @@ var Registry = map[string]Feature{
 	// canonical alerts handler. No state is mutated by this route.
 	//
 	// Frontend: the canonical host route declared by the feature spec
-	// is `/alerts/studio` — the AI section actually renders inside
-	// the existing /notifications/studio page (the only AlertStudio
-	// page in the SPA today; lives under `web/src/features/notifications/...`
-	// because the legacy `alert-studio` and `alerts` paths redirect
-	// to it). The off-mode invariant test
+	// is `/notifications/studio` — the AI section actually renders inside
+	// the existing /notifications/studio page (the AlertStudio
+	// page in the SPA today; lives under `web/src/features/notifications/...`).
+	// The off-mode invariant test
 	// (`TestNLAlertBuilderAIOffHidesPanelAndManualFormWorks.test.tsx`)
 	// proves that the wrapped component carrying
 	// `ai-feature-nl-alert-builder-root` is absent from the DOM in
@@ -453,7 +452,7 @@ var Registry = map[string]Feature{
 		NeedsStream: true,
 		Routes: RouteSet{
 			Backend:   []string{"POST /api/v1/ai/alerts/rules/draft"},
-			Frontend:  []string{"/alerts/studio"},
+			Frontend:  []string{"/notifications/studio"},
 			UITestIDs: []string{"ai-feature-nl-alert-builder-root"},
 			JobNames:  []string{},
 			PushKinds: []string{},
@@ -1576,6 +1575,56 @@ var Registry = map[string]Feature{
 			PushKinds: []string{},
 		},
 	},
+	// Alert message template suggestion.
+	//
+	// `alert-message-template-suggestion` is an opt-in Helix advisor on
+	// Alert Studio's message-template editor. It proposes ONE
+	// notification body template grounded in the user's currently
+	// selected alert dimensions (kind, signal or metric, operator,
+	// severity, thresholds) via two propose-only tools:
+	// draft_alert_message_template (placeholder catalog + related
+	// presets from internal/alertmsg) and validate_alert_message_template
+	// (unknown-token + length check). The advisor NEVER persists;
+	// the user clicks Apply to copy the template into the existing
+	// editor, then Save on the canonical alerts handler.
+	//
+	// Backend: POST /api/v1/ai/alerts/message-template/draft is
+	// guard-wrapped (ADR-015 §I6 + §I7).
+	// Frontend: /notifications/studio.
+	// UI test ID: ai-feature-alert-message-template-suggestion-root.
+	"alert-message-template-suggestion": {
+		ID:          "alert-message-template-suggestion",
+		Name:        "Helix alert message template suggestion",
+		Description: "Opt-in Helix advisor on Alert Studio that proposes a notification message template from the alert dimensions the user already selected (kind, signal or computed metric, operator, severity, thresholds). Routes through two propose-only tools: draft_alert_message_template returns the same placeholder catalog and related presets the deterministic editor uses; validate_alert_message_template rejects unknown {{tokens}} and over-long bodies so an applied template is byte-equivalent to one the user could type. Helix never saves; Apply copies the draft into the existing Message Template field and the canonical Save button remains the only write path. The deterministic preset gallery and {{ autocomplete remain the baseline when AI is off.",
+		Tier:        "A",
+		DefaultOn:   false,
+		NeedsRAG:    false,
+		NeedsTools:  true,
+		NeedsStream: true,
+		Routes: RouteSet{
+			Backend:   []string{"POST /api/v1/ai/alerts/message-template/draft"},
+			Frontend:  []string{"/notifications/studio"},
+			UITestIDs: []string{"ai-feature-alert-message-template-suggestion-root"},
+			JobNames:  []string{},
+			PushKinds: []string{},
+		},
+	},
+	"alert-pack-builder": {
+		ID:          "alert-pack-builder",
+		Name:        "Helix custom Alert Packs",
+		Description: "Proposes a goal-based group from supported alert templates. Review and edit the draft before explicit installation. Never changes rules autonomously.",
+		Tier:        "A",
+		DefaultOn:   false,
+		NeedsTools:  true,
+		NeedsStream: true,
+		Routes: RouteSet{
+			Backend:   []string{"POST /api/v1/ai/alerts/packs/draft"},
+			Frontend:  []string{"/notifications/studio"},
+			UITestIDs: []string{"ai-feature-alert-pack-builder-root"},
+			JobNames:  []string{},
+			PushKinds: []string{},
+		},
+	},
 	// Alert tuning suggestions.
 	//
 	// `alert-tuning-suggestions` is an opt-in LLM that proposes a
@@ -1598,7 +1647,7 @@ var Registry = map[string]Feature{
 	// guard.Wrap so it returns 404 when ai_mode='off' OR the
 	// per-feature toggle is off (ADR-015 §I6 + §I7).
 	//
-	// Frontend: /alerts/studio is the canonical AlertStudio page.
+	// Frontend: /notifications/studio is the canonical AlertStudio page.
 	// The AI side panel is rendered next to the editor via
 	// withAiFeature('alert-tuning-suggestions',...) so it is
 	// completely absent from the DOM when the toggle is off
@@ -1645,7 +1694,7 @@ var Registry = map[string]Feature{
 		NeedsStream: true,
 		Routes: RouteSet{
 			Backend:   []string{"POST /api/v1/ai/alerts/rules/{ruleID}/tune/draft"},
-			Frontend:  []string{"/alerts/studio"},
+			Frontend:  []string{"/notifications/studio"},
 			UITestIDs: []string{"ai-feature-alert-tuning-suggestions-root"},
 			JobNames:  []string{},
 			PushKinds: []string{},
@@ -1664,7 +1713,7 @@ var Registry = map[string]Feature{
 	// copy the suggested rule_id set into the existing baseline
 	// inbox filter — the AI never writes to notification_logs,
 	// never assigns labels to rows, never bypasses the canonical
-	// /api/v1/alerts/notifications inbox listing handler (ADR-015
+	// /api/v1/notifications/logs inbox listing handler (ADR-015
 	// §I3). The deterministic NotificationFilterBar +
 	// user-driven category filters remain the canonical baseline
 	// when AI is off.
@@ -1677,11 +1726,8 @@ var Registry = map[string]Feature{
 	// under guard.Wrap so it returns 404 when ai_mode='off' OR
 	// the per-feature toggle is off (ADR-015 §I6 + §I7).
 	//
-	// Frontend: /alerts/inbox is the canonical inbox host route
-	// in the registry metadata; the page actually mounts at
-	// /notifications/inbox (the legacy /alerts/inbox path is a
-	// no-op redirect) — same convention the existing feature uses for
-	// /alerts/studio vs /notifications/studio. The AI side panel
+	// Frontend: /notifications/inbox is the canonical inbox host route.
+	// The AI side panel
 	// is rendered above the filter bar via
 	// withAiFeature('inbox-auto-categorization',...) so it is
 	// completely absent from the DOM when the toggle is off
@@ -1737,7 +1783,7 @@ var Registry = map[string]Feature{
 		NeedsStream: true,
 		Routes: RouteSet{
 			Backend:   []string{"POST /api/v1/ai/alerts/inbox/categorize"},
-			Frontend:  []string{"/alerts/inbox"},
+			Frontend:  []string{"/notifications/inbox"},
 			UITestIDs: []string{"ai-feature-inbox-auto-categorization-root"},
 			JobNames:  []string{"ai_alert_inbox_categorizer"},
 			PushKinds: []string{"ai_alert_category_suggested"},
@@ -1773,11 +1819,8 @@ var Registry = map[string]Feature{
 	// guard.Wrap so it returns 404 when ai_mode='off' OR the
 	// per-feature toggle is off (ADR-015 §I6 + §I7).
 	//
-	// Frontend: /alerts/studio is the canonical AlertStudio host
-	// route in the registry metadata; the page actually mounts
-	// at /notifications/studio (the legacy /alerts/studio path
-	// is a no-op redirect) — same convention the existing feature +
-	// 0035 use. The AI conflict panel is rendered above the
+	// Frontend: /notifications/studio is the canonical AlertStudio host.
+	// The AI conflict panel is rendered above the
 	// rule editor via withAiFeature('cross-rule-conflict-
 	// detection',...) so it is completely absent from the DOM
 	// when the toggle is off (ADR-015 §I5).
@@ -1829,7 +1872,7 @@ var Registry = map[string]Feature{
 		NeedsStream: true,
 		Routes: RouteSet{
 			Backend:   []string{"POST /api/v1/ai/alerts/rules/conflicts"},
-			Frontend:  []string{"/alerts/studio"},
+			Frontend:  []string{"/notifications/studio"},
 			UITestIDs: []string{"ai-feature-cross-rule-conflict-detection-root"},
 			JobNames:  []string{},
 			PushKinds: []string{},
@@ -2276,7 +2319,7 @@ var Registry = map[string]Feature{
 	// OR ONE stale drive from the in-scope inventory loaded
 	// server-side. PROPOSE-ONLY: the LLM never writes; the user
 	// reviews the typed proposal in the AI side panel and clicks
-	// the canonical Save / Close / Discard button on the baseline
+	// the canonical Save / Close / Quarantine button on the baseline
 	// edit form to apply it (the baseline path through
 	// PUT/POST/DELETE /api/v1/data-repair/{kind}/{id}{...} is the
 	// sole write surface).
@@ -2297,7 +2340,7 @@ var Registry = map[string]Feature{
 	// diagnostic.WithScopedDataRepairIDs BEFORE invoking the dispatcher.
 	// Both tools refuse any LLM-supplied (target_kind, target_id)
 	// pair that is NOT in the snapshot — even if the LLM tries to
-	// propose discarding a different row, the scope check refuses
+	// propose quarantining a different row, the scope check refuses
 	// the call before the proposal reaches the frontend AI panel.
 	//
 	// Routes:
@@ -2338,7 +2381,7 @@ var Registry = map[string]Feature{
 	"data-repair-suggestions": {
 		ID:          "data-repair-suggestions",
 		Name:        "Data repair suggestions",
-		Description: "Opt-in LLM that proposes a typed RepairPlan (close, discard, or partial-update) for ONE stale charging session OR ONE stale drive from the server-side inventory shown on /system/data-repair. PROPOSE-ONLY: routes through two propose-only tools (draft_data_repair_plan + validate_data_repair_plan) that share the SAME per-kind update_fields allowlist used by database.chargingPartialAllowed / drivePartialAllowed. The user reviews the typed proposal in the AI side panel and clicks the canonical Save / Close / Discard button on the baseline edit form to apply it; the LLM never writes. The deterministic stale-session list and per-row edit forms at /system/data-repair remain the canonical baseline when AI is off. Per-feature redaction policy is PolicyAlertBuilder (deny-by-default; every PII class redacted to a round-trip tag) so a leaked transcript reveals nothing about VINs, coordinates, place names, or vehicle names. Per-request scope binding installs the current (chargingIDs, driveIDs) snapshot in ctx and refuses any cross-row mutation proposal to defend against prompt-injection exfiltration via operator-authored start_place / end_place fields.",
+		Description: "Opt-in LLM that proposes a typed RepairPlan (close, quarantine, or partial-update) for ONE stale charging session OR ONE stale drive from the server-side inventory shown on /system/data-repair. PROPOSE-ONLY: routes through two propose-only tools (draft_data_repair_plan + validate_data_repair_plan) that share the SAME per-kind update_fields allowlist used by database.chargingPartialAllowed / drivePartialAllowed. The user reviews the typed proposal in the AI side panel and clicks the canonical Save / Close / Quarantine button on the baseline edit form to apply it; the LLM never writes. The deterministic stale-session list and per-row edit forms at /system/data-repair remain the canonical baseline when AI is off. Per-feature redaction policy is PolicyAlertBuilder (deny-by-default; every PII class redacted to a round-trip tag) so a leaked transcript reveals nothing about VINs, coordinates, place names, or vehicle names. Per-request scope binding installs the current (chargingIDs, driveIDs) snapshot in ctx and refuses any cross-row mutation proposal to defend against prompt-injection exfiltration via operator-authored start_place / end_place fields.",
 		Tier:        "S",
 		DefaultOn:   false,
 		NeedsRAG:    false,

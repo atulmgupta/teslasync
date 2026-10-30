@@ -2,10 +2,11 @@
  * Recently viewed pages.
  *
  * Client-side LRU of the user's most recently visited routes. Capped at
- * {@link RECENT_PAGES_MAX} entries. Surfaces in three places:
+ * {@link RECENT_PAGES_MAX} entries. Surfaces in four places:
  *
  *   - Command palette "Recent" section when the input is empty.
- *   - "Recently viewed" widget on the dashboard.
+ *   - Global status-bar popover.
+ *   - Explore page's recently visited strip.
  *   - Settings → Privacy → "Clear recent pages" button.
  *
  * Storage is intentionally client-side only. Recent-page history is a
@@ -34,7 +35,7 @@ export const RECENT_PAGES_MAX = MAX_ENTRIES
 
 /**
  * Coarse category for a recorded page. Drives the icon shown in the
- * palette / widget and gives consumers a stable grouping key. New kinds
+ * palette / recent-page surfaces and gives consumers a stable grouping key. New kinds
  * may be added without breaking forward compatibility — unknown kinds
  * read from storage are surfaced as `'page'` by consumers.
  */
@@ -115,11 +116,13 @@ export function shouldRecordPath(path: string): boolean {
   return true
 }
 
-function hasStorage(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.localStorage !== 'undefined'
-  )
+function safeLocalStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null
+    return window.localStorage ?? null
+  } catch {
+    return null
+  }
 }
 
 function isValidEntry(e: unknown): e is RecentEntry {
@@ -135,10 +138,11 @@ function isValidEntry(e: unknown): e is RecentEntry {
 }
 
 function load(): RecentEntry[] {
-  if (!hasStorage()) return []
+  const storage = safeLocalStorage()
+  if (!storage) return []
   let raw: string | null
   try {
-    raw = window.localStorage.getItem(STORAGE_KEY)
+    raw = storage.getItem(STORAGE_KEY)
   } catch {
     return []
   }
@@ -158,9 +162,10 @@ function load(): RecentEntry[] {
 }
 
 function save(entries: RecentEntry[]): void {
-  if (!hasStorage()) return
+  const storage = safeLocalStorage()
+  if (!storage) return
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(entries))
+    storage.setItem(STORAGE_KEY, JSON.stringify(entries))
   } catch {
     // Quota exceeded / disabled storage — fail silently. Recents is
     // additive UX; dropping a write degrades gracefully.
@@ -227,18 +232,22 @@ export function getRecentPages(limit?: number): RecentEntry[] {
   return all
 }
 
-/** Wipe all recent-page history. Fires a same-tab change event. */
-export function clearRecentPages(): void {
-  if (!hasStorage()) {
+/** Wipe all recent-page history, returning success. Fires a same-tab change event. */
+export function clearRecentPages(): boolean {
+  const storage = safeLocalStorage()
+  if (!storage) {
     notify()
-    return
+    return false
   }
+  let persisted = false
   try {
-    window.localStorage.removeItem(STORAGE_KEY)
+    storage.removeItem(STORAGE_KEY)
+    persisted = true
   } catch {
     // ignore — same rationale as save()
   }
   notify()
+  return persisted
 }
 
 /**
@@ -294,9 +303,10 @@ export function resolvePageLabel(path: string): string | null {
 
 /** Test-only helper: wipe the entire list without firing events. */
 export function __resetRecentPagesForTests(): void {
-  if (!hasStorage()) return
+  const storage = safeLocalStorage()
+  if (!storage) return
   try {
-    window.localStorage.removeItem(STORAGE_KEY)
+    storage.removeItem(STORAGE_KEY)
   } catch {
     // ignore
   }

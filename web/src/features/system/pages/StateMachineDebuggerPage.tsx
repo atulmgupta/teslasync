@@ -1,96 +1,84 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useState, useMemo, useEffect, useCallback, useId } from 'react';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { RefreshCw, ChevronDown, ChevronRight, Activity, Zap, AlertTriangle } from 'lucide-react';
-import { PageContainer, Grid } from '@/components/layout';
-import { GlassPanel, Button, DataTable, HelpTooltip, Select, Pagination, CopyButton } from '@/components/ui';
-import { RangePicker } from '@/components/forms';
-import type { Column } from '@/components/ui';
-import { StatCard } from '@/components/data-display';
+import { RefreshCw, ChevronDown, ChevronRight } from 'lucide-react';
+import { PageLayout } from '@/components/layout';
+import { GlassPanel, Button, DataTable, HelpTooltip, Select, Pagination, CopyButton, PanelTitle, Caption, Text } from '@/components/ui';
+
+import type { Column, MobileDataTablePresentation } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
-import { Skeleton, EmptyState } from '@/components/feedback';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning, AlertBanner } from '@/components/feedback';
 import {
   ChartContainer, PieChart, Pie, Cell, ResponsiveContainer, Tooltip,
   ChartTooltip, CHART_COLORS,
 } from '@/components/charts';
 import { useVehicleStateMachine } from '@/api/hooks/useAdmin';
+import { getVehicleStateEvidence, type RawStateResponse } from '@/api/hooks/useVehicles';
 import { useFSMStats, useFSMTransitions } from '@/api/hooks/useFSM';
 import { useSignalSnapshot } from '@/api/hooks/useTelemetry';
-import type { VehicleState } from '@/api/types';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useDataState } from '@/hooks/useDataState';
+import { useDateFormat } from '@/hooks/useDateFormat';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useRangeState } from '@/hooks/useRangeState';
-import { useTimezone } from '@/lib/timezone';
-import { fmtInt } from '@/lib/numberFormat';
+
 import { cn } from '@/lib/cn';
+import { toIsoString } from '@/lib/dateConvert';
 import type { FSMTransition, FSMType } from '@/types/fsm';
 import { FSM_TYPE_OPTIONS } from '@/types/fsm';
 import { StateBadge } from '../components/StateBadge';
 import { TimeStamp } from '@/components/data-display';
 import { FSMStateDiagram } from '../components/FSMStateDiagram';
-import { FSMHealthPanel, computeFlapIds } from '../components/FSMHealthPanel';
+import { FSMHealthPanel } from '../components/FSMHealthPanel';
 import { FSMTimelineChart } from '../components/FSMTimelineChart';
 import { FSMSubFSMPanel } from '../components/FSMSubFSMPanel';
 import { StateTimeline } from '../components/state-machine/StateTimeline';
 import { LiveControls } from '../components/state-machine/LiveControls';
 import { SnapshotInspector } from '../components/state-machine/SnapshotInspector';
-import { AIStateMachineDebuggerNarrator } from '@/components/ai/AIStateMachineDebuggerNarrator';
+import { AIStateMachineDebuggerNarrator } from '@/components/ai';
 import {
   windowTransitions,
   nextWiderPreset,
 } from '../components/state-machine/windowTransitions';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { FSMOperationalBrief } from '../components/statstrip-fsm/FSMOperationalBrief';
+import type { StatPeriod } from '@/lib/metric-reference';
 
-/* ─── Vehicle state styling (for live state hero) ─── */
-const vehicleStateStyle: Record<string, { bg: string; text: string; dot: string }> = {
-  driving: { bg: 'bg-green-500/10', text: 'text-green-400', dot: 'bg-green-400' },
-  charging: { bg: 'bg-cyan-500/10', text: 'text-cyan-400', dot: 'bg-cyan-400' },
-  parked: { bg: 'bg-purple-500/10', text: 'text-purple-400', dot: 'bg-purple-400' },
-  online: { bg: 'bg-blue-500/10', text: 'text-blue-400', dot: 'bg-blue-400' },
-  offline: { bg: 'bg-gray-500/10', text: 'text-[var(--text-secondary)]', dot: 'bg-gray-400' },
-  asleep: { bg: 'bg-gray-600/10', text: 'text-[var(--text-muted)]', dot: 'bg-gray-500' },
-};
-
-function getVehicleStyle(state?: string | null) {
-  if (!state) return vehicleStateStyle.offline;
-  return vehicleStateStyle[state.toLowerCase()] ?? vehicleStateStyle.offline;
-}
-
-function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${fmtInt(seconds)}s`;
-  if (seconds < 3600) return `${fmtInt(seconds / 60)}m`;
-  const h = Math.floor(seconds / 3600);
-  const mRaw = (seconds % 3600) / 60;
-  return mRaw >= 0.5 ? `${h}h ${fmtInt(mRaw)}m` : `${h}h`;
-}
-
-interface StateResponse {
-  state?: VehicleState;
-  live?: boolean;
+interface StateResponse extends RawStateResponse {
   data_source?: string;
+}
+
+function isStateResponse(value: unknown): value is StateResponse {
+  return value != null && typeof value === 'object'
+    && 'state' in value
+    && (value.state == null || (typeof value.state === 'object' && 'state' in value.state
+      && typeof value.state.state === 'string'));
 }
 
 /* ─── Stat summary row for the distribution table ─── */
 interface StatSummaryRow {
   to_state: string;
   count: number;
-  avg_interval_sec: number;
+  avg_interval_sec: number | null;
 }
 
 /* ─── Page Component ─── */
 export default function StateMachineDebuggerPage() {
+  const { fmtInt, formatDurationMsCompact } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('fsm.title', 'FSM Debugger'));
+  usePageTitle(t('fsm.title', 'FSM debugger'));
 
   /* ─── Vehicle selector — global sticky picker ─── */
-  const { vehicleId: selectedVehicleId, vehicles, setVehicleId: setStoreVehicleId } = useSelectedVehicle();
+  const { vehicleId: selectedVehicleId, vehicles } = useSelectedVehicle();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { pathname } = useLocation();
   const activeId = selectedVehicleId != null ? String(selectedVehicleId) : '';
 
   /* ─── FSM filters ─── */
-  const initialFsm = (searchParams.get('fsm') ?? 'all') as FSMType;
+  const initialFsm = FSM_TYPE_OPTIONS.find((option) => option.value === searchParams.get('fsm'))?.value ?? 'all';
   const [fsmType, setFsmType] = useState<FSMType>(initialFsm);
 
-  /* Time range — canonical RangePicker. Default 7d so the debugger surfaces
+  /* Time range — header View settings. Default 7d so the debugger surfaces
    * recent dev/replay activity by default; 24h was misleading whenever the
    * last transition was older than a day. The backend handler now accepts
    * RFC 3339 instants and treats the window as half-open `[start, end)` so
@@ -100,62 +88,121 @@ export default function StateMachineDebuggerPage() {
    * or west of UTC (the original "missing today's transitions" symptom on
    * the production deploy was a PST user's evening drives recorded at
    * next-day UTC falling outside the UTC-midnight filter). The
-   * `FSMTimelineChart` still consumes `hours` for bucket sizing. */
-  const vehicleTz = useTimezone('vehicle');
-  const { start, end, startInstant, endInstantExclusive, setRange } = useRangeState({
+   * The API and timeline chart share these exact half-open bounds. */
+  const { tz: vehicleTz } = useDateFormat();
+  const { start, end, startInstant, endInstantExclusive, presetId } = useRangeState({
     persistKey: 'fsm-debugger.range',
     defaultPresetId: '7d',
     timezone: vehicleTz,
   });
   const hours = useMemo(() => {
-    if (!start || !end) return 0; // empty range == "all time" for the API
-    const startMs = new Date(`${start}T00:00:00`).getTime();
-    const endMs = new Date(`${end}T23:59:59.999`).getTime();
-    return Math.max(1, Math.round((endMs - startMs) / 3_600_000));
-  }, [start, end]);
+    if (!startInstant || !endInstantExclusive) return 0;
+    return (Date.parse(endInstantExclusive) - Date.parse(startInstant)) / 3_600_000;
+  }, [startInstant, endInstantExclusive]);
 
   const [serverPage, setServerPage] = useState(1);
   const [perPage, setPerPage] = useState(50);
 
+  useEffect(() => {
+    setServerPage(1);
+  }, [activeId, endInstantExclusive, startInstant]);
+
   /* ─── Detail panel ─── */
-  const [selectedId, setSelectedId] = useState<number | null>(() => {
+  const [initialSelectedId] = useState<number | null>(() => {
     const id = searchParams.get('selected');
-    return id ? Number(id) : null;
+    return id && /^\d+$/.test(id) && Number.isSafeInteger(Number(id)) && Number(id) > 0
+      ? Number(id) : null;
   });
+  const [selectedId, setSelectedId] = useState<number | null>(initialSelectedId);
+  const detailId = useId();
+  const detailTitleId = `${detailId}-title`;
 
   /* ─── Live/freeze + timeline window ─── */
-  const initialAt = searchParams.get('at');
+  const [initialAt, setInitialAt] = useState(() => {
+    const at = searchParams.get('at');
+    return at && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(at)
+      && Number.isFinite(Date.parse(at)) ? at : '';
+  });
   const [isLive, setIsLive] = useState<boolean>(!initialAt);
   const [windowMinutes, setWindowMinutes] = useState(10);
   const [bufferClearedAt, setBufferClearedAt] = useState<Date | null>(null);
 
   /* ─── Data hooks ─── */
+  const stateQuery = useVehicleStateMachine(activeId);
+  // The admin hook is typed as the inner state, but this endpoint returns an envelope.
+  const stateResponse = isStateResponse(stateQuery.data) ? stateQuery.data : undefined;
+  const stateEvidence = getVehicleStateEvidence(stateResponse);
+  const confirmedLiveState = stateResponse?.live === true
+    && stateResponse.state != null
+    && stateResponse.data_source === 'live_signal_store'
+    && stateEvidence.freshness === 'fresh'
+    && stateEvidence.verifiedFields.includes('state');
+  const stateProvenance = confirmedLiveState ? 'live'
+    : stateResponse?.data_source === 'as_of' ? 'historical'
+      : stateResponse?.data_source === 'db_fallback' || stateEvidence.freshness === 'stale'
+        ? 'cached' : 'unknown';
+  const stateTrust = useDataState(stateQuery, { provenance: stateProvenance });
   const {
-    data: stateData,
     isLoading: stateLoading,
     isFetching: stateFetching,
-  } = useVehicleStateMachine(activeId);
+    refetch: refetchState,
+  } = stateQuery;
+  const stateError = stateTrust.fatalError;
 
+  const statsQuery = useFSMStats(activeId);
+  const statsTrust = useDataState(statsQuery, { provenance: 'historical' });
   const {
     data: statsData,
     isLoading: statsLoading,
-  } = useFSMStats(activeId);
+    refetch: refetchStats,
+  } = statsQuery;
+  const statsError = statsTrust.fatalError;
 
+  const transQuery = useFSMTransitions(activeId, fsmType, hours, serverPage, perPage, startInstant, endInstantExclusive);
+  const transTrust = useDataState(transQuery, { provenance: 'historical' });
   const {
     data: transData,
-    isLoading: transLoading,
-  } = useFSMTransitions(activeId, fsmType, hours, serverPage, perPage, startInstant, endInstantExclusive);
+    refetch: refetchTrans,
+  } = transQuery;
+  const transError = transTrust.fatalError;
+  const transInitial = transTrust.status === 'initial';
+  const transLoading = transInitial && !transTrust.isRefreshBlocked;
+  const transitionPlaceholder = (label: string, height: number, rows = 1) => (
+    <div
+      role="status"
+      aria-label={label}
+      aria-busy={transLoading}
+      data-transition-pending
+      className={cn('space-y-2', transTrust.isRefreshBlocked && '[&_.animate-pulse]:animate-none')}
+    >
+      {Array.from({ length: rows }, (_, i) => <Skeleton key={i} height={height} className="animate-pulse motion-reduce:animate-none" />)}
+    </div>
+  );
+
+  const retryKpiQueries = useCallback(() => {
+    refetchTrans();
+    refetchState();
+  }, [refetchTrans, refetchState]);
 
   /* ─── Derived data ─── */
-  const stateResponse = stateData as unknown as StateResponse | undefined;
   const currentState = stateResponse?.state;
   const stateName = currentState?.state?.toLowerCase() ?? null;
-  const style = getVehicleStyle(stateName);
+  const hasModeEvidence = (field: 'is_charging' | 'speed' | 'state') =>
+    stateEvidence.verifiedFields.includes(field);
+  const mode = hasModeEvidence('is_charging') && currentState?.is_charging === true ? t('fsm.modeCharging', 'Charging')
+    : hasModeEvidence('speed') && typeof currentState?.speed === 'number' && Number.isFinite(currentState.speed) && currentState.speed > 0
+      ? t('fsm.modeDrive', 'Drive')
+      : hasModeEvidence('state') && stateName === 'asleep' ? t('fsm.modeSleep', 'Sleep')
+        : hasModeEvidence('is_charging') && hasModeEvidence('speed') && hasModeEvidence('state')
+          && currentState?.is_charging === false && currentState.speed === 0
+          && (stateName === 'parked' || stateName === 'online')
+          ? t('fsm.modeIdle', 'Idle') : t('common.unknown', 'Unknown');
+  const stateTitle = confirmedLiveState && stateTrust.status === 'ok'
+    ? t('fsm.vehicleLiveState', 'Vehicle live state') : t('fsm.currentState', 'Current state');
 
   const transitions: FSMTransition[] = transData?.data ?? [];
   const totalRows = transData?.total ?? 0;
 
-  const flapIds = useMemo(() => computeFlapIds(transitions), [transitions]);
 
   /* ─── Pie chart data — state distribution ─── */
   const pieData = useMemo(() => {
@@ -180,7 +227,8 @@ export default function StateMachineDebuggerPage() {
       const key = tr.to_state;
       counts.set(key, (counts.get(key) ?? 0) + 1);
       const list = byState.get(key) ?? [];
-      list.push(new Date(tr.ts).getTime());
+      const timestamp = Date.parse(tr.ts);
+      if (Number.isFinite(timestamp)) list.push(timestamp);
       byState.set(key, list);
     }
 
@@ -188,7 +236,7 @@ export default function StateMachineDebuggerPage() {
       .sort((a, b) => b[1] - a[1])
       .map(([name, count]) => {
         const times = byState.get(name) ?? [];
-        let avgInterval = 0;
+        let avgInterval: number | null = null;
         if (times.length > 1) {
           const sorted = [...times].sort((a, b) => a - b);
           let totalGap = 0;
@@ -211,24 +259,26 @@ export default function StateMachineDebuggerPage() {
       },
       {
         key: 'count',
+        align: 'right',
         header: t('fsm.count', 'Transitions'),
         className: 'text-right',
         render: (row: StatSummaryRow) => (
-          <span className="text-[var(--text-primary)] font-mono">{fmtInt(row.count)}</span>
+          <Text mono color="primary">{fmtInt(row.count)}</Text>
         ),
       },
       {
         key: 'avg_interval',
-        header: t('fsm.avgInterval', 'Avg Interval'),
+        align: 'right',
+        header: t('fsm.avgInterval', 'Avg interval'),
         className: 'text-right',
         render: (row: StatSummaryRow) => (
-          <span className="text-[var(--text-secondary)] font-mono">
-            {row.avg_interval_sec > 0 ? formatDuration(row.avg_interval_sec) : '—'}
-          </span>
+          <Text mono color="secondary">
+            {formatDurationMsCompact(row.avg_interval_sec == null ? null : row.avg_interval_sec * 1000)}
+          </Text>
         ),
       },
     ],
-    [t],
+    [t, fsmType, fmtInt, formatDurationMsCompact],
   );
 
   /* ─── DataTable columns — transition timeline with color-coded state badges ─── */
@@ -236,12 +286,13 @@ export default function StateMachineDebuggerPage() {
     () => [
       {
         key: 'index',
+        align: 'right',
         header: '#',
         className: 'w-12 text-right',
         render: (_row: FSMTransition, _idx?: number) => {
           const rowIdx = transitions.indexOf(_row);
           const globalIdx = (serverPage - 1) * perPage + rowIdx + 1;
-          return <span className="text-[var(--text-muted)] font-mono text-xs">{globalIdx}</span>;
+          return <Text size="xs" color="muted" mono>{globalIdx}</Text>;
         },
       },
       {
@@ -256,9 +307,9 @@ export default function StateMachineDebuggerPage() {
       },
       {
         key: 'fsm_name',
-        header: t('fsm.type', 'FSM'),
+        header: t('fsm.type', "FSM type"),
         render: (row: FSMTransition) => (
-          <span className="text-[var(--text-secondary)] text-xs font-mono capitalize">{row.fsm_name?.replace('_', ' ') ?? 'vehicle'}</span>
+          <Text size="xs" color="secondary" mono className="">{row.fsm_name?.replace('_', ' ') ?? 'vehicle'}</Text>
         ),
       },
       {
@@ -279,7 +330,7 @@ export default function StateMachineDebuggerPage() {
         key: 'trigger',
         header: t('fsm.trigger', 'Trigger'),
         render: (row: FSMTransition) => (
-          <span className="text-[var(--text-secondary)] text-xs font-mono">{row.trigger}</span>
+          <Text size="xs" color="secondary" mono>{row.trigger}</Text>
         ),
       },
       {
@@ -290,45 +341,77 @@ export default function StateMachineDebuggerPage() {
           <Button
             variant="ghost"
             size="sm"
+            className="min-h-11 min-w-11 md:min-h-0 md:min-w-0"
             aria-label={t('fsm.viewDetail', 'View detail')}
+            aria-expanded={selectedId === row.id}
+            aria-controls={detailId}
             onClick={(e) => {
               e.stopPropagation();
               setSelectedId(selectedId === row.id ? null : row.id);
             }}
           >
             {selectedId === row.id ? (
-              <ChevronDown className="h-3.5 w-3.5" />
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
             )}
           </Button>
         ),
       },
     ],
-    [t, transitions, serverPage, perPage, selectedId],
+    [t, transitions, serverPage, perPage, selectedId, detailId],
   );
 
-  const vehicleOptions = vehicles.map((v) => ({
-    value: String(v.id),
-    label: v.display_name || v.vin,
-  }));
+  const timelineMobilePresentation: MobileDataTablePresentation<FSMTransition> = {
+    roles: {
+      time: 'title',
+      to_state: 'primary',
+      from_state: 'meta',
+      fsm_name: 'meta',
+      trigger: 'meta',
+    },
+    displayValue: (row, key) => {
+      switch (key) {
+        case 'time': return row.ts;
+        case 'fsm_name': return row.fsm_name?.replace('_', ' ') ?? 'vehicle';
+        case 'from_state': return row.from_state;
+        case 'to_state': return row.to_state;
+        case 'trigger': return row.trigger;
+        default: return null;
+      }
+    },
+    inlineActions: (row) => timelineColumns.find(column => column.key === 'detail')?.render(row),
+    allDetails: (row) => [
+      { key: 'transition_id', label: t('fsm.detail.id', 'Transition ID'), value: row.id },
+      { key: 'vehicle_id', label: t('fsm.detail.vehicleId', 'Vehicle ID'), value: row.vehicle_id },
+      {
+        key: 'context',
+        label: t('fsm.detail.context', "Context snapshot"),
+        value: row.details && Object.keys(row.details).length > 0
+          ? <Text as="pre" mono className="whitespace-pre-wrap break-words">{JSON.stringify(row.details, null, 2)}</Text>
+          : '—',
+      },
+    ],
+  };
 
   /* Resolve the active range's human label for empty-state copy so users see
    * "No transitions in the selected window" rather than a generic message.
    * Uses the date span when defined; falls back to "All time" when empty. */
+  const { formatDateRange, formatDayKeyRange } = useDateFormat();
   const activeRangeLabel = useMemo(() => {
     if (!start || !end) return t('fsm.allTime', 'All time');
-    if (start === end) return start;
-    return `${start} → ${end}`;
-  }, [start, end, t]);
-  const emptyRangeMessage = t('fsm.noTransitionsInRange', {
+    return formatDayKeyRange(start, end);
+  }, [start, end, t, formatDayKeyRange]);
+  const emptyRangeMessage = totalRows > 0
+    ? t('fsm.noTransitionsOnPage', 'No transitions on the loaded server page.')
+    : t('fsm.noTransitionsInRange', {
     range: activeRangeLabel,
     defaultValue: 'No transitions in {{range}}. Try expanding the time range.',
   });
 
   const fsmTypeOptions = FSM_TYPE_OPTIONS.map((o) => ({
     value: o.value,
-    label: o.label,
+    label: t(o.i18nKey, o.label),
   }));
 
   const perPageOptions = [
@@ -337,8 +420,28 @@ export default function StateMachineDebuggerPage() {
     { value: '100', label: '100' },
   ];
 
-  // Compute totals from transitions data
-  const totalTransitionsOnPage = transitions.length;
+  const unconfirmedStateScope = t('fsm.brief.description', 'Inspect page-scoped transitions and flap evidence alongside the matching server total and independently fetched current state.');
+  const summaryPeriod: StatPeriod = startInstant && endInstantExclusive ? {
+    kind: 'analysis', label: activeRangeLabel, start: startInstant, endExclusive: endInstantExclusive,
+    timezone: vehicleTz, completeness: 'subset',
+    provenance: confirmedLiveState && stateTrust.status === 'ok'
+      ? t('fsm.statstrip.provenance', 'Page and flap counts cover the loaded server page; total covers matching transitions in the selected window. Current state comes from a separate live-state snapshot.')
+      : unconfirmedStateScope,
+  } : !start && !end ? {
+    kind: 'alltime', label: activeRangeLabel,
+    provenance: confirmedLiveState && stateTrust.status === 'ok'
+      ? t('fsm.statstrip.alltimeProvenance', 'All matching transition history; page and flap counts cover only loaded rows. Current state is a separate live snapshot.')
+      : unconfirmedStateScope,
+  } : {
+    kind: 'unknown', label: activeRangeLabel,
+    reason: confirmedLiveState && stateTrust.status === 'ok'
+      ? t('fsm.statstrip.unknownPeriod', 'Transition bounds were not supplied. Page and flap counts remain page-scoped; current state is a separate live snapshot.')
+      : unconfirmedStateScope,
+  };
+  const rangeScope = startInstant && endInstantExclusive
+    ? formatDateRange(startInstant, endInstantExclusive)
+    : summaryPeriod.kind === 'unknown' ? summaryPeriod.reason : activeRangeLabel;
+  const pageScope = t('fsm.statstrip.pageOnly', 'Loaded transition page only');
 
   // Map transitions for timeline chart: use to_state as the grouping key
   const timelineTransitions = useMemo(() =>
@@ -426,6 +529,7 @@ export default function StateMachineDebuggerPage() {
   const handleClearBuffer = useCallback(() => {
     setBufferClearedAt(new Date());
     setSelectedId(null);
+    setInitialAt('');
   }, []);
 
   /* ─── Snapshot hooks: live (when no `at`) + selected/previous (when frozen) ─── */
@@ -433,76 +537,71 @@ export default function StateMachineDebuggerPage() {
   const previousAtIso = previousTransition?.ts ?? '';
   const numericVehicleId = Number(activeId) || 0;
 
-  const { data: selectedSnapshot, isFetching: snapshotFetching } = useSignalSnapshot(
+  const selectedSnapshotQuery = useSignalSnapshot(
     numericVehicleId,
     selectedAtIso,
     '',
     { enabled: numericVehicleId > 0 && Boolean(selectedAtIso) },
   );
 
-  const { data: previousSnapshot } = useSignalSnapshot(
+  const previousSnapshotQuery = useSignalSnapshot(
     numericVehicleId,
     previousAtIso,
     '',
     { enabled: numericVehicleId > 0 && Boolean(previousAtIso) },
   );
+  const selectedSnapshotTrust = useDataState(selectedSnapshotQuery, { provenance: 'historical' });
+  const previousSnapshotTrust = useDataState(previousSnapshotQuery, { provenance: 'historical' });
 
-  /* ─── Permalink: keep ?vehicle_id / ?fsm / ?selected / ?at in sync ───
-   * Vehicle id is owned by useSelectedVehicle (writes ?vehicle_id when
-   * navigated). Time range is persisted by useRangeState in localStorage,
-   * so it does not need a URL slot here. */
+  /* A linked transition can be absent during loading or on another server
+   * page. Keep its timestamp without inventing a row or fetching outside
+   * the typed queries; a resolved row supplies the authoritative timestamp. */
+  const evidenceAt = selectedAtIso || (selectedId === initialSelectedId ? initialAt : '');
   useEffect(() => {
     const next = new URLSearchParams(searchParams);
     if (fsmType && fsmType !== 'all') next.set('fsm', fsmType);
     else next.delete('fsm');
     if (selectedId != null) next.set('selected', String(selectedId));
     else next.delete('selected');
-    if (!isLive && selectedAtIso) next.set('at', selectedAtIso);
+    if (!isLive && evidenceAt) next.set('at', evidenceAt);
     else next.delete('at');
     // Drop the legacy ?vehicle / ?range params on first render so old
     // permalinks don't keep them stale.
     next.delete('vehicle');
     next.delete('range');
-    setSearchParams(next, { replace: true });
-  }, [fsmType, selectedId, isLive, selectedAtIso, searchParams, setSearchParams]);
+    if (next.toString() !== searchParams.toString()) setSearchParams(next, { replace: true });
+  }, [fsmType, selectedId, isLive, evidenceAt, searchParams, setSearchParams]);
 
+  const rollingScope = presetId === 'live' || presetId === '24h';
   const permalinkUrl = useMemo(() => {
     if (typeof window === 'undefined') return '';
-    return `${window.location.origin}${window.location.pathname}?${searchParams.toString()}`;
-  }, [searchParams]);
+    const next = new URLSearchParams(searchParams);
+    if (activeId) next.set('vehicle_id', activeId);
+    if (start && end) {
+      next.set('from', start);
+      next.set('to', end);
+      next.set('time_scope', rollingScope ? presetId ?? 'custom' : 'custom');
+    } else if (!start && !end) {
+      next.delete('from');
+      next.delete('to');
+      next.set('time_scope', 'all');
+    }
+    return `${window.location.origin}${pathname}?${next.toString()}`;
+  }, [searchParams, pathname, activeId, start, end, rollingScope, presetId]);
+
+  const subFsmType = fsmType === 'all' ? 'vehicle' : fsmType;
 
   return (
-    <PageContainer
-      title={t('fsm.title', 'FSM Debugger')}
+    <PageLayout
+      title={t('fsm.title', 'FSM debugger')}
       subtitle={t('fsm.subtitle', 'Multi-FSM transition analysis — vehicle, drive, charge, command, notification')}
       loading={stateLoading && transLoading && statsLoading}
-      actions={
+      secondaryActions={
         <div className="flex flex-wrap items-center justify-end gap-2" data-tour="debugger-share">
-          {vehicleOptions.length > 0 && (
-            <Select
-              options={vehicleOptions}
-              value={activeId}
-              onChange={(e) => {
-                setStoreVehicleId(Number(e.target.value));
-                setServerPage(1);
-              }}
-              aria-label={t('fsm.selectVehicle', 'Select vehicle')}
-              className="w-44"
-            />
-          )}
-          <RangePicker
-            value={{ start, end }}
-            onChange={(r) => {
-              setRange(r);
-              setServerPage(1);
-            }}
-            align="end"
-            triggerTestId="fsm-debugger-range"
-          />
-          <span className="hidden items-center gap-1 text-xs text-[var(--text-muted)] sm:flex">
-            <RefreshCw className={cn('h-3 w-3', stateFetching && 'animate-spin')} />
+          <Text as="span" size="xs" color="muted" className="hidden items-center gap-1 sm:flex">
+            <RefreshCw className={cn('h-3 w-3', stateFetching && 'animate-spin')} aria-hidden="true" />
             {t('fsm.autoRefresh', 'Live 10s')}
-          </span>
+          </Text>
           {permalinkUrl ? (
             <CopyButton
               text={permalinkUrl}
@@ -510,28 +609,48 @@ export default function StateMachineDebuggerPage() {
               size="sm"
             />
           ) : null}
+          {rollingScope && (
+            <Caption as="p">
+              {t('fsm.shareRollingLimit', 'The link reopens the rolling preset, not these exact time bounds.')}
+            </Caption>
+          )}
         </div>
       }
     >
-      {/* ──── Section 1: Page-specific filters (FSM Type + Per Page) ──── */}
+      <StaleRefreshWarning state={stateTrust} label={stateTitle} />
+      <StaleRefreshWarning state={statsTrust} label={t('fsm.subFsms', 'Active sub-FSMs')} />
+      <StaleRefreshWarning state={transTrust} label={t('fsm.timelineTitle', 'Transition log')} />
+      {transInitial && transTrust.isRefreshBlocked && (
+        <AlertBanner variant="info" role="status" title={t('dataSources.status.paused', 'Refresh paused')}>
+          <Text as="p" variant="bodySm">
+            {t('dataSources.unavailableMessage', 'No requested source has returned usable data yet.')}
+          </Text>
+          <Button variant="ghost" size="sm" onClick={() => refetchTrans()}>
+            {t('common.refresh', 'Refresh')}
+          </Button>
+        </AlertBanner>
+      )}
+      {/* ──── 1 — KPI band: full-width responsive metric grid ──── */}
       <FadeIn>
+        <FSMOperationalBrief transitions={transQuery} stateQuery={stateQuery} currentState={stateName}
+          period={summaryPeriod} onRetry={retryKpiQueries} />
+      </FadeIn>
+
+      {/* ──── 2 — Page-specific filters (FSM Type + Per Page) ──── */}
+      <FadeIn delay={0.03}>
         <GlassPanel className="p-4 sm:p-5">
-          {vehicleOptions.length > 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label
-                  htmlFor="fsm-type-select"
-                  className="flex items-center gap-1 text-sm font-medium text-[var(--text-secondary)]"
-                >
-                  {t('fsm.fsmType', 'FSM Type')}
-                  <HelpTooltip
-                    i18nKey="help.fsm.type"
-                    defaultValue="Finite-state machine. Tracks vehicle high-level state (driving, charging, parked, online, asleep, offline) and the transitions between them. Sub-FSMs cover drive, charge, command, and notification lifecycles."
-                    ariaLabel={t('help.fsm.type.aria', { defaultValue: 'More info about FSM types' })}
-                  />
-                </label>
+          {vehicles.length > 0 ? (
+            <div className="flex flex-col gap-4 sm:flex-row sm:flex-wrap sm:items-end">
+              <div className="w-full sm:w-64">
                 <Select
                   id="fsm-type-select"
+                  label={t('fsm.fsmType', 'FSM type')}
+                  help={{
+                    i18nKey: 'help.fsm.type',
+                    content:
+                      'Finite-state machine. Tracks vehicle high-level state (driving, charging, parked, online, asleep, offline) and the transitions between them. Sub-FSMs cover drive, charge, command, and notification lifecycles.',
+                    ariaLabel: t('help.fsm.typeAria', { defaultValue: 'More info about FSM types' }),
+                  }}
                   options={fsmTypeOptions}
                   value={fsmType}
                   onChange={(e) => {
@@ -540,15 +659,17 @@ export default function StateMachineDebuggerPage() {
                   }}
                 />
               </div>
-              <Select
-                label={t('fsm.perPage', 'Per Page')}
-                options={perPageOptions}
-                value={String(perPage)}
-                onChange={(e) => {
-                  setPerPage(Number(e.target.value));
-                  setServerPage(1);
-                }}
-              />
+              <div className="w-full sm:w-40">
+                <Select
+                  label={t('fsm.perPage', "Per page")}
+                  options={perPageOptions}
+                  value={String(perPage)}
+                  onChange={(e) => {
+                    setPerPage(Number(e.target.value));
+                    setServerPage(1);
+                  }}
+                />
+              </div>
             </div>
           ) : (
             <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('fsm.noVehicles', 'No vehicles available')} />
@@ -556,20 +677,27 @@ export default function StateMachineDebuggerPage() {
         </GlassPanel>
       </FadeIn>
 
-      {/* ──── Section 2: FSM Health Indicators ──── */}
-      <FadeIn delay={0.05}>
-        <FSMHealthPanel transitions={transitions} />
+      {/* ──── 3 — FSM Health Indicators (full-width alert band) ──── */}
+      <FadeIn delay={0.06}>
+        <Caption as="p">{pageScope}</Caption>
+        {transInitial ? (
+          <GlassPanel className="p-4">
+            {transitionPlaceholder(t('fsm.health.title', 'FSM health'), 24)}
+          </GlassPanel>
+        ) : transError ? (
+          <QueryError error={transError} onRetry={() => refetchTrans()} />
+        ) : (
+          <FSMHealthPanel transitions={transitions} sourceState={transTrust} hideStaleWarning />
+        )}
       </FadeIn>
 
-      {/* ──── Section 2b: AI FSM narrator ──── */}
-      {/* withAiFeature returns null in off mode so this section is
-          entirely absent from the DOM when the
-          state-machine-debugger-narrator toggle is off or
-          ai_mode='off'. The numeric vehicle id + Unix-seconds window
-          are derived from the page's selectors below; the narrator
-          surface is wired end-to-end to the registered backend
-          route POST /api/v1/ai/system/fsm/narrate. */}
-      <FadeIn delay={0.07}>
+      {/* ──── 4 — AI FSM narrator ────
+          withAiFeature returns null in off mode so this section is entirely
+          absent from the DOM when the state-machine-debugger-narrator toggle
+          is off or ai_mode='off'. The numeric vehicle id + Unix-seconds
+          window are derived from the page's selectors; the narrator surface
+          is wired end-to-end to the registered ai/system/fsm/narrate route. */}
+      <FadeIn delay={0.09}>
         <AIStateMachineDebuggerNarrator
           vehicleId={Number(activeId) > 0 ? Number(activeId) : undefined}
           fromUnix={
@@ -585,97 +713,116 @@ export default function StateMachineDebuggerPage() {
         />
       </FadeIn>
 
-      {/* ──── Section 3: Current Vehicle State ──── */}
-      <FadeIn delay={0.1}>
-        <GlassPanel className="p-6">
-          <h2 className="flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider mb-3">
-            {t('fsm.vehicleLiveState', 'Vehicle Live State')}
-            <HelpTooltip
-              size="xs"
-              i18nKey="help.fsm.liveState"
-              defaultValue="The current state the FSM resolved to from the most recent telemetry. The FSM stays in a terminal state until external evidence (telemetry or poll) triggers an explicit transition out."
-              ariaLabel={t('help.fsm.liveState.aria', { defaultValue: 'More info about FSM live state' })}
-            />
-          </h2>
-          {stateLoading ? (
-            <Skeleton height={80} />
-          ) : currentState ? (
-            <div className="flex flex-col sm:flex-row items-center gap-4 sm:gap-8">
-              <div
-                className={cn(
-                  'px-8 py-4 rounded-2xl text-2xl sm:text-4xl font-bold uppercase tracking-wider',
-                  style.bg,
-                  style.text,
-                )}
-              >
-                <span
-                  className={cn(
-                    'inline-block h-3 w-3 rounded-full mr-3 animate-pulse',
-                    style.dot,
-                  )}
-                />
-                {currentState.state ?? '—'}
-              </div>
-              <div className="text-sm text-[var(--text-secondary)] space-y-1">
-                <p>
-                  <span className="text-[var(--text-muted)]">{t('fsm.type', 'FSM Type')}:</span>{' '}
-                  <span className="text-[var(--text-primary)] font-medium">Vehicle</span>
-                </p>
-                <p>
-                  <span className="text-[var(--text-muted)]">{t('fsm.mode', 'Mode')}:</span>{' '}
-                  <span className="text-[var(--text-primary)] font-medium">
-                    {currentState.is_charging ? 'Charging' : currentState.speed && currentState.speed > 0 ? 'Drive' : currentState.state === 'asleep' ? 'Sleep' : 'Idle'}
-                  </span>
-                </p>
-                <p>
-                  <span className="text-[var(--text-muted)]">{t('fsm.since', 'Since')}:</span>{' '}
-                  <TimeStamp
-                    value={currentState.since}
-                    format="absolute"
-                    className="text-[var(--text-primary)] font-medium"
-                  />
-                </p>
-                <p className="text-[var(--text-muted)]">
-                  <TimeStamp value={currentState.since} format="relative" />
-                </p>
-              </div>
+      {/* ──── 5 — State overview bento: live state hero + active sub-FSMs ──── */}
+      <FadeIn delay={0.12}>
+        <section
+          aria-label={t('fsm.overview', 'Vehicle state overview')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          <GlassPanel className="p-4 sm:p-6 xl:col-span-2">
+            {/* The help tooltip sits beside the heading (not inside it) so its
+                content does not bleed into the heading's accessible name. */}
+            <div className="mb-3 flex items-center gap-1">
+              <PanelTitle>{stateTitle}</PanelTitle>
+              <HelpTooltip
+                size="xs"
+                i18nKey="help.fsm.liveState"
+                defaultValue="The current state the FSM resolved to from the most recent telemetry. The FSM stays in a terminal state until external evidence (telemetry or poll) triggers an explicit transition out."
+                ariaLabel={t('help.fsm.liveStateAria', { defaultValue: 'More info about FSM live state' })}
+              />
             </div>
+            {stateLoading ? (
+              <Skeleton height={80} />
+            ) : stateError ? (
+              <QueryError error={stateError} onRetry={() => refetchState()} />
+            ) : currentState ? (
+              <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:gap-8">
+                {/* Reuse the canonical FSM presentation; a current state is not a pulsing activity indicator. */}
+                <StateBadge state={currentState.state} fsmType="vehicle" />
+                <div className="space-y-1">
+                  <Text as="p" size="sm" color="secondary">
+                    <Text color="muted">{t('fsm.type', 'FSM type')}:</Text>{' '}
+                    <Text weight="medium" color="primary">{t('fsm.fsmTypeVehicle', 'Vehicle')}</Text>
+                  </Text>
+                  <Text as="p" size="sm" color="secondary">
+                    <Text color="muted">{t('fsm.mode', 'Mode')}:</Text>{' '}
+                    <Text weight="medium" color="primary">
+                      {mode}
+                    </Text>
+                  </Text>
+                  <Text as="p" size="sm" color="secondary">
+                    <Text color="muted">{t('fsm.since', 'Since')}:</Text>{' '}
+                    <TimeStamp
+                      value={currentState.since}
+                      format="absolute"
+                      className="text-[var(--text-primary)] font-medium"
+                    />
+                  </Text>
+                  <Text as="p" size="sm" color="muted">
+                    <TimeStamp value={currentState.since} format="relative" />
+                  </Text>
+                </div>
+              </div>
+            ) : (
+              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('fsm.noState', 'No state data available')} />
+            )}
+          </GlassPanel>
+
+          {subFsmType === 'vehicle' && statsLoading ? (
+            <GlassPanel className="p-4">
+              <Skeleton height={80} />
+            </GlassPanel>
+          ) : statsError && subFsmType === 'vehicle' ? (
+            <GlassPanel className="p-4">
+              <QueryError error={statsError} onRetry={() => refetchStats()} compact />
+            </GlassPanel>
           ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('fsm.noState', 'No state data available')} />
+            <FSMSubFSMPanel activeSubs={statsData?.active_subs} fsmType={subFsmType} />
           )}
-        </GlassPanel>
+        </section>
       </FadeIn>
 
-      {/* ──── Section 4: Sub-FSM Panel (active drive/charge context) ──── */}
+      {/* ──── 6 — Live controls + state timeline + inspector ──── */}
       <FadeIn delay={0.15}>
-        <FSMSubFSMPanel activeSubs={statsData?.active_subs} fsmType={fsmType === 'all' ? 'vehicle' : fsmType} />
-      </FadeIn>
-
-      {/* ──── Live controls + state timeline + inspector ──── */}
-      <FadeIn delay={0.18}>
-        <GlassPanel className="p-4 sm:p-5 space-y-4" data-tour="debugger-timeline">
+        <GlassPanel className="space-y-4 p-4 sm:p-5" data-tour="debugger-timeline">
+          {transInitial ? (
+            transitionPlaceholder(t('fsm.timelineTitle', 'Transition log'), 48, 3)
+          ) : transError ? (
+            <QueryError error={transError} onRetry={() => refetchTrans()} />
+          ) : (
+            <>
           <div data-tour="debugger-controls">
-          <LiveControls
-            isLive={isLive}
-            onToggleLive={(live) => {
-              setIsLive(live);
-              if (live) setSelectedId(null);
-            }}
-            onStepPrev={handleStepPrev}
-            onStepNext={handleStepNext}
-            canStepPrev={!isLive && sortedByTime.length > 0 && selectedIndex > 0}
-            canStepNext={!isLive && sortedByTime.length > 0 && selectedIndex < sortedByTime.length - 1}
-            windowMinutes={windowMinutes}
-            onWindowChange={setWindowMinutes}
-            onClearBuffer={handleClearBuffer}
-            windowCount={windowed.inWindow.length}
-            totalCount={visibleTransitions.length}
-          />
+            <LiveControls
+              isLive={isLive}
+              onToggleLive={(live) => {
+                setIsLive(live);
+                if (live) {
+                  setSelectedId(null);
+                  setInitialAt('');
+                }
+              }}
+              onStepPrev={handleStepPrev}
+              onStepNext={handleStepNext}
+              canStepPrev={!isLive && sortedByTime.length > 0 && selectedIndex > 0}
+              canStepNext={!isLive && sortedByTime.length > 0 && selectedIndex < sortedByTime.length - 1}
+              windowMinutes={windowMinutes}
+              onWindowChange={setWindowMinutes}
+              onClearBuffer={handleClearBuffer}
+              windowCount={transData ? windowed.inWindow.length : undefined}
+              filteredBufferCount={transData ? visibleTransitions.length : undefined}
+              loadedCount={transData ? transitions.length : undefined}
+              totalCount={transData?.total}
+              rangeScope={rangeScope}
+              page={serverPage}
+              bufferSince={toIsoString(bufferClearedAt)}
+              windowEnd={toIsoString(windowed.anchor)}
+            />
           </div>
           <StateTimeline
             transitions={windowed.inWindow}
-            fsmType={fsmType === 'all' ? 'vehicle' : fsmType}
+            fsmType={subFsmType}
             selectedId={selectedId}
+            detailId={detailId}
             onSelect={(tr) => {
               setSelectedId(tr.id);
               setIsLive(false);
@@ -687,43 +834,64 @@ export default function StateMachineDebuggerPage() {
             onJumpToLast={handleJumpToLast}
           />
           <div data-tour="debugger-source-badges">
-          <SnapshotInspector
-            fsmType={selectedTransition?.fsm_name || (fsmType === 'all' ? 'vehicle' : fsmType)}
-            transition={selectedTransition}
-            snapshot={selectedSnapshot ?? null}
-            previousSnapshot={previousSnapshot ?? null}
-            loading={snapshotFetching}
-            lastTransition={windowed.lastTransition}
-            inWindowCount={windowed.inWindow.length}
-            onJumpToLast={handleJumpToLast}
-          />
+            <SnapshotInspector
+              fsmType={selectedTransition?.fsm_name || subFsmType}
+              transition={selectedTransition}
+              snapshot={selectedSnapshotQuery.data ?? null}
+              previousSnapshot={previousSnapshotQuery.data ?? null}
+              loading={selectedSnapshotQuery.isFetching}
+              selectedTrust={selectedSnapshotTrust}
+              previousTrust={previousSnapshotTrust}
+              previousLoading={previousSnapshotQuery.isFetching}
+              hasPreviousTransition={previousTransition != null}
+              lastTransition={windowed.lastTransition}
+              inWindowCount={windowed.inWindow.length}
+              onJumpToLast={handleJumpToLast}
+            />
           </div>
+            </>
+          )}
         </GlassPanel>
       </FadeIn>
 
-      {/* ──── Section 5: State Diagram ──── */}
-      <FadeIn delay={0.2}>
-        <FSMStateDiagram
-          fsmType={fsmType === 'all' ? 'vehicle' : fsmType}
-          transitions={transitions}
-        />
+      {/* ──── 7 — State Diagram (full-width graph) ──── */}
+      <FadeIn delay={0.18}>
+        <Caption as="p">{pageScope}</Caption>
+        {transInitial ? (
+          <GlassPanel className="p-5">
+            <PanelTitle className="mb-4">{t('fsm.stateDiagram', 'State diagram')}</PanelTitle>
+            {transitionPlaceholder(t('fsm.stateDiagram', 'State diagram'), 120)}
+          </GlassPanel>
+        ) : transError ? (
+          <QueryError error={transError} onRetry={() => refetchTrans()} />
+        ) : (
+          <FSMStateDiagram fsmType={subFsmType} transitions={transitions} />
+        )}
       </FadeIn>
 
-      {/* ──── Section 6: Distribution + Counts ──── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
-        <FadeIn delay={0.25}>
+      {/* ──── 8 — Analysis bento: distribution + counts ──── */}
+      <FadeIn delay={0.21}>
+        <section
+          aria-label={t('fsm.analysis', 'Transition analysis')}
+          className="grid grid-cols-1 gap-4 lg:grid-cols-2"
+        >
+          <Caption as="p" className="lg:col-span-2">{pageScope}</Caption>
           <ChartContainer
-            title={t('fsm.distributionByState', 'State Distribution')}
-            ariaLabel={t('fsm.distributionByState.aria', 'FSM state distribution donut chart with per-state counts')}
-            data={pieData.map((p) => ({ name: p.name, value: p.value }))}
+            title={t('fsm.distributionByState', 'State distribution')}
+            ariaLabel={t('fsm.distributionByStateAria', 'FSM state distribution donut chart with per-state counts')}
+            data={transTrust.hasData ? pieData.map((p) => ({ name: p.name, value: p.value })) : undefined}
+            exportable={!transInitial && !transError}
             dataColumns={[
               { key: 'name', label: t('fsm.col.state', 'State') },
               { key: 'value', label: t('fsm.col.count', 'Count') },
             ]}
-            loading={transLoading}
+            error={transError}
+            onRetry={() => refetchTrans()}
             height={280}
           >
-            {pieData.length > 0 ? (
+            {transInitial ? (
+              transitionPlaceholder(t('fsm.distributionByState', 'State distribution'), 240)
+            ) : pieData.length > 0 ? (
               <div className="flex flex-col items-center">
                 <ResponsiveContainer width="100%" height={240}>
                   <PieChart>
@@ -743,15 +911,16 @@ export default function StateMachineDebuggerPage() {
                     <Tooltip content={<ChartTooltip />} />
                   </PieChart>
                 </ResponsiveContainer>
-                <div className="flex flex-wrap justify-center gap-3 mt-2">
+                <div className="mt-2 flex flex-wrap justify-center gap-3">
                   {pieData.map((entry, i) => (
-                    <div key={entry.name} className="flex items-center gap-1.5 text-xs">
+                    <div key={entry.name} className="flex items-center gap-1.5">
                       <span
                         className="h-2.5 w-2.5 rounded-full"
                         style={{ backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
+                        aria-hidden="true"
                       />
-                      <span className="text-[var(--text-secondary)]">{entry.name}</span>
-                      <span className="text-[var(--text-muted)]">{fmtInt(entry.value)}</span>
+                      <Text size="xs" color="secondary">{entry.name}</Text>
+                      <Text size="xs" color="muted">{fmtInt(entry.value)}</Text>
                     </div>
                   ))}
                 </div>
@@ -760,19 +929,21 @@ export default function StateMachineDebuggerPage() {
               <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={emptyRangeMessage} />
             )}
           </ChartContainer>
-        </FadeIn>
 
-        <FadeIn delay={0.3}>
-          <GlassPanel className="p-5">
-            <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-              {t('fsm.transitionCounts', 'Transition Counts')}
-            </h2>
-            {transLoading ? (
-              <Skeleton height={200} />
+          <GlassPanel className="p-4 sm:p-5">
+            <PanelTitle className="mb-4">
+              {t('fsm.transitionCounts', 'Transition counts')}
+            </PanelTitle>
+            {transInitial ? (
+              transitionPlaceholder(t('fsm.transitionCounts', 'Transition counts'), 48, 4)
+            ) : transError ? (
+              <QueryError error={transError} onRetry={() => refetchTrans()} />
             ) : summaryRows.length > 0 ? (
               <DataTable<StatSummaryRow>
                 tableId="system:fsm-summary"
+                enableValueFilters={false}
                 columns={summaryColumns}
+                mobileColumns={['to_state', 'count', 'avg_interval']}
                 data={summaryRows}
                 keyExtractor={(row) => row.to_state}
               />
@@ -780,62 +951,55 @@ export default function StateMachineDebuggerPage() {
               <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={emptyRangeMessage} />
             )}
           </GlassPanel>
-        </FadeIn>
-      </div>
-
-      {/* ──── Section 7: Summary Cards ──── */}
-      <FadeIn delay={0.25}>
-        <Grid cols={{ default: 2, lg: 4 }} gap={4}>
-          <StatCard
-            label={t('fsm.totalOnPage', 'Transitions (Page)')}
-            value={`${fmtInt(totalTransitionsOnPage)} / ${fmtInt(totalRows)}`}
-            icon={<Activity className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('fsm.totalTransitions', 'Total Transitions')}
-            value={fmtInt(totalRows)}
-            icon={<Activity className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('fsm.flapCount', 'Flap Warnings')}
-            value={fmtInt(flapIds.size)}
-            icon={<AlertTriangle className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('fsm.currentState', 'Current State')}
-            value={stateName ?? '—'}
-            icon={<Zap className="h-4 w-4" />}
-          />
-        </Grid>
+        </section>
       </FadeIn>
 
-      {/* ──── Section 8: Transition Timeline Chart ──── */}
-      <FadeIn delay={0.3}>
-        <FSMTimelineChart transitions={timelineTransitions} hours={Number(hours)} emptyMessage={emptyRangeMessage} />
+      {/* ──── 9 — Transition Timeline Chart (full-width) ──── */}
+      <FadeIn delay={0.24}>
+        <Caption as="p">{pageScope}</Caption>
+        {transInitial ? (
+          <GlassPanel className="p-5">
+            <PanelTitle className="mb-4">{t('fsm.timelineChart', 'Transitions over time')}</PanelTitle>
+            {transitionPlaceholder(t('fsm.timelineChart', 'Transitions over time'), 240)}
+          </GlassPanel>
+        ) : transError ? (
+          <QueryError error={transError} onRetry={() => refetchTrans()} />
+        ) : (
+          <FSMTimelineChart
+            transitions={timelineTransitions}
+            hours={hours}
+            startInstant={startInstant}
+            endInstantExclusive={endInstantExclusive}
+            emptyMessage={emptyRangeMessage}
+          />
+        )}
       </FadeIn>
 
-      {/* ──── Section 9: Transition Table ──── */}
-      <FadeIn delay={0.25}>
-        <GlassPanel className="p-5">
-          <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-            {t('fsm.timelineTitle', 'Transition Log')}
+      {/* ──── 10 — Transition Log (full-width detail band) ──── */}
+      <FadeIn delay={0.27}>
+        <GlassPanel className="p-4 sm:p-5">
+          <PanelTitle className="mb-4 flex flex-wrap items-center gap-2">
+            {t('fsm.timelineTitle', 'Transition log')}
             {totalRows > 0 && (
-              <span className="ml-2 text-[var(--text-muted)] font-normal">
+              <Text size="sm" weight="regular" color="muted">
                 {fmtInt(totalRows)} {t('fsm.total', 'total')}
-              </span>
+              </Text>
             )}
-          </h2>
-          {transLoading ? (
-            <div className="space-y-2">
-              {Array.from({ length: 5 }).map((_, i) => (
-                <Skeleton key={i} height={48} />
-              ))}
-            </div>
+          </PanelTitle>
+          <Caption as="p" className="mb-4">{rangeScope} · {pageScope}</Caption>
+          {transInitial ? (
+            transitionPlaceholder(t('fsm.timelineTitle', 'Transition log'), 48, 5)
+          ) : transError ? (
+            <QueryError error={transError} onRetry={() => refetchTrans()} />
           ) : transitions.length > 0 ? (
             <>
               <DataTable<FSMTransition>
                 tableId="system:fsm-transitions"
+                caption={t('fsm.timelineTitle', 'Transition log')}
+                enableValueFilters={false}
                 columns={timelineColumns}
+                mobilePresentation={timelineMobilePresentation}
+                mobileColumns={['index', 'time', 'fsm_name', 'from_state', 'to_state', 'trigger', 'detail']}
                 data={transitions}
                 keyExtractor={(tr) => String(tr.id)}
                 compact
@@ -858,75 +1022,78 @@ export default function StateMachineDebuggerPage() {
         </GlassPanel>
       </FadeIn>
 
-      {/* ──── Section 10: Selected Transition Detail ──── */}
-      {selectedId != null && (() => {
-        const selected = transitions.find((tr) => tr.id === selectedId);
-        return selected ? (
-          <FadeIn key={selectedId}>
-            <GlassPanel className="p-5">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-                {t('fsm.detailTitle', 'Transition Detail')}
-              </h2>
-              <TransitionDetail transition={selected} />
-            </GlassPanel>
-          </FadeIn>
-        ) : null;
-      })()}
-    </PageContainer>
+      {/* ──── 11 — Selected Transition Detail (full-width) ──── */}
+      <FadeIn>
+        <GlassPanel id={detailId} role="region" aria-labelledby={detailTitleId} className="p-4 sm:p-5">
+          <PanelTitle id={detailTitleId} className="mb-4">
+            {t('fsm.detailTitle', 'Transition detail')}
+          </PanelTitle>
+          {transInitial ? (
+            transitionPlaceholder(t('fsm.detailTitle', 'Transition detail'), 48, 2)
+          ) : transError ? (
+            <QueryError error={transError} onRetry={() => refetchTrans()} />
+          ) : selectedTransition ? (
+            <TransitionDetail transition={selectedTransition} />
+          ) : (
+            <EmptyState /* no-action: select a transition using the existing log or timeline controls */ message={t('debugger.inspector.empty', 'Select a transition to inspect its snapshot')} />
+          )}
+        </GlassPanel>
+      </FadeIn>
+    </PageLayout>
   );
 }
 
 /* ─── Transition Detail Panel ─── */
 function TransitionDetail({ transition }: { transition: FSMTransition }) {
   const { t } = useTranslation();
+  const { formatDurationMsCompact } = useNumberFormatting();
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+    <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
       <div>
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.id', 'Transition ID')}</span>
-        <span className="text-[var(--text-primary)] font-mono break-all">{transition.id}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.id', 'Transition ID')}</Caption>
+        <Text mono color="primary" className="break-all">{transition.id}</Text>
       </div>
       <div>
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.vehicleId', 'Vehicle ID')}</span>
-        <span className="text-[var(--text-primary)] font-mono">{transition.vehicle_id}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.vehicleId', 'Vehicle ID')}</Caption>
+        <Text mono color="primary">{transition.vehicle_id}</Text>
       </div>
       {transition.fsm_name && (
         <div>
-          <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.name', 'FSM Name')}</span>
-          <span className="text-[var(--text-primary)] font-mono">{transition.fsm_name}</span>
+          <Caption className="mb-1 block">{t('fsm.detail.name', 'FSM name')}</Caption>
+          <Text mono color="primary">{transition.fsm_name}</Text>
         </div>
       )}
       <div>
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.from', 'From State')}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.from', 'From state')}</Caption>
         <StateBadge state={transition.from_state} fsmType={transition.fsm_name || 'vehicle'} />
       </div>
       <div>
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.to', 'To State')}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.to', 'To state')}</Caption>
         <StateBadge state={transition.to_state} fsmType={transition.fsm_name || 'vehicle'} />
       </div>
       <div>
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.trigger', 'Trigger')}</span>
-        <span className="text-[var(--text-primary)] font-mono">{transition.trigger}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.trigger', 'Trigger')}</Caption>
+        <Text mono color="primary">{transition.trigger}</Text>
       </div>
       {typeof transition.details?.guard === 'string' && transition.details.guard && (
         <div>
-          <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.guard', 'Guard')}</span>
-          <span className="text-[var(--text-primary)] font-mono">{String(transition.details.guard)}</span>
+          <Caption className="mb-1 block">{t('fsm.detail.guard', 'Guard')}</Caption>
+          <Text mono color="primary">{String(transition.details.guard)}</Text>
         </div>
       )}
-      {typeof transition.details?.duration_in_state_ms === 'number' && transition.details.duration_in_state_ms > 0 && (
         <div>
-          <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.duration', 'Duration in State')}</span>
-          <span className="text-[var(--text-primary)] font-mono">{formatDuration((transition.details.duration_in_state_ms as number) / 1000)}</span>
+          <Caption className="mb-1 block">{t('fsm.detail.duration', 'Duration in state')}</Caption>
+          <Text mono color="primary">{formatDurationMsCompact(typeof transition.details?.duration_in_state_ms === 'number'
+            ? transition.details.duration_in_state_ms : null)}</Text>
         </div>
-      )}
       <div className="sm:col-span-2 lg:col-span-4">
-        <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.timestamp', 'Timestamp')}</span>
+        <Caption className="mb-1 block">{t('fsm.detail.timestamp', 'Timestamp')}</Caption>
         <TimeStamp
           value={transition.ts}
           format="absolute"
           className="text-[var(--text-primary)] font-mono"
         />
-        <span className="ml-2">
+        <span className="ms-2">
           <TimeStamp
             value={transition.ts}
             format="relative"
@@ -936,12 +1103,12 @@ function TransitionDetail({ transition }: { transition: FSMTransition }) {
       </div>
       {transition.details && Object.keys(transition.details).length > 0 && (
         <div className="sm:col-span-2 lg:col-span-4">
-          <span className="text-[var(--text-muted)] block mb-1">{t('fsm.detail.context', 'Details')}</span>
-          <div className="flex flex-wrap gap-2 mt-1">
+          <Caption className="mb-1 block">{t('fsm.detail.context', "Context snapshot")}</Caption>
+          <div className="mt-1 flex flex-wrap gap-2">
             {Object.entries(transition.details).map(([key, val]) => (
-              <span key={key} className="px-2 py-0.5 rounded bg-white/[0.04] text-[var(--text-secondary)] font-mono text-[10px]">
+              <Text as="span" size="xs" color="secondary" mono key={key} className="rounded bg-[var(--surface-2)] px-2 py-0.5">
                 {key}: {String(val)}
-              </span>
+              </Text>
             ))}
           </div>
         </div>

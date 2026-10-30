@@ -1,5 +1,8 @@
-import { ReferenceLine } from 'recharts';
-import { severityTokens, normalizeSeverity, type Severity } from '@/lib/tokens';
+import { ReferenceLine } from '@/components/charts';
+import { normalizeSeverity, type Severity } from '@/lib/tokens';
+import { COLOR } from '@/lib/colors';
+
+export { severityTokens } from '@/lib/tokens';
 
 /**
  * TimeMarker — vertical reference line on a time-series chart marking the
@@ -40,10 +43,10 @@ export interface TimeMarkerProps {
 }
 
 const SEVERITY_STROKE: Record<Severity, string> = {
-  info: '#0ea5e9',
-  warn: '#f59e0b',
-  critical: '#ef4444',
-  success: '#10b981',
+  info: COLOR.CYAN,
+  warn: COLOR.WARN,
+  critical: COLOR.BAD,
+  success: COLOR.GOOD,
 };
 
 export function TimeMarker({
@@ -55,7 +58,14 @@ export function TimeMarker({
   ifOverflow = 'extendDomain',
   yAxisId,
 }: TimeMarkerProps) {
-  if (x == null || x === '') return null;
+  // A null/undefined/empty `x` means "no alert moment to mark". A non-finite
+  // numeric `x` has no valid chart coordinate either — a failed
+  // `Number(timestamp)` parse yields NaN and a bad domain calc yields
+  // ±Infinity; both would position the ReferenceLine at an undefined spot, so
+  // render nothing rather than hand recharts a broken coordinate.
+  if (x == null || x === '' || (typeof x === 'number' && !Number.isFinite(x))) {
+    return null;
+  }
   const sev = normalizeSeverity(severity ?? 'warn');
   const stroke = SEVERITY_STROKE[sev] ?? SEVERITY_STROKE.warn;
   return (
@@ -75,7 +85,3 @@ export function TimeMarker({
     />
   );
 }
-
-// Re-export severityTokens to make it easier for charts to color-coordinate
-// other elements (e.g. background tints) with the marker.
-export { severityTokens };

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/ev-dev-labs/teslasync/internal/database"
 	geofencedb "github.com/ev-dev-labs/teslasync/internal/database/geofence"
 	systemmodel "github.com/ev-dev-labs/teslasync/internal/models/system"
+	"github.com/ev-dev-labs/teslasync/internal/platform/validation"
 
 	"github.com/rs/zerolog/log"
 )
@@ -26,8 +26,7 @@ import (
 // wins; circle takes precedence when both are supplied.
 //
 // `*bool` for the alert flags lets Update distinguish "field omitted" from
-// "field set to false" — required for the merge-style PUT the toggle row
-// switches and the modal both rely on.
+// "field set to false" for API clients configuring alert rules.
 //
 // Both camelCase (web-client `toGeofencePayload`) and snake_case (curl /
 // import bundles) are accepted: Go's encoding/json is case-insensitive
@@ -36,9 +35,10 @@ import (
 // coalesceGeofenceRequestSpellings merge them after decode. camelCase wins
 // on conflict because that's the documented client contract.
 type geofenceCreateRequest struct {
-	Name       string                        `json:"name"`
-	PolygonWKT string                        `json:"polygon_wkt"`
-	Category   *systemmodel.GeofenceCategory `json:"category"`
+	Name               string                        `json:"name"`
+	PolygonWKT         string                        `json:"polygon_wkt"`
+	Category           *systemmodel.GeofenceCategory `json:"category"`
+	IsChargingLocation *bool                         `json:"is_charging_location"`
 
 	Latitude  *float64 `json:"latitude"`
 	Longitude *float64 `json:"longitude"`
@@ -63,50 +63,20 @@ func coalesceGeofenceRequestSpellings(req *geofenceCreateRequest) {
 	if req.AlertOnEntry == nil && req.AlertOnEntrySnake != nil {
 		req.AlertOnEntry = req.AlertOnEntrySnake
 	}
+
 	if req.AlertOnExit == nil && req.AlertOnExitSnake != nil {
 		req.AlertOnExit = req.AlertOnExitSnake
 	}
 }
 
-// geofenceCircleSegments controls the smoothness of the synthesized
-// polygon. 32 segments keeps the WKT compact while staying visually round
-// at typical city-block radii.
-const geofenceCircleSegments = 32
-
-// circleToPolygonWKT approximates a geodetic circle with a regular N-gon.
-// Coordinates are emitted in WKT order: `POLYGON((lon lat, ..., lon lat))`,
-// closing on the first vertex per the OGC spec.
-func circleToPolygonWKT(latDeg, lonDeg, radiusMeters float64, segments int) string {
-	if segments < 3 {
-		segments = 3
-	}
-	const metersPerDegLat = 111_320.0
-	latRad := latDeg * math.Pi / 180.0
-	metersPerDegLon := metersPerDegLat * math.Cos(latRad)
-	if metersPerDegLon < 1 {
-		// At the poles longitude collapses; clamp so we never divide by ~0.
-		metersPerDegLon = 1
-	}
-	dLat := radiusMeters / metersPerDegLat
-	dLon := radiusMeters / metersPerDegLon
-
-	var b strings.Builder
-	b.WriteString("POLYGON((")
-	for i := 0; i < segments; i++ {
-		theta := 2 * math.Pi * float64(i) / float64(segments)
-		lon := lonDeg + dLon*math.Sin(theta)
-		lat := latDeg + dLat*math.Cos(theta)
-		if i > 0 {
-			b.WriteByte(',')
+func validateEnabledRequest(enabled *bool, needsReview bool) error {
+	if enabled != nil && *enabled == needsReview {
+		if needsReview {
+			return fmt.Errorf("places awaiting review cannot be enabled; review the place first")
 		}
-		fmt.Fprintf(&b, "%.7f %.7f", lon, lat)
+		return fmt.Errorf("reviewed places cannot be disabled; archive the place instead")
 	}
-	// Close the ring by repeating the first vertex.
-	lonClose := lonDeg + dLon*math.Sin(0)
-	latClose := latDeg + dLat*math.Cos(0)
-	fmt.Fprintf(&b, ",%.7f %.7f", lonClose, latClose)
-	b.WriteString("))")
-	return b.String()
+	return nil
 }
 
 // decodeGeofenceWriteBody unmarshals the request and resolves whichever
@@ -126,12 +96,15 @@ func decodeGeofenceWriteBody(body io.Reader) (*systemmodel.Geofence, *geofenceCr
 	coalesceGeofenceRequestSpellings(&req)
 
 	g := &systemmodel.Geofence{
-		Name:       strings.TrimSpace(req.Name),
-		PolygonWKT: strings.TrimSpace(req.PolygonWKT),
+		Name:       validation.TrimSpace(req.Name),
+		PolygonWKT: validation.TrimSpace(req.PolygonWKT),
 		Category:   req.Category,
 	}
 	if req.Enabled != nil {
 		g.Enabled = *req.Enabled
+	}
+	if req.IsChargingLocation != nil {
+		g.IsChargingLocation = *req.IsChargingLocation
 	}
 	if req.AlertOnEntry != nil {
 		g.AlertOnEntry = *req.AlertOnEntry
@@ -141,7 +114,7 @@ func decodeGeofenceWriteBody(body io.Reader) (*systemmodel.Geofence, *geofenceCr
 	}
 
 	if req.Latitude != nil && req.Longitude != nil && req.Radius != nil {
-		g.PolygonWKT = circleToPolygonWKT(*req.Latitude, *req.Longitude, *req.Radius, geofenceCircleSegments)
+		g.PolygonWKT = systemmodel.CircleToPolygonWKT(*req.Latitude, *req.Longitude, *req.Radius)
 	}
 
 	return g, &req, nil
@@ -157,7 +130,7 @@ func validateGeofence(g *systemmodel.Geofence) error {
 	if g.Radius() > 100000 {
 		return fmt.Errorf("radius must be 100km or less")
 	}
-	if len(g.Name) > 200 {
+	if validation.RuneCount(g.Name) > validation.MaxNameRunes {
 		return fmt.Errorf("name must be 200 characters or less")
 	}
 	return nil
@@ -179,6 +152,16 @@ type Handler struct {
 	// WithBulkStore overrides for tests. Never nil after NewHandler
 	// unless both db and WithBulkStore(nil) were passed.
 	bulk BulkStore
+	// rateRepo is the resolved charging-place discovery-review, archive,
+	// rate-CRUD, and preview/apply-repricing store used by
+	// rate_handler.go. Defaults to geofenceRepo; WithRateStore overrides
+	// for tests. See geofenceRateRepo in rate_handler.go for the exact
+	// method subset and rationale (same "small interface + Option +
+	// default-wire the concrete repo" idiom as BulkStore above, applied
+	// to the endpoints added for the geofence charging-place pricing
+	// feature so they get real route/validation/response-shape test
+	// coverage instead of a hand-duplicated "mirror").
+	rateRepo geofenceRateRepo
 	// audit is the optional per-mutation audit callback. nil → no-op.
 	// Bound to "geofence" entity_type at the call site so the subpackage
 	// does not need to know about the parent's audit categorization.
@@ -201,6 +184,12 @@ type AuditFunc func(r *http.Request, action string, entityID *int64, detail stri
 // the constructor wire the repo.
 func WithBulkStore(s BulkStore) Option { return func(h *Handler) { h.bulk = s } }
 
+// WithRateStore overrides the default rate/discovery/repricing store
+// (which is the same *geofencedb.GeofenceRepo used by the CRUD methods
+// and bulk store). Intended for tests; production code should construct
+// via NewHandler(db) and let the constructor wire the repo.
+func WithRateStore(s geofenceRateRepo) Option { return func(h *Handler) { h.rateRepo = s } }
+
 // WithAuditFunc installs the audit callback invoked after a successful
 // bulk_delete. Without it, BulkUpdate skips the audit row but still
 // performs the delete.
@@ -214,6 +203,7 @@ func NewHandler(db *database.DB, opts ...Option) *Handler {
 	if db != nil {
 		h.geofenceRepo = geofencedb.NewGeofenceRepo(db)
 		h.bulk = h.geofenceRepo
+		h.rateRepo = h.geofenceRepo
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -222,7 +212,15 @@ func NewHandler(db *database.DB, opts ...Option) *Handler {
 }
 
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
-	geofences, err := h.geofenceRepo.GetAll(r.Context())
+	var (
+		geofences []*systemmodel.Geofence
+		err       error
+	)
+	if strings.EqualFold(validation.TrimSpace(r.URL.Query().Get("include_archived")), "true") {
+		geofences, err = h.geofenceRepo.GetAllIncludingArchived(r.Context())
+	} else {
+		geofences, err = h.geofenceRepo.GetAll(r.Context())
+	}
 	if err != nil {
 		log.Error().Err(err).Msg("failed to list geofences")
 		apperror.Write(w, r, apperror.ErrDBQuery.WithMessage("failed to list geofences"))
@@ -232,11 +230,16 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
-	g, _, err := decodeGeofenceWriteBody(r.Body)
+	g, raw, err := decodeGeofenceWriteBody(r.Body)
 	if err != nil {
 		apperror.Write(w, r, apperror.ErrInvalidJSON)
 		return
 	}
+	if err := validateEnabledRequest(raw.Enabled, false); err != nil {
+		apperror.Write(w, r, apperror.ErrInvalidInput.WithMessage(err.Error()))
+		return
+	}
+	g.Enabled = true
 	if g.Name == "" || g.Radius() <= 0 {
 		apperror.Write(w, r, apperror.ErrMissingField.WithMessage("name and positive radius required"))
 		return
@@ -274,10 +277,8 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, g)
 }
 
-// Update applies a merge-style PUT: load the row, then overlay the fields
-// the client supplied. This lets the toggle row send `{enabled: true}` and
-// the rename input send `{name: "..."}` without each callsite having to
-// re-send the polygon, category, and alert flags.
+// Update applies a merge-style PUT: load the row, then overlay supplied
+// fields. Name and category updates need not resend geometry or alert flags.
 //
 // Field-presence detection:
 //   - String fields (Name, PolygonWKT) — empty string means "not supplied".
@@ -285,9 +286,10 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 //     so this is safe in practice.
 //   - Category (*GeofenceCategory pointer) — nil means "not supplied".
 //     Trade-off: the client cannot null Category via PUT (rare op).
-//   - Enabled / AlertOnEntry / AlertOnExit (*bool) — nil from the raw
-//     request means "not supplied"; a non-nil pointer (true OR false)
-//     overlays the existing row. This is the whole point of the bug fix.
+//   - AlertOnEntry / AlertOnExit (*bool) — nil means "not supplied";
+//     explicit false disables an alert without changing the other flag.
+//   - Enabled is a read-only lifecycle projection: reviewed places are
+//     enabled; pending review places cannot be enabled through PUT.
 func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	id, err := apiparams.URLParamInt64(r, "geofenceID")
 	if err != nil {
@@ -311,6 +313,10 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		apperror.Write(w, r, apperror.ErrGeofenceNotFound)
 		return
 	}
+	if err := validateEnabledRequest(raw.Enabled, existing.NeedsReview); err != nil {
+		apperror.Write(w, r, apperror.ErrInvalidInput.WithMessage(err.Error()))
+		return
+	}
 
 	merged := *existing
 	if patch.Name != "" {
@@ -322,8 +328,9 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	if patch.Category != nil {
 		merged.Category = patch.Category
 	}
-	if raw.Enabled != nil {
-		merged.Enabled = *raw.Enabled
+	merged.Enabled = !merged.NeedsReview
+	if raw.IsChargingLocation != nil {
+		merged.IsChargingLocation = *raw.IsChargingLocation
 	}
 	if raw.AlertOnEntry != nil {
 		merged.AlertOnEntry = *raw.AlertOnEntry
@@ -350,10 +357,30 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, &merged)
 }
 
+// Delete hard-deletes a geofence with no charging/drive history. A place
+// that has ever been referenced by a charging session, rate, or drive
+// endpoint (geofence_id / rate_id / start_geofence_id / end_geofence_id —
+// none of which carry a DB-level FK, by design, to keep the telemetry hot
+// path unblocked) is NEVER hard-deleted: the historical-integrity rule
+// requires those places to go through POST /{geofenceID}/archive instead,
+// so already-priced sessions keep resolving their place by id forever. A
+// place with no history at all keeps working exactly as before this
+// feature.
 func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	id, err := apiparams.URLParamInt64(r, "geofenceID")
 	if err != nil {
 		apperror.Write(w, r, apperror.ErrInvalidID.WithMessage("invalid geofence ID"))
+		return
+	}
+
+	hasHistory, err := h.geofenceRepo.HasChargingHistory(r.Context(), id)
+	if err != nil {
+		log.Error().Err(err).Int64("id", id).Msg("failed to check geofence charging history")
+		apperror.Write(w, r, apperror.ErrDBQuery.WithMessage("failed to check geofence history"))
+		return
+	}
+	if hasHistory {
+		apperror.Write(w, r, apperror.ErrGeofenceHasHistory)
 		return
 	}
 

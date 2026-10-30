@@ -53,6 +53,38 @@ useTrips.ts         useUser.ts         useVehicleSystems.ts
 
 Before creating a new hook, check if one already exists in the relevant file.
 
+## Workspace Scope Controls
+
+- Use the application header's **View settings** for date ranges and its
+  vehicle picker for the selected vehicle. Pages consume `useRangeState()`
+  and `useSelectedVehicle()`; VIN-backed queries use `useVehicleVinFilter()`.
+- Register a dated page's actual route in
+  `web/src/lib/workspaceScope.ts` (`RANGE_ENABLED_PATHS`) and verify
+  `getWorkspaceRouteScope(path)` enables the intended header controls.
+  Pass both `startInstant` and `endInstantExclusive` through typed hooks and
+  apply bounds to complete server-side results, not just loaded rows.
+- On header-owned routes, `useRangeState()` inherits the header's product
+  default and shared preference, not an older page-specific default or
+  `persistKey`. Preserve page-local range defaults only on routes without a
+  header range (or for genuinely independent custom URL keys).
+- Do not render a second workspace `RangePicker`, `DateRangeFilter`, or
+  `VehicleSelect` inside a page, its action rail, toolbar, or chart.
+  `PageActions` and the shared picker components suppress duplicate
+  managed controls, but remove redundant page JSX rather than relying on
+  hidden widgets. Avoid `scope="local"` for a workspace selection.
+- Keep truly independent form dates, chart zoom, and calendar-year
+  navigation only when it does not duplicate the header's analysis window.
+  Drive Calendar uses the shared range for both its query and its heatmap;
+  its year-to-date and full-year controls live in the header's preset row.
+  Previous/next shifts the full-year selection without a separate year input.
+  Unsupported rolling presets and full-year windows become a fixed custom
+  window when navigating to another range-owning route; Drive Calendar also
+  treats a carried 24-hour/live/today window as Custom. Keep preset positions
+  stable as selection changes, and show custom date fields only on request.
+  Retain local vehicle selection where the route deliberately disables the
+  global picker and the page still needs one. Confirm desktop header and
+  mobile drawer both expose any replacement control.
+
 ## Shared Component Library
 
 **RULE: Pages/features MUST import from these barrels. Never import libraries directly.**
@@ -281,6 +313,14 @@ When Go model fields change, frontend types MUST be updated in the same PR.
 - Neon accent colors that glow on hover/focus
 - All animations via Framer Motion through `@/components/motion/`
 - Icons from `lucide-react` (import individually)
+
+### Visual Modernization Completion
+
+- Modernize the complete interaction, not just the closed trigger: inspect open dropdowns and selected, hover, focus, and disabled states.
+- Align control sizes, spacing, iconography, corner radii, and light/dark colors with the shared design system.
+- Inspect existing shared primitives first. Reuse an accessible custom picker/listbox/combobox when a native browser popup cannot match the required styling; do not replace unrelated native controls globally.
+- Preserve keyboard and focus behavior, including arrows, Home/End, typeahead, selection, Escape cancellation, and focus retention/restoration.
+- Before declaring visual completion, render and review desktop/mobile screenshots in both light and dark themes, including open interactive states. Relocation, a styled trigger, passing tests, or successful compilation alone is not evidence of visual completion.
 
 ## Performance Best Practices
 

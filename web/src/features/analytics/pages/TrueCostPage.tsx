@@ -1,289 +1,191 @@
+import { useCallback, useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { DollarSign, Fuel, Zap, TrendingUp, Leaf } from 'lucide-react';
-import { PageContainer } from '@/components/layout';
-import { GlassPanel } from '@/components/ui';
-import { Currency, DataFreshnessAuto } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
-import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
-import { VehicleSelect } from '@/components/forms';
-import {
-  AreaChart, Area, BarChart, Bar, XAxis, YAxis,
-  Tooltip, ResponsiveContainer, Legend,
-  ChartContainer, ChartTooltip, ChartGradient, chartGrid, axisTick,
-} from '@/components/charts';
-import { AITCONarration } from '@/components/ai/AITCONarration';
+
+import { useCostBreakdown } from '@/api/hooks/useAnalytics';
+import { AITCONarration } from '@/components/ai';
+import { SectionErrorBoundary } from '@/components/feedback';
+
+import { CardGrid, PageLayout, Section, type CardGridItem } from '@/components/layout';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
-import { useCostBreakdown } from '@/api/hooks/useAnalytics';
-import { useUnits } from '@/hooks/useUnits';
-import { useFormatting } from '@/hooks/useFormatting';
 import { useSettings } from '@/hooks/useSettings';
-import { convertDistanceFromSI } from '@/lib/unitConversion';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import {
+  TrueCostAccountingIdentities,
+  TrueCostAssumptionsLedger,
+  TrueCostBoundaryDisclosure,
+  TrueCostBreakEven,
+  TrueCostCumulativeChart,
+  TrueCostEnergyCostTrend,
+  TrueCostMethodology,
+  TrueCostMonthlyCostChart,
+  TrueCostMonthlyDeltaChart,
+  TrueCostMonthlyDirectory,
+  TrueCostPerDistanceChart,
+  TrueCostSensitivityMatrix,
+  TrueCostSourceScopeLedger,
+  TrueCostTemporalCoverage,
+  trueCostQueryState,
+  useTrueCostDisplay,
+} from '../components/true-cost';
+import { TrueCostSavingsEnvelope } from '../components/operationalbrief-n-z/TrueCostSavingsEnvelope';
+import { TrueCostEvidenceLedger } from '../components/operationalbrief-n-z/TrueCostEvidenceLedger';
+import { TrueCostFixedLedger, TrueCostLayoutSlot } from '../components/true-cost-modernization';
+import { analyzeTrueCost } from '../lib/trueCost';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
-/* ── Component ── */
+function evidenceSlot(id: string, delay: number, content: ReactNode) {
+  return (
+    <TrueCostLayoutSlot delay={delay}>
+      <SectionErrorBoundary name={`TrueCost:${id}`}>
+        {content}
+      </SectionErrorBoundary>
+    </TrueCostLayoutSlot>
+  );
+}
 
 export default function TrueCostPage() {
+  useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('tco.title', 'Total Cost of Ownership'));
-  const { unitPrefs, formatEnergy } = useUnits();
-  const { formatCurrency } = useFormatting();
-  const { settings } = useSettings();
-  const distanceUnit = unitPrefs.distance;
-  const gasUnit = settings.gas_unit ?? 'gallon';
-  const gasUnitLabel = gasUnit === 'liter'
-    ? t('common.unit.liter', 'L')
-    : t('common.unit.gallon', 'gal');
-
+  usePageTitle(t('tco.title', 'Lifetime operating cost'));
   const { vehicleId } = useSelectedVehicle();
-  const vehicleIdStr = vehicleId != null ? String(vehicleId) : '';
+  const { settings } = useSettings();
+  const vehicleIdString = vehicleId != null ? String(vehicleId) : '';
+  const query = useCostBreakdown(vehicleIdString);
+  const display = useTrueCostDisplay();
+  const gasUnit: 'liter' | 'gallon' = query.data?.gas_unit === 'liter'
+    ? 'liter'
+    : query.data?.gas_unit === 'gallon'
+      ? 'gallon'
+      : settings.gas_unit === 'liter'
+        ? 'liter'
+        : 'gallon';
+  const analysis = useMemo(() => analyzeTrueCost(query.data), [query.data]);
+  const retry = useCallback(() => {
+    void query.refetch();
+  }, [query.refetch]);
+  const state = useMemo(
+    () => trueCostQueryState(query, vehicleId != null, retry),
+    [
+      query.data,
+      query.error,
+      query.fetchStatus,
+      query.isError,
+      query.isFetching,
+      query.isLoading,
+      query.isPending,
+      query.isSuccess,
+      retry,
+      vehicleId,
+    ],
+  );
+  const sectionProps = { analysis, state, display, gasUnit };
+  const narrationProps = { vehicleId: vehicleId ?? undefined };
 
-  const tcoQuery = useCostBreakdown(vehicleIdStr);
-  const { data: tco, isLoading, error } = tcoQuery;
-
-  const fmtCurrency = (v: number) => formatCurrency(v);
-
-  const monthlyBreakdown = tco?.monthly_breakdown ?? [];
+  // Keep source order, source-specific states and specialist formatting intact.
+  // One CardGrid observes the allocated content width; slots consume its
+  // existing placement context instead of creating another packing engine.
+  const items: CardGridItem[] = [
+    {
+      id: 'evidence', size: 'full',
+      content: evidenceSlot('evidence', 0, <TrueCostEvidenceLedger {...sectionProps} />),
+    },
+    {
+      id: 'source-scope', size: 'full',
+      content: evidenceSlot('source-scope', 0.02, <TrueCostSourceScopeLedger {...sectionProps} />),
+    },
+    {
+      id: 'boundary', size: 'full',
+      content: evidenceSlot('boundary', 0.03, <TrueCostBoundaryDisclosure {...sectionProps} />),
+    },
+    {
+      id: 'savings', size: 'full',
+      content: evidenceSlot('savings', 0.04, <TrueCostSavingsEnvelope {...sectionProps} />),
+    },
+    {
+      id: 'fixed-ledger', size: 'full',
+      content: evidenceSlot('fixed-ledger', 0.045,
+        <TrueCostFixedLedger
+          vehicleId={vehicleId ?? undefined}
+          aggregateState={state}
+          totalKm={query.data?.total_km}
+          totalChargingCost={query.data?.total_charging_cost}
+        />
+      ),
+    },
+    {
+      id: 'cumulative', size: 'half',
+      content: evidenceSlot('cumulative', 0.05, <TrueCostCumulativeChart {...sectionProps} />),
+    },
+    {
+      id: 'monthly-cost', size: 'half',
+      content: evidenceSlot('monthly-cost', 0.06, <TrueCostMonthlyCostChart {...sectionProps} />),
+    },
+    {
+      id: 'monthly-delta', size: 'half',
+      content: evidenceSlot('monthly-delta', 0.07, <TrueCostMonthlyDeltaChart {...sectionProps} />),
+    },
+    {
+      id: 'energy-trend', size: 'half',
+      content: evidenceSlot('energy-trend', 0.08, <TrueCostEnergyCostTrend {...sectionProps} />),
+    },
+    {
+      id: 'per-distance', size: 'full',
+      content: evidenceSlot('per-distance', 0.09, <TrueCostPerDistanceChart {...sectionProps} />),
+    },
+    {
+      id: 'monthly-directory', size: 'full',
+      content: evidenceSlot('monthly-directory', 0.1, <TrueCostMonthlyDirectory {...sectionProps} />),
+    },
+    {
+      id: 'assumptions', size: 'full',
+      content: evidenceSlot('assumptions', 0.11, <TrueCostAssumptionsLedger {...sectionProps} />),
+    },
+    {
+      id: 'temporal-coverage', size: 'full',
+      content: evidenceSlot('temporal-coverage', 0.12, <TrueCostTemporalCoverage {...sectionProps} />),
+    },
+    {
+      id: 'break-even', size: 'half',
+      content: evidenceSlot('break-even', 0.13, <TrueCostBreakEven {...sectionProps} />),
+    },
+    {
+      id: 'sensitivity', size: 'half',
+      content: evidenceSlot('sensitivity', 0.14, <TrueCostSensitivityMatrix {...sectionProps} />),
+    },
+    {
+      id: 'accounting', size: 'full',
+      content: evidenceSlot('accounting', 0.15, <TrueCostAccountingIdentities {...sectionProps} />),
+    },
+    {
+      id: 'methodology', size: 'full',
+      content: evidenceSlot('methodology', 0.16, <TrueCostMethodology {...sectionProps} />),
+    },
+  ];
 
   return (
-    <PageContainer
-      title={t('tco.title', 'True Cost of Ownership')}
-      subtitle={t('tco.subtitle', 'Compare your EV running costs against an equivalent gas vehicle')}
-      loading={isLoading}
-      error={error instanceof Error ? error : null}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          {/* Cagg-driven; force amber after 6h to surface stale aggregates. */}
-          <DataFreshnessAuto query={tcoQuery} forceStaleAfterMs={6 * 60 * 60 * 1000} />
-        </div>
-      }
+    <PageLayout
+      title={t('tco.title', 'Lifetime operating cost')}
+      subtitle={t(
+        'tco.subtitle',
+        'Evidence-backed recorded charging versus modeled gasoline operating cost',
+      )}
+      query={vehicleId != null ? query : undefined}
     >
-      {/* Opt-in LLM narrator that explains the deterministic operating-cost
-          envelope rendered
-          below. Rendered OUTSIDE the `tco ?` gate so it stays visible
-          even when the deterministic envelope is still null (settings
-          loaded but query in flight, or no charging data yet). The
-          withAiFeature HOC inside AITCONarration handles all
-          mode/toggle gating; when ai_mode='off'
-          this entire surface is absent from the DOM. The component
-          never replaces the deterministic charts below; it adds an
-          opt-in narrative section alongside them. */}
-      <AITCONarration vehicleId={vehicleId ?? undefined} />
-      {tco ? (
-        <>
-          {/* Hero stat cards */}
-          <StaggerContainer className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <StaggerItem>
-              <GlassPanel className="p-5" glow="cyan" hover>
-                <div className="flex items-center gap-2 mb-3">
-                  <Zap className="h-4 w-4 text-neon-cyan" />
-                  <span className="text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">
-                    {t('tco.totalEvCost', 'Total EV Cost')}
-                  </span>
-                </div>
-                <p className="text-2xl font-bold text-cyan-300">{fmtCurrency(tco.total_charging_cost)}</p>
-                <p className="text-xs text-[var(--text-muted)] mt-1">
-                  {formatEnergy(tco.total_wh)} · {tco.total_sessions} {t('tco.sessions', 'sessions')}
-                </p>
-              </GlassPanel>
-            </StaggerItem>
+      <div data-testid="tco-ai-slot">
+        <SectionErrorBoundary name="TrueCost:narration">
+          <AITCONarration {...narrationProps} />
+        </SectionErrorBoundary>
+      </div>
 
-            <StaggerItem>
-              <GlassPanel className="p-5" hover>
-                <div className="flex items-center gap-2 mb-3">
-                  <Fuel className="h-4 w-4 text-neon-red" />
-                  <span className="text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">
-                    {t('tco.equivGasCost', 'Equiv. Gas Cost')}
-                  </span>
-                </div>
-                <p className="text-2xl font-bold text-rose-300">{fmtCurrency(tco.equivalent_gas_cost)}</p>
-                <p className="text-xs text-[var(--text-muted)] mt-1">
-                  @ {formatCurrency(tco.gas_price)}/{gasUnitLabel} · {tco.gas_efficiency_mpg} MPG
-                </p>
-              </GlassPanel>
-            </StaggerItem>
-
-            <StaggerItem>
-              <GlassPanel className="p-5" glow="green" hover>
-                <div className="flex items-center gap-2 mb-3">
-                  <Leaf className="h-4 w-4 text-neon-green" />
-                  <span className="text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">
-                    {t('tco.totalSavings', 'Total Savings')}
-                  </span>
-                </div>
-                <p className="text-2xl font-bold text-emerald-300">{fmtCurrency(tco.total_savings)}</p>
-                <p className="text-xs text-[var(--text-muted)] mt-1">
-                  {t('tco.overMonths', 'Over {{months}} months', { months: fmtNumber(tco.months_of_ownership) })}
-                </p>
-              </GlassPanel>
-            </StaggerItem>
-
-            <StaggerItem>
-              <GlassPanel className="p-5" glow="green" hover>
-                <div className="flex items-center gap-2 mb-3">
-                  <TrendingUp className="h-4 w-4 text-neon-green" />
-                  <span className="text-xs font-medium text-[var(--text-muted)] uppercase tracking-wider">
-                    {t('tco.monthlySavings', 'Monthly Savings')}
-                  </span>
-                </div>
-                <p className="text-2xl font-bold text-emerald-300">{fmtCurrency(tco.monthly_savings)}</p>
-                <p className="text-xs text-[var(--text-muted)] mt-1">
-                  {t('tco.plusMaintenance', '+ ~$50/mo maintenance savings')}
-                </p>
-              </GlassPanel>
-            </StaggerItem>
-          </StaggerContainer>
-
-          {/* Cumulative savings chart */}
-          <FadeIn>
-            {/* chart-a11y:no-table area chart of derived cumulative metric — value at any month is announced by the description */}
-            <ChartContainer
-              title={t('tco.cumulativeSavings', 'Cumulative Savings Over Time')}
-              ariaLabel={t('tco.cumulativeSavings.aria', 'Cumulative EV-vs-gas savings area chart over time')}
-              exportable
-              exportFilename="cumulative-savings"
-            >
-              {monthlyBreakdown.length > 0 ? (
-                <div className="h-64 sm:h-80">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={monthlyBreakdown}>
-                      <defs>
-                        <ChartGradient id="savingsGrad" color="#10b981" opacity={0.4} />
-                      </defs>
-                      {chartGrid}
-                      <XAxis dataKey="month" tick={axisTick} tickLine={false} axisLine={false} />
-                      <YAxis tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v: number) => formatCurrency(v, 0)} />
-                      <Tooltip content={<ChartTooltip />} />
-                      <Area
-                        type="monotone"
-                        dataKey="cumulative_savings"
-                        stroke="#10b981"
-                        fill="url(#savingsGrad)"
-                        strokeWidth={2}
-                        name={t('tco.cumulativeSavings', 'Cumulative Savings')}
-                        animationDuration={800}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              ) : (
-                <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('tco.noMonthlyData', 'No monthly data available yet')} />
-              )}
-            </ChartContainer>
-          </FadeIn>
-
-          {/* Cost per km comparison + Monthly EV vs Gas */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <FadeIn delay={0.1}>
-              {/* chart-a11y:no-table EV-vs-gas comparison; numeric values announced via the cards below the chart */}
-              <ChartContainer
-                title={t('tco.costPerKm', 'Cost per Kilometer')}
-                ariaLabel={t('tco.costPerKm.aria', 'Cost per kilometer bar chart comparing EV electricity to gas')}
-                exportable
-                exportFilename="cost-per-km"
-              >
-                <div className="h-56">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={[
-                      { name: t('tco.evElectric', 'EV (Electric)'), cost: tco.cost_per_km_ev, fill: '#00f0ff' },
-                      { name: t('tco.iceGas', 'ICE (Gas)'), cost: tco.cost_per_km_ice, fill: '#ef4444' },
-                    ]}>
-                      {chartGrid}
-                      <XAxis dataKey="name" tick={axisTick} tickLine={false} axisLine={false} />
-                      <YAxis tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v: number) => formatCurrency(v, 3)} />
-                      <Tooltip content={<ChartTooltip />} />
-                      <Bar dataKey="cost" name={t('tco.costKm', 'Cost/km')} radius={[6, 6, 0, 0]} animationDuration={800} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-                <div className="mt-4 grid grid-cols-2 gap-4 text-center">
-                  <div className="rounded-xl bg-neon-cyan/10 p-3 border border-neon-cyan/20">
-                    <p className="text-lg font-bold text-cyan-300"><Currency value={tco.cost_per_km_ev} precision={3} /></p>
-                    <p className="text-xs text-[var(--text-muted)]">{t('tco.perKmEv', 'per km (EV)')}</p>
-                  </div>
-                  <div className="rounded-xl bg-neon-red/10 p-3 border border-neon-red/20">
-                    <p className="text-lg font-bold text-rose-300"><Currency value={tco.cost_per_km_ice} precision={3} /></p>
-                    <p className="text-xs text-[var(--text-muted)]">{t('tco.perKmGas', 'per km (Gas)')}</p>
-                  </div>
-                </div>
-              </ChartContainer>
-            </FadeIn>
-
-            <FadeIn delay={0.2}>
-              {/* chart-a11y:no-table month-by-month rollup bar chart; SR users get aggregate via the savings breakdown panel */}
-              <ChartContainer
-                title={t('tco.monthlyEvVsGas', 'Monthly EV vs Gas Cost')}
-                ariaLabel={t('tco.monthlyEvVsGas.aria', 'Monthly EV vs gas cost comparison bar chart')}
-                exportable
-                exportFilename="monthly-ev-vs-gas"
-              >
-                {monthlyBreakdown.length > 0 ? (
-                  <div className="h-56">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={monthlyBreakdown}>
-                        {chartGrid}
-                        <XAxis dataKey="month" tick={axisTick} tickLine={false} axisLine={false} />
-                        <YAxis tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v: number) => formatCurrency(v, 0)} />
-                        <Tooltip content={<ChartTooltip />} />
-                        <Legend wrapperStyle={{ fontSize: 11 }} />
-                        <Bar dataKey="ev_cost" name={t('tco.evCost', 'EV Cost')} fill="#00f0ff" radius={[4, 4, 0, 0]} animationDuration={800} />
-                        <Bar dataKey="equiv_gas_cost" name={t('tco.gasEquiv', 'Gas Equiv.')} fill="#ef4444" radius={[4, 4, 0, 0]} animationDuration={800} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                ) : (
-                  <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('tco.noMonthlyData', 'No monthly data available yet')} />
-                )}
-              </ChartContainer>
-            </FadeIn>
-          </div>
-
-          {/* Breakdown summary */}
-          <FadeIn delay={0.3}>
-            <GlassPanel className="p-6">
-              <h3 className="text-base font-semibold text-[var(--text-primary)] mb-6 flex items-center gap-2">
-                <DollarSign className="h-4 w-4 text-neon-green" />
-                {t('tco.savingsBreakdown', 'Savings Breakdown')}
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] p-4">
-                  <p className="text-xs text-[var(--text-muted)] uppercase tracking-wider mb-2">
-                    {t('tco.fuelSavings', 'Fuel Savings')}
-                  </p>
-                  <p className="text-xl font-bold text-emerald-300">{fmtCurrency(tco.total_savings)}</p>
-                  <p className="text-xs text-[var(--text-muted)] mt-1">{t('tco.electricityVsGas', 'Electricity vs gasoline')}</p>
-                </div>
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] p-4">
-                  <p className="text-xs text-[var(--text-muted)] uppercase tracking-wider mb-2">
-                    {t('tco.maintenanceSavings', 'Maintenance Savings (Est.)')}
-                  </p>
-                  <p className="text-xl font-bold text-emerald-300">{fmtCurrency(tco.maintenance_savings_estimate)}</p>
-                  <p className="text-xs text-[var(--text-muted)] mt-1">{t('tco.noOilChanges', 'No oil changes, less brake wear')}</p>
-                </div>
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.06] p-4">
-                  <p className="text-xs text-[var(--text-muted)] uppercase tracking-wider mb-2">
-                    {t('tco.totalEstSavings', 'Total Estimated Savings')}
-                  </p>
-                  <p className="text-xl font-bold text-emerald-300">
-                    {fmtCurrency(tco.total_savings + tco.maintenance_savings_estimate)}
-                  </p>
-                  <p className="text-xs text-[var(--text-muted)] mt-1">
-                    {fmtInt(convertDistanceFromSI((tco.total_km ?? 0) * 1000, distanceUnit))} {distanceUnit} · {tco.first_date} → {tco.last_date}
-                  </p>
-                </div>
-              </div>
-            </GlassPanel>
-          </FadeIn>
-        </>
-      ) : !isLoading ? (
-        <GlassPanel className="p-8">
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-            icon={<DollarSign className="h-10 w-10 text-[var(--text-muted)]" />}
-            message={t('tco.noData', 'No data available. Start charging to see your cost analysis.')}
-          />
-        </GlassPanel>
-      ) : null}
-    </PageContainer>
+      <Section
+        id="tco-operating-evidence"
+        title={t('tco.modernization.evidence.title', 'Operating-cost evidence')}
+      >
+        <CardGrid
+          label={t('tco.kpis.aria', 'True cost KPI and evidence ledger')}
+          items={items}
+        />
+      </Section>
+    </PageLayout>
   );
 }

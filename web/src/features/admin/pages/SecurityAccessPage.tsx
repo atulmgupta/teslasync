@@ -1,28 +1,22 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useQuery } from '@tanstack/react-query';
-import { AlertTriangle, AlertCircle } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel } from '@/components/ui/GlassPanel';
-import { AlertBanner } from '@/components/feedback/AlertBanner';
-import { RangePicker, VehicleSelect } from '@/components/forms';
-import { FadeIn } from '@/components/motion/FadeIn';
-import { VehicleTwin } from '@/components/vehicles';
+import { PageLayout } from '@/components/layout';
+import { AlertBanner, DataStateNotice } from '@/components/feedback';
+
+import { FadeIn } from '@/components/motion';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useRangeState } from '@/hooks/useRangeState';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { useSecurityEvents } from '@/api/hooks/useAdmin';
-import { getErrorMessage } from '@/lib/errorMessage';
+import { useLatestSecurityEvent, useSecurityEvents } from '@/api/hooks/useAdmin';
 import { buildTwinStateFromAdmin } from '@/lib/vehicleState';
-import { request } from '@/api/client';
-import type { SecurityEvent } from '@/types/admin';
+import { deriveDataState } from '@/api/dataState';
 
 import {
-  doorClosed,
-  allWindowsClosed,
+  securityPosture,
   isSentryActive,
   computeSentryUptime,
   findLastLockChange,
@@ -32,15 +26,16 @@ import {
 } from '../components/security-access/helpers';
 
 import {
-  SummaryStatsRow,
+  DigitalTwinPanel,
   SecurityStatusCards,
   WindowStatusDetail,
   LiveVehicleState,
   SentryModeChart,
-  SecurityStatistics,
   EventHistoryTable,
   EventTimeline,
 } from '../components/security-access';
+import { SecurityOperationalBrief } from '../components/operationalbrief-r-z/SecurityOperationalBrief';
+import { SecurityStatisticsBrief } from '../components/operationalbrief-r-z/SecurityStatisticsBrief';
 
 /* ------------------------------------------------------------------ */
 /*  Component                                                          */
@@ -48,137 +43,244 @@ import {
 
 export default function SecurityAccessPage() {
   const { t } = useTranslation();
-  usePageTitle(t('admin.security.title', 'Security & Access'));
+  usePageTitle(t('admin.security.title', 'Security & access'));
 
   /* ---- Vehicle selection (persisted across pages) ---- */
   const { vehicleId } = useSelectedVehicle();
   const activeId = vehicleId != null ? String(vehicleId) : '';
 
-  /* Surface useVehicles errors via the same vehiclesError binding the
-     legacy code used so the AlertBanner below keeps reporting list-load
-     failures. React Query dedupes by queryKey so this is a free piggy-back. */
-  const { error: vehiclesError } = useVehicles();
+  /* Surface useVehicles errors so the top banner keeps reporting fleet
+     list-load failures. React Query dedupes by queryKey (free piggy-back). */
+  const vehiclesQuery = useVehicles();
 
   /* ---- Latest security state (polled) ---- */
-  const { data: latest, isLoading: loadingLatest, error: latestError } = useQuery({
-    queryKey: ['security-latest', activeId],
-    queryFn: () => request<SecurityEvent>(`/security/latest?vehicle_id=${activeId}`),
-    enabled: !!activeId,
-    refetchInterval: 5000,
+  const latestQuery = useLatestSecurityEvent(activeId);
+  const { data: latest, isLoading: loadingLatest, refetch: refetchLatest } = latestQuery;
+  const hasLatestReadings = latest != null && Object.entries(latest).some(
+    ([key, value]) => key !== 'id' && key !== 'createdAt' && value != null,
+  );
+  const latestState = deriveDataState(latestQuery, {
+    provenance: hasLatestReadings ? 'live' : 'unknown',
+    unavailable: !hasLatestReadings,
   });
+  const latestError = latestState.fatalError;
 
   /* ---- Security event history ---- */
-  const { data: rawHistory = [], isLoading: loadingHistory, error: historyError } = useSecurityEvents(activeId);
+  const { startInstant, endInstantExclusive, timezone } = useRangeState();
+  const historyQuery = useSecurityEvents(activeId, startInstant, endInstantExclusive);
+  const {
+    data: rawHistory = [],
+    isLoading: loadingHistory,
+    refetch: refetchHistory,
+  } = historyQuery;
+  const historyState = deriveDataState(historyQuery, { provenance: 'historical' });
+  const historyError = historyState.fatalError;
+  const dataSources = useMemo(
+    () => [
+      {
+        id: 'vehicle-registry',
+        label: t('dataSources.labels.vehicleRegistry', 'Vehicle registry'),
+        query: vehiclesQuery,
+      },
+      {
+        id: 'latest-security-state',
+        label: t('dataSources.labels.latestSecurityState', 'Latest security state'),
+        query: latestQuery,
+        enabled: activeId !== '',
+      },
+      {
+        id: 'security-history',
+        label: t('dataSources.labels.securityHistory', 'Security history'),
+        query: historyQuery,
+        enabled: activeId !== '',
+      },
+    ],
+    [activeId, historyQuery, latestQuery, t, vehiclesQuery],
+  );
 
-  /* ---- Range filter (client-side on history) ---- */
-  const { start, end, setRange } = useRangeState({
-    persistKey: 'security-access.range',
-    defaultPresetId: 'all',
-  });
+  /* ---- Guard historical rows against the exact workspace interval ---- */
   const history = useMemo(() => {
     if (!rawHistory.length) return rawHistory;
-    const startMs = new Date(`${start}T00:00:00`).getTime();
-    const endMs = new Date(`${end}T23:59:59.999`).getTime();
+    const startMs = new Date(startInstant).getTime();
+    const endMs = new Date(endInstantExclusive).getTime();
     return rawHistory.filter((e) => {
       if (!e.createdAt) return false;
-      const t = new Date(e.createdAt).getTime();
-      return t >= startMs && t <= endMs;
+      const ts = new Date(e.createdAt).getTime();
+      return ts >= startMs && ts < endMs;
     });
-  }, [rawHistory, start, end]);
-
-  const anyError = [vehiclesError, latestError, historyError].find(Boolean);
-  const isLoading = loadingLatest || loadingHistory;
+  }, [rawHistory, startInstant, endInstantExclusive]);
 
   /* ---- Computed stats ---- */
-  const isSecure = useMemo(() => {
-    if (!latest) return true;
-    return !!latest.locked && doorClosed(latest.doorState) && allWindowsClosed(latest);
-  }, [latest]);
+  const isSecure = useMemo(() => securityPosture(latest), [latest]);
 
   const sentryUptime = useMemo(() => computeSentryUptime(history), [history]);
   const lastLockChange = useMemo(() => findLastLockChange(history), [history]);
-  const sentryBuckets = useMemo(() => buildSentryBuckets(history), [history]);
+  const sentryBuckets = useMemo(() => buildSentryBuckets(history, timezone), [history, timezone]);
   const securityStats = useMemo(() => computeSecurityStats(history), [history]);
-  const twinState = useMemo(() => buildTwinStateFromAdmin(latest ? {
-    ...latest,
-    sentryMode: isSentryActive(latest.sentryMode),
-  } : null), [latest]);
+  const twinState = useMemo(
+    () => buildTwinStateFromAdmin(latest ? { ...latest, sentryMode: isSentryActive(latest.sentryMode) } : null),
+    [latest],
+  );
   const timelineEvents = useMemo(() => deriveTimeline(history), [history]);
 
+  const twinVehicleId = activeId ? Number(activeId) : undefined;
+  const summarySource = {
+    known: hasLatestReadings && historyState.hasData,
+    loading: loadingLatest && loadingHistory,
+    retained: [latestState, historyState].some(state => state.hasData && (state.isRefreshing || state.isRefreshBlocked || state.status === 'stale')),
+    failed: latestState.fatalError != null || historyState.fatalError != null,
+  };
+  const historyScope = t('admin.security.brief.historyScope', 'Returned security events for vehicle {{vehicle}}, {{start}} to {{end}} (exclusive); statistics describe event samples, not a complete time-weighted history.', {
+    vehicle: activeId || '—', start: startInstant, end: endInstantExclusive,
+  });
+
   /* ---------------------------------------------------------------- */
-  /*  Render                                                           */
+  /*  Render                                                          */
   /* ---------------------------------------------------------------- */
 
   return (
-    <PageContainer
-      title={t('admin.security.title', 'Security & Access')}
-      subtitle={t('admin.security.subtitle', 'Lock status, sentry mode, doors, and windows')}
-      loading={isLoading}
-      error={null}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start, end }}
-            onChange={setRange}
-            align="end"
-            triggerTestId="security-access-range"
-          />
-        </div>
-      }
+    <PageLayout
+      title={t('admin.security.title', 'Security & access')}
+      subtitle={t('admin.security.subtitle', 'Lock status, sentry mode, doors, and Windows')}
+      query={[vehiclesQuery, latestQuery, historyQuery]}
+      dataSources={dataSources}
     >
-      {anyError && (
-        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" />}>
-          {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
-        </AlertBanner>
-      )}
-
-      {/* Alert banner */}
-      {!isSecure && latest && (
+      {/* Contextual insecure-vehicle warning */}
+      {isSecure === false && latest && (
         <FadeIn>
-          <GlassPanel className="border-red-500/30 bg-red-500/5 mb-4">
-            <div className="flex items-center gap-3 px-4 py-3">
-              <AlertTriangle className="h-5 w-5 text-red-400 shrink-0" />
-              <p className="text-red-400 text-sm font-semibold">
-                {t(
-                  'admin.security.alert',
-                  '⚠ Vehicle may not be secure — check lock, door, and window status.',
-                )}
-              </p>
-            </div>
-          </GlassPanel>
+          <AlertBanner
+            variant="warning"
+            icon={<ShieldAlert className="h-5 w-5" aria-hidden="true" />}
+            title={t('admin.security.alertTitle', 'Vehicle may not be secure')}
+          >
+            {t('admin.security.alert', 'Check lock, door, and window status.')}
+          </AlertBanner>
         </FadeIn>
       )}
 
-      {/* Digital Twin */}
-      {latest && (
-        <FadeIn>
-          <GlassPanel className="p-4 mb-6 flex items-center justify-center">
-            <VehicleTwin
-              {...twinState}
-              size="sm"
-              interactive
-              vehicleId={activeId ? Number(activeId) : undefined}
+      {/* 1 — KPI band */}
+      <FadeIn>
+        <section aria-label={t('admin.security.section.summary', 'Summary metrics')}>
+          <SecurityOperationalBrief
+            isSecure={latest ? isSecure : null}
+            lastLockChange={lastLockChange}
+            sentryUptime={historyState.hasData ? sentryUptime : null}
+            totalEvents={historyState.hasData ? history.length : null}
+            latestLoading={loadingLatest}
+            historyLoading={loadingHistory}
+            source={summarySource}
+            start={startInstant} endExclusive={endInstantExclusive} vehicleId={activeId}
+          />
+        </section>
+      </FadeIn>
+
+      {/* 2 — Posture bento: digital twin (hero) + security status tiles */}
+      <FadeIn delay={0.1}>
+        <section
+          aria-label={t('admin.security.section.posture', 'Security posture')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          <DigitalTwinPanel
+            twinState={twinState}
+            vehicleId={twinVehicleId}
+            hasData={!!latest}
+            isLoading={loadingLatest}
+            error={latestError}
+            onRetry={refetchLatest}
+            className="xl:col-span-1"
+          />
+          <SecurityStatusCards
+            latest={latest}
+            isLoading={loadingLatest}
+            error={latestError}
+            onRetry={refetchLatest}
+            className="xl:col-span-2"
+          />
+        </section>
+      </FadeIn>
+
+      {/* 3 — Live state + window detail bento */}
+      <FadeIn delay={0.15}>
+        <section
+          aria-label={t('admin.security.section.live', 'Live vehicle state')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          <LiveVehicleState
+            latest={latest}
+            sourceState={latestState}
+            isLoading={loadingLatest}
+            error={latestError}
+            onRetry={refetchLatest}
+            className="xl:col-span-2"
+          />
+          <WindowStatusDetail
+            latest={latest}
+            isLoading={loadingLatest}
+            error={latestError}
+            onRetry={refetchLatest}
+            className="xl:col-span-1"
+          />
+        </section>
+      </FadeIn>
+
+      {/* 4 — Analytics bento: sentry chart (hero) + statistics */}
+      <FadeIn delay={0.2}>
+        <section
+          aria-label={t('admin.security.section.analytics', 'Security analytics')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          <SentryModeChart
+            sentryBuckets={sentryBuckets}
+            sourceState={historyState}
+            isLoading={loadingHistory}
+            error={historyError}
+            onRetry={refetchHistory}
+            className="xl:col-span-2"
+          />
+          <div className="xl:col-span-1">
+            {historyState.isRefreshBlocked && !historyState.hasData && (
+              <DataStateNotice state="partial" title={t('dataSources.status.paused', 'Refresh paused')} />
+            )}
+            <SecurityStatisticsBrief
+              securityStats={securityStats}
+              sentryUptime={sentryUptime}
+              isLoading={loadingHistory || historyState.status === 'initial'}
+              error={historyError}
+              onRetry={refetchHistory}
+              source={{
+                known: historyState.hasData,
+                loading: loadingHistory || historyState.status === 'initial',
+                retained: historyState.hasData && (historyState.isRefreshing || historyState.isRefreshBlocked || historyState.status === 'stale'),
+                failed: historyState.fatalError != null,
+              }}
+              scope={historyScope}
             />
-          </GlassPanel>
-        </FadeIn>
-      )}
+          </div>
+        </section>
+      </FadeIn>
 
-      <SummaryStatsRow
-        isSecure={isSecure}
-        lastLockChange={lastLockChange}
-        sentryUptime={sentryUptime}
-        totalEvents={history.length}
-        isLoading={loadingLatest}
-      />
-
-      <SecurityStatusCards latest={latest} isLoading={loadingLatest} />
-      <WindowStatusDetail latest={latest} />
-      <LiveVehicleState latest={latest} />
-      <SentryModeChart sentryBuckets={sentryBuckets} />
-      <SecurityStatistics securityStats={securityStats} sentryUptime={sentryUptime} isLoading={loadingHistory} />
-      <EventHistoryTable history={history} isLoading={loadingHistory} />
-      <EventTimeline timelineEvents={timelineEvents} />
-    </PageContainer>
+      {/* 5 — Detail band bento: event history + timeline */}
+      <FadeIn delay={0.25}>
+        <section
+          aria-label={t('admin.security.section.history', 'Security event history')}
+          className="grid grid-cols-1 gap-4 2xl:grid-cols-2"
+        >
+          <EventHistoryTable
+            history={history}
+            sourceState={historyState}
+            isLoading={loadingHistory}
+            error={historyError}
+            onRetry={refetchHistory}
+          />
+          <EventTimeline
+            timelineEvents={timelineEvents}
+            sourceState={historyState}
+            isLoading={loadingHistory}
+            error={historyError}
+            onRetry={refetchHistory}
+          />
+        </section>
+      </FadeIn>
+    </PageLayout>
   );
 }

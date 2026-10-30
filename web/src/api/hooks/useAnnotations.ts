@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { request } from '../client';
-import { useMutationToast } from './_toastHelpers';
+import { useDeferredMutationToast, useMutationToast } from './_toastHelpers';
 import { STALE_TIMES } from '@/lib/constants';
 import { invalidateAndBroadcast } from '@/lib/queryBroadcast';
 import type {
@@ -38,6 +38,7 @@ export interface AnnotationListParams {
   scope?: AnnotationScope;
   from?: string;
   to?: string;
+  enabled?: boolean;
 }
 
 export interface CreateAnnotationInput {
@@ -83,6 +84,7 @@ export function useChartAnnotations(params: AnnotationListParams = {}) {
     queryKey: annotationKeys.list(params),
     queryFn: ({ signal }) => request<ChartAnnotationRow[]>(`/annotations${buildQuery(params)}`, { signal }),
     staleTime: STALE_TIMES.SLOW,
+    enabled: params.enabled ?? true,
   });
 }
 
@@ -91,22 +93,28 @@ export function useChartAnnotations(params: AnnotationListParams = {}) {
  * `DataAnnotation` shape the existing `<AnnotationList>` and
  * `renderAnnotationLines()` consumers expect. The projected list is memoised
  * so chart consumers don't re-render every poll cycle.
+ *
+ * `isError` / `error` are passed through so a consumer that renders ONLY the
+ * annotation overlay (and never touches {@link useChartAnnotations} directly)
+ * can still surface a failed fetch instead of silently showing an empty list.
  */
 export function useChartAnnotationsAsData(params: AnnotationListParams = {}): {
   annotations: DataAnnotation[];
   isLoading: boolean;
+  isError: boolean;
+  error: Error | null;
 } {
-  const { data, isLoading } = useChartAnnotations(params);
+  const { data, isLoading, isError, error } = useChartAnnotations(params);
   const annotations = useMemo<DataAnnotation[]>(
-    () => (data ?? []).map(toDataAnnotation),
+    () => (Array.isArray(data) ? data : []).map(toDataAnnotation),
     [data],
   );
-  return { annotations, isLoading };
+  return { annotations, isLoading, isError, error };
 }
 
 export function useCreateAnnotation() {
   const qc = useQueryClient();
-  const { success, error } = useMutationToast();
+  const { success, error } = useDeferredMutationToast();
   return useMutation({
     mutationFn: (input: CreateAnnotationInput) =>
       request<ChartAnnotationRow>('/annotations', {
@@ -140,7 +148,7 @@ export function useUpdateAnnotation() {
 
 export function useDeleteAnnotation() {
   const qc = useQueryClient();
-  const { success, error } = useMutationToast();
+  const { success, error } = useDeferredMutationToast();
   return useMutation({
     mutationFn: (id: number) =>
       request<void>(`/annotations/${id}`, { method: 'DELETE' }),

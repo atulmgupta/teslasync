@@ -1,274 +1,148 @@
-import { useCallback, useMemo } from 'react';
+import { lazy, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { TFunction } from 'i18next';
-import { Link } from 'react-router-dom';
 import {
-  Heart, Battery, BatteryFull, Gauge, RefreshCcw, Clock,
-  Zap, ArrowRight, Lightbulb, AlertTriangle,
-  CheckCircle, Info, Target, Activity,
-  Thermometer, ThermometerSun, ThermometerSnowflake, Flame,
+  Heart, Gauge, Lightbulb, Info, Activity,
 } from 'lucide-react';
 
-import { PageContainer, Grid } from '@/components/layout';
-import { VehicleSelect } from '@/components/forms';
-import { GlassPanel, Badge, Button } from '@/components/ui';
+import { Grid, Stack, PageLayout } from '@/components/layout';
 import {
-  RadialGauge, ChartContainer, ChartTooltip, ChartGradient,
-  chartGrid, axisTickSm, CHART_COLORS, renderAnnotationLines,
-  AreaChart, Area, BarChart, Bar, ComposedChart, Line, ReferenceLine,
-  PieChart, Pie, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
-  AREA_DEFAULTS, TimeMarker,
-} from '@/components/charts';
-import { MetricCard, MetricBar, LiveIndicator } from '@/components/data-display';
-import { Skeleton, EmptyState, LiveStaleDataBanner, SectionErrorBoundary, StatGridSkeleton, ChartBlockSkeleton, PageHeaderSkeleton } from '@/components/feedback';
-import { FadeIn } from '@/components/motion';
-import { AIBatteryHealthForecastNarrative } from '@/components/ai/AIBatteryHealthForecastNarrative';
+  BatteryPanelGrid, HealthSummary,
+  HealthThermalPanel, HealthQuickLinksPanel, HealthUnavailableOutline,
+} from '../components/modernization';
+import { BatteryEvidenceBrief } from '../components/operationalbrief-all/BatteryEvidenceBrief';
 
-import { useBatteryHealthAnalytics, useBatteryDegradation } from '@/api/hooks/useEnergy';
-import { useChargingSessionsPaginated } from '@/api/hooks/useCharging';
+import {
+  GlassPanel, Badge,
+  SectionTitle, PanelTitle, Text, MetricValue, MetricLabel, Caption, Subhead, Icon, GlossaryTerm,
+} from '@/components/ui';
+import { gaugeTone, severityTokens, typography, type GaugeTone, type Severity } from '@/lib/tokens';
+import { LinearGauge } from '@/components/charts';
+import {
+  FreshnessDotAuto,
+  DataProvenanceBadge,
+  MetricBar,
+  OperationalBrief,
+  type OperationalTone,
+} from '@/components/data-display';
+import { EmptyState, LiveStaleDataBanner, SectionErrorBoundary, ChartBlockSkeleton, QueryError, StaleRefreshWarning } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
+import { AIBatteryHealthForecastNarrative } from '@/components/ai';
+
+import { useBatteryHealthAnalytics } from '@/api/hooks/useEnergy';
 import { useChargingTelemetryLatest } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { convertDistanceFromSI, convertTempFromSI, convertEnergyFromSI } from '@/lib/unitConversion';
+import { convertDistanceFromSI, convertTempFromSI } from '@/lib/unitConversion';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useAlertContext } from '@/hooks/useAlertContext';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import { useDataState } from '@/hooks/useDataState';
 import { NoVehicleSelected } from '@/features/onboarding/components/NoVehicleSelected';
 import { cn } from '@/lib/cn';
-import { COLOR, STATUS_COLORS } from '@/lib/colors';
-import { fmtNumber, fmtPercent, fmtInt } from '@/lib/numberFormat';
-import { formatDateShort } from '@/lib/dateFormat';
-import type { BatteryHealthAnalytics } from '@/types/energy';
-import type { ChargingSession } from '@/api/types';
 
-/* ── Helpers ──────────────────────────────────────────────────────── */
+import type { OperationalNarrative } from '@/types/operationalNarrative';
+import DeferredBatterySection from '../components/battery-health/DeferredBatterySection';
+import {
+  buildInsights,
+  buildRecommendations,
+  healthLabel,
+  healthVariant,
+  hasHealthMeasurement,
+  isProjectionTrustworthy,
+} from '../components/battery-health/helpers';
+import { BATTERY_PANEL_CLASS, BATTERY_PANEL_HEADER_CLASS } from '../components/battery-health/layout';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
-interface InsightItem {
-  icon: React.ReactNode;
-  title: string;
-  description: string;
-  status: 'good' | 'warning' | 'critical';
-}
+export {
+  buildInsights,
+  buildRecommendations,
+  computeEnergyBreakdown,
+  degradationColor,
+  gaugeColor,
+  healthLabel,
+  healthVariant,
+} from '../components/battery-health/helpers';
 
-const insightPanelClass = {
-  good: 'border-neon-green/20 bg-neon-green/5',
-  warning: 'border-neon-amber/20 bg-neon-amber/5',
-  critical: 'border-neon-red/20 bg-neon-red/5',
-} as const;
+const BatteryTrendCharts = lazy(
+  () => import('../components/battery-health/BatteryTrendCharts'),
+);
+const BatteryChargingCharts = lazy(
+  () => import('../components/battery-health/BatteryChargingCharts'),
+);
 
-const insightIconClass = {
-  good: 'text-emerald-300',
-  warning: 'text-amber-300',
-  critical: 'text-rose-300',
-} as const;
+/**
+ * Insight status → canonical severity.
+ *
+ * Severity stays on the source identity and bounded icon cue, not the entire
+ * card surface. Routine advice does not compete with the primary assessment.
+ */
+const insightSeverity: Record<'good' | 'warning' | 'critical', Severity> = {
+  good: 'success',
+  warning: 'warn',
+  critical: 'critical',
+};
 
-function gaugeColor(score: number): string {
-  if (score >= 90) return CHART_COLORS[1];
-  if (score >= 70) return CHART_COLORS[3];
-  return CHART_COLORS[5];
-}
-
-function healthVariant(score: number): 'success' | 'warning' | 'danger' {
+/**
+ * Health score → semantic gauge tone.
+ *
+ * Mirrors the bands `gaugeColor()` uses, but expressed as meaning rather than
+ * as a palette index so the gauge stays consistent with every other status bar
+ * in the app.
+ */
+export function healthTone(score: number): GaugeTone {
   if (score >= 90) return 'success';
   if (score >= 70) return 'warning';
   return 'danger';
 }
 
-function healthLabel(score: number, t: (k: string, fb: string) => string): string {
-  if (score >= 90) return t('battery.health.excellent', 'Excellent');
-  if (score >= 70) return t('battery.health.good', 'Good');
-  return t('battery.health.degraded', 'Degraded');
-}
-
-function degradationColor(pct: number): string {
-  if (pct <= 5) return '#10b981';
-  if (pct <= 15) return '#f59e0b';
-  return '#ef4444';
-}
-
-function buildInsights(
-  health: BatteryHealthAnalytics,
-  sessions: ChargingSession[] | null,
-  t: TFunction,
-): InsightItem[] {
-  const items: InsightItem[] = [];
-
-  if (health.current_soh >= 90) {
-    items.push({
-      icon: <CheckCircle className="h-4 w-4" />,
-      title: t('battery.insight.excellentTitle', 'Excellent Health'),
-      description: t('battery.insight.excellentDesc', { soh: fmtNumber(health.current_soh, 0), defaultValue: 'Battery health is {{soh}}/100 — performing above average.' }),
-      status: 'good',
-    });
-  } else if (health.current_soh >= 70) {
-    items.push({
-      icon: <Info className="h-4 w-4" />,
-      title: t('battery.insight.goodTitle', 'Good Health'),
-      description: t('battery.insight.goodDesc', { soh: fmtNumber(health.current_soh, 0), defaultValue: 'Battery health is {{soh}}/100 — normal degradation for age.' }),
-      status: 'warning',
-    });
-  } else {
-    items.push({
-      icon: <AlertTriangle className="h-4 w-4" />,
-      title: t('battery.insight.concernTitle', 'Health Concern'),
-      description: t('battery.insight.concernDesc', { soh: fmtNumber(health.current_soh, 0), defaultValue: 'Battery health dropped to {{soh}}/100 — consider service check.' }),
-      status: 'critical',
-    });
-  }
-
-  if (health.fast_charge_pct > 50) {
-    items.push({
-      icon: <AlertTriangle className="h-4 w-4" />,
-      title: t('battery.insight.highFastChargeTitle', 'High Fast-Charge Usage'),
-      description: t('battery.insight.highFastChargeDesc', { pct: fmtPercent(health.fast_charge_pct), defaultValue: '{{pct}} of sessions are fast-charging. Mix in slow charging for longevity.' }),
-      status: 'warning',
-    });
-  } else {
-    items.push({
-      icon: <CheckCircle className="h-4 w-4" />,
-      title: t('battery.insight.goodHabitsTitle', 'Good Charging Habits'),
-      description: t('battery.insight.goodHabitsDesc', 'Most charges are slow/AC — ideal for battery longevity.'),
-      status: 'good',
-    });
-  }
-
-  if (sessions) {
-    const deepDischarges = sessions.filter((s) => s.start_soc_pct < 10).length;
-    if (deepDischarges > 3) {
-      items.push({
-        icon: <AlertTriangle className="h-4 w-4" />,
-        title: t('battery.insight.deepDischargeTitle', 'Deep Discharges Detected'),
-        description: t('battery.insight.deepDischargeDesc', { count: deepDischarges, defaultValue: '{{count}} recent sessions started below 10%. Avoid deep discharges when possible.' }),
-        status: 'warning',
-      });
-    }
-
-    const superchargerCount = sessions.filter((s) =>
-      s.charger_type?.toLowerCase().includes('tesla'),
-    ).length;
-    if (superchargerCount > sessions.length * 0.6) {
-      items.push({
-        icon: <Info className="h-4 w-4" />,
-        title: t('battery.insight.highSuperchargerTitle', 'High Supercharger Usage'),
-        description: t('battery.insight.highSuperchargerDesc', { count: superchargerCount, defaultValue: '{{count}} Supercharger sessions. Occasional slow charging helps battery health.' }),
-        status: 'warning',
-      });
-    }
-  }
-
-  if (health.degradation_rate_yr < 3) {
-    items.push({
-      icon: <Target className="h-4 w-4" />,
-      title: t('battery.insight.lowDegTitle', 'Low Degradation Rate'),
-      description: t('battery.insight.lowDegDesc', { rate: fmtNumber(health.degradation_rate_yr, 1), defaultValue: '{{rate}}% per year — well below industry average of 3–5%.' }),
-      status: 'good',
-    });
-  }
-
-  return items;
-}
-
-function buildRecommendations(
-  health: BatteryHealthAnalytics,
-  t: (k: string, fb: string) => string,
-): string[] {
-  const tips: string[] = [];
-  if (health.fast_charge_pct > 30)
-    tips.push(t('battery.tip.reduceFast', 'Reduce fast charging frequency to slow degradation.'));
-  if (health.full_charge_pct > 40)
-    tips.push(t('battery.tip.avoid100', 'Avoid charging to 100% regularly — keep the limit at 80–90%.'));
-  if (health.avg_depth_of_discharge > 70)
-    tips.push(t('battery.tip.avoidDeep', 'Try to avoid deep discharges below 20%.'));
-  if (health.degradation_rate_yr > 3)
-    tips.push(t('battery.tip.aboveAvg', 'Your degradation rate is above average — review charging habits.'));
-  if (tips.length === 0)
-    tips.push(t('battery.tip.great', 'Your battery health looks great — keep up the good habits!'));
-  return tips;
-}
-
-const QUICK_LINKS: { to: string; labelKey: string; fallback: string }[] = [
-  { to: '/battery-cells', labelKey: 'battery.links.cells', fallback: 'Battery Cells' },
-  { to: '/battery-degradation', labelKey: 'battery.links.degradation', fallback: 'Degradation' },
-  { to: '/energy-flow', labelKey: 'battery.links.energyFlow', fallback: 'Energy Flow' },
-  { to: '/projected-range', labelKey: 'battery.links.projectedRange', fallback: 'Projected Range' },
-  { to: '/vampire-drain', labelKey: 'battery.links.vampireDrain', fallback: 'Vampire Drain' },
-  { to: '/sleep-efficiency', labelKey: 'battery.links.sleepEfficiency', fallback: 'Sleep Efficiency' },
-];
-
-/* ── Loading skeleton ────────────────────────────────────────────── */
-
-/**
- * Mirrors the BatteryHealthPage layout while data loads:
- * page header → 6 hero metric cards → degradation prediction chart →
- * insights panel → recommendations panel → charging habits chart →
- * quick-links row.
- */
-function BatteryHealthSkeleton() {
-  return (
-    <div className="space-y-6" data-testid="battery-health-skeleton">
-      <PageHeaderSkeleton />
-      <StatGridSkeleton cards={6} className="md:grid-cols-3 lg:grid-cols-6" />
-      <ChartBlockSkeleton height={360} />
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Skeleton className="h-56 rounded-xl" />
-        <Skeleton className="h-56 rounded-xl" />
-      </div>
-      <ChartBlockSkeleton height={300} />
-      <StatGridSkeleton cards={6} className="md:grid-cols-3 lg:grid-cols-6" />
-    </div>
-  );
+/** Degradation rate → semantic gauge tone (≤5 %/yr good, ≤15 %/yr watch). */
+export function degradationTone(pct: number): GaugeTone {
+  if (pct <= 5) return 'success';
+  if (pct <= 15) return 'warning';
+  return 'danger';
 }
 
 /* ── Page ─────────────────────────────────────────────────────────── */
 
 export default function BatteryHealthPage() {
+  const { fmtNumber, fmtPercent, fmtInt, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation();
   usePageTitle(t('battery.title', 'Battery Health'));
-  const { unitPrefs } = useUnits();
+  const { unitPrefs, formatEnergy } = useUnits();
   const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
 
   const tempUnit = unitPrefs.temperature;
-  // Backend analytics `range_km` is genuinely km (derived SI from
-  // signal_log via `internal/api/battery_degradation_handler.go`). To convert
-  // safely, route km → metres then through `convertDistanceFromSI`. Mixing
-  // the legacy helper with km input caused incorrect range display.
-
-  const fromKm = useCallback(
-    (km: number): number => convertDistanceFromSI(km * 1000, unitPrefs.distance),
+  const fromMeters = useCallback(
+    (meters: number): number => convertDistanceFromSI(meters, unitPrefs.distance),
     [unitPrefs.distance],
   );
 
   /* ── Vehicle selector: header picker is the source of truth ─ */
-  // Alert drillthrough URLs (?vehicle_id=…&t=…) flow into the global store
-  // via useSelectedVehicle; useAlertContext is still consulted for the
-  // timestamp & signal name used by the chart marker below.
-  const alertCtx = useAlertContext();
   const { vehicleId } = useSelectedVehicle();
   const vehicleIdStr = vehicleId != null ? String(vehicleId) : null;
 
-  // The alert timestamp used for the chart marker, formatted to match the
-  // chart's `dataKey="label"` (formatDateShort). Recharts ReferenceLine matches
-  // string x-values exactly, so we format the alert moment the same way.
-  const alertMarkerLabel = useMemo(
-    () => (alertCtx.timestamp ? formatDateShort(alertCtx.timestamp) : null),
-    [alertCtx.timestamp],
-  );
-
   /* ── Data fetching ─────────────────────────────────────────────── */
-  const { data: health, isLoading: healthLoading, error: healthError } =
-    useBatteryHealthAnalytics(vehicleIdStr);
-  const { data: degradation } = useBatteryDegradation(vehicleIdStr);
-  const { data: sessions } = useChargingSessionsPaginated(vehicleId, { limit: 100 });
-  const { data: chargingLive } = useChargingTelemetryLatest(vehicleId ?? 0);
+  const healthQuery = useBatteryHealthAnalytics(vehicleIdStr);
+  const { data: health, isLoading: healthLoading } = healthQuery;
+  const healthDataState = useDataState(healthQuery, { provenance: 'inferred' });
+  const chargingLiveQuery = useChargingTelemetryLatest(vehicleId ?? 0);
+  const { data: chargingLive } = chargingLiveQuery;
+  const chargingLiveState = useDataState(chargingLiveQuery, {
+    provenance: 'live',
+    unavailable: chargingLiveQuery.isSuccess && chargingLive === null,
+  });
+  const fullChargeMeasured = chargingLive?.bms_fullcharge_complete != null;
 
   /* ── Derived: insights & recommendations ───────────────────────── */
   const insights = useMemo(
-    () => (health ? buildInsights(health, sessions ?? null, t) : []),
-    [health, sessions, t],
+    () => (health ? buildInsights(health, health.charging_analysis, t) : []),
+    [health, t, displayPrecision, displayLocale],
   );
   const recommendations = useMemo(
     () => (health ? buildRecommendations(health, t) : []),
     [health, t],
   );
+  const healthMeasured = health != null && hasHealthMeasurement(health);
+  const healthValue = healthMeasured ? fmtPercent(health!.current_soh) : '—';
+  const healthUnavailable = t('battery.health.missingMeasurement', 'Capacity measurements are not available yet; battery health cannot be assessed.');
 
   /* ── Derived: degradation projection sanity ────────────────────────
    * Backend regression on a short history window can produce absurd
@@ -276,109 +150,10 @@ export default function BatteryHealthPage() {
    * those as "not enough data" so we don't surface misleading "0 years
    * to 80 %" or a predicted line collapsing to the X-axis.
    */
-  const projectionTrustworthy = useMemo(() => {
-    const pred = degradation?.prediction;
-    if (!pred?.has_enough_data) return false;
-    const slope = Math.abs(pred.slope_per_year ?? 0);
-    if (!Number.isFinite(slope) || slope > 50) return false;
-    const yrs = pred.years_to_80_pct;
-    if (yrs == null || !Number.isFinite(yrs) || yrs <= 0) return false;
-    return true;
-  }, [degradation]);
-
-  /* ── Derived: prediction chart ─────────────────────────────────── */
-  const predictionChartData = useMemo(() => {
-    const hist = (health?.history ?? []).map((h) => ({
-      label: formatDateShort(h.date),
-      actual: h.soh_pct,
-      predicted: undefined as number | undefined,
-    }));
-    const proj = projectionTrustworthy
-      ? (degradation?.prediction?.projection_points ?? []).map((p) => ({
-          label: p.month.slice(0, 7),
-          actual: undefined as number | undefined,
-          predicted: p.health,
-        }))
-      : [];
-    // Overlap last actual point into prediction for continuity
-    if (hist.length > 0 && proj.length > 0) {
-      proj[0] = { ...proj[0], actual: hist[hist.length - 1].actual };
-    }
-    return [...hist, ...proj];
-  }, [health, degradation, projectionTrustworthy]);
-
-  /* ── Derived: range trend ──────────────────────────────────────── */
-  const rangeTrend = useMemo(() => {
-    const points = (health?.history ?? []).map((h) => ({
-      label: formatDateShort(h.date),
-      range: Math.round(fromKm(h.range_km)),
-    }));
-    // Backend may emit history rows with range_km=0 when no derivation
-    // path is available — render empty state instead of a flat-zero chart.
-    if (points.length === 0 || points.every((p) => p.range <= 0)) return [];
-    return points;
-  }, [health, fromKm]);
-
-  /* ── Derived: charge level distribution ────────────────────────── */
-  const chargeLevelDist = useMemo(() => {
-    const items = sessions ?? [];
-    if (items.length === 0) return [];
-    const buckets = Array.from({ length: 10 }, (_, i) => ({
-      range: `${i * 10}–${i * 10 + 10}%`,
-      startCount: 0,
-      endCount: 0,
-    }));
-    items.forEach((s) => {
-      const si = Math.min(Math.floor(s.start_soc_pct / 10), 9);
-      buckets[si].startCount++;
-      if (s.end_soc_pct != null) {
-        const ei = Math.min(Math.floor(s.end_soc_pct / 10), 9);
-        buckets[ei].endCount++;
-      }
-    });
-    return buckets;
-  }, [sessions]);
-
-  /* ── Derived: charging habits from sessions ────────────────────── */
-  const chargingHabits = useMemo(() => {
-    const items = sessions ?? [];
-    if (items.length === 0) return null;
-    const startLevels = items.map((s) => s.start_soc_pct);
-    const endLevels = items.filter((s) => s.end_soc_pct != null).map((s) => s.end_soc_pct!);
-    const avgStart = startLevels.length > 0 ? startLevels.reduce((a, b) => a + b, 0) / startLevels.length : 0;
-    const avgEnd = endLevels.length > 0 ? endLevels.reduce((a, b) => a + b, 0) / endLevels.length : 80;
-    const superchargerCount = items.filter((s) => s.charger_type?.toLowerCase().includes('tesla')).length;
-    const dcFastCount = items.filter((s) => s.charger_type && !s.charger_type.toLowerCase().includes('tesla')).length;
-    return { avgStart, avgEnd, superchargerCount, dcFastCount, total: items.length };
-  }, [sessions]);
-
-  /* ── Derived: AC/DC breakdown ──────────────────────────────────── */
-  const energyBreakdown = useMemo(() => {
-    const items = sessions ?? [];
-    if (items.length === 0) return null;
-    let acEnergy = 0, dcEnergy = 0, acCount = 0, dcCount = 0;
-    items.forEach((s) => {
-      const isDC =
-        (s.charger_type != null && s.charger_type.length > 0) ||
-        (s.peak_power_w != null && s.peak_power_w > 20_000);
-      const energy = convertEnergyFromSI(s.total_energy_added_wh ?? 0, 'kWh');
-      if (isDC) { dcEnergy += energy; dcCount++; }
-      else { acEnergy += energy; acCount++; }
-    });
-    return {
-      pieData: [
-        { name: 'AC', value: +(fmtNumber(acEnergy, 1)), fill: '#10b981' },
-        { name: 'DC', value: +(fmtNumber(dcEnergy, 1)), fill: '#f59e0b' },
-      ],
-      acCount,
-      dcCount,
-      totalEnergy: acEnergy + dcEnergy,
-      totalSessions: items.length,
-    };
-  }, [sessions]);
+  const projectionTrustworthy = isProjectionTrustworthy(health?.prediction);
 
   const yearsTo80 = projectionTrustworthy
-    ? fmtNumber(degradation!.prediction!.years_to_80_pct, 1)
+    ? fmtNumber(health!.prediction.years_to_80_pct)
     : '—';
 
   /* ── No vehicle: defensive guard ─────────────────────────────── */
@@ -386,644 +161,736 @@ export default function BatteryHealthPage() {
     return <NoVehicleSelected pageTitle={t('battery.title', 'Battery Health')} />;
   }
 
-  /* ── Loading ───────────────────────────────────────────────────── */
-  if (healthLoading) {
-    return <BatteryHealthSkeleton />;
-  }
+  const thermalPanel = (
+    <HealthThermalPanel
+      state={chargingLiveState}
+      loading={chargingLiveQuery.isLoading}
+      retry={() => { void chargingLiveQuery.refetch(); }}
+      formatNumber={fmtNumber}
+      toTemperatureDisplay={toTemperatureDisplay}
+      tempUnit={tempUnit}
+    />
+  );
+  const chargingSummaryEvidence = (
+    <div
+      className="mt-3 flex min-w-0 flex-wrap items-center gap-2"
+      data-testid="battery-full-charge-source"
+      data-refresh-blocked={chargingLiveState.isRefreshBlocked || undefined}
+    >
+      <Caption>{t('battery.metric.fullChargeComplete', 'Full Charge Complete')}</Caption>
+      <Badge variant={chargingLiveState.status === 'stale' ? 'warning' : 'neutral'}>
+        {chargingLiveState.status === 'initial'
+          ? t('battery.brief.loading', 'Loading source evidence')
+          : !fullChargeMeasured
+            ? t('battery.brief.unavailable', 'Source readings unavailable')
+            : chargingLiveState.status === 'stale'
+              ? t('battery.brief.retained', 'Retained source evidence')
+              : t('battery.brief.available', 'Available source readings')}
+      </Badge>
+      <DataProvenanceBadge
+        provenance={fullChargeMeasured ? 'cached' : 'unknown'}
+        status={!fullChargeMeasured && chargingLiveState.status === 'ok' ? 'unavailable' : chargingLiveState.status}
+        updatedAt={chargingLiveState.updatedAt}
+      />
+    </div>
+  );
 
   /* ── Empty / error ─────────────────────────────────────────────── */
   if (!health) {
     return (
-      <PageContainer
+      <PageLayout
         title={t('battery.title', 'Battery Health')}
         subtitle={t('battery.subtitle', 'Degradation tracking, prediction, charging habits & longevity insights')}
-        error={healthError as Error | null}
+        busy={healthLoading}
       >
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Battery className="h-10 w-10" />}
-          message={t('battery.empty', 'No battery health data available yet.')}
+        <Stack gap={6} className="min-w-0 w-full">
+        <LiveStaleDataBanner />
+        <FadeIn>
+          <AIBatteryHealthForecastNarrative vehicleId={vehicleId} />
+        </FadeIn>
+        {healthDataState.fatalError && <QueryError error={healthDataState.fatalError} onRetry={() => { void healthQuery.refetch(); }} />}
+        {!healthLoading && !healthDataState.fatalError && <Text variant="bodySm">{t('battery.empty', 'No battery health data available yet.')}</Text>}
+        <HealthUnavailableOutline
+          loading={healthLoading}
+          thermal={thermalPanel}
+          links={<HealthQuickLinksPanel />}
+          summary={<><HealthSummary
+            chargingLive={chargingLive}
+            healthMeasured={false}
+            healthValue="—"
+            capacityMeasured={false}
+            originalCapacityMeasured={false}
+            formatEnergy={formatEnergy}
+            formatNumber={fmtNumber}
+          />{chargingSummaryEvidence}</>}
         />
-      </PageContainer>
+        </Stack>
+      </PageLayout>
     );
   }
 
+  const capacityMeasured = Number.isFinite(health.estimated_capacity_wh) && health.estimated_capacity_wh > 0;
+  const originalCapacityMeasured = Number.isFinite(health.original_capacity_wh) && health.original_capacity_wh > 0;
+  const capacityNowPct = capacityMeasured && originalCapacityMeasured
+    ? Math.max(0, Math.min(100, (health.estimated_capacity_wh / health.original_capacity_wh) * 100))
+    : 0;
+
+  // Backend may omit the history array entirely; guard every render-time
+  // access so the "New vs Now" range cells degrade to a placeholder instead
+  // of throwing on `.length` / `[0]`.
+  const history = health.history ?? [];
+  const rangeChange = history.length >= 2
+    && Number.isFinite(history[0].range_m)
+    && Number.isFinite(history[history.length - 1].range_m)
+    ? history[history.length - 1].range_m - history[0].range_m
+    : null;
+  const capacityChange = capacityMeasured && originalCapacityMeasured
+    ? health.estimated_capacity_wh - health.original_capacity_wh
+    : null;
+  const rangeSnapshotCount = history.filter(
+    (point) => Number.isFinite(point.range_m) && point.range_m > 0,
+  ).length;
+  const rangeConfidence =
+    projectionTrustworthy && rangeSnapshotCount >= 3
+      ? 'high'
+      : rangeSnapshotCount >= 2
+        ? 'developing'
+        : 'limited';
+  const rangeConfidenceLabel =
+    rangeConfidence === 'high'
+      ? t('operations.battery.rangeConfidenceHigh', 'High')
+      : rangeConfidence === 'developing'
+        ? t('operations.battery.rangeConfidenceDeveloping', 'Developing')
+        : t('operations.battery.rangeConfidenceLimited', 'Limited');
+  const rangeConfidenceDetail =
+    rangeConfidence === 'high'
+      ? t('operations.battery.rangeConfidenceHighDetail', {
+          count: rangeSnapshotCount,
+          years: yearsTo80,
+          defaultValue:
+            '{{count}} historical range samples support a stable {{years}}-year threshold forecast.',
+        })
+      : rangeConfidence === 'developing'
+        ? t('operations.battery.rangeConfidenceDevelopingDetail', {
+            count: rangeSnapshotCount,
+            defaultValue:
+              '{{count}} historical range samples are available; more history will tighten the forecast.',
+          })
+        : t('operations.battery.rangeConfidenceLimitedDetail', {
+            count: rangeSnapshotCount,
+            defaultValue:
+              'Only {{count}} usable range samples are available; treat projections as directional.',
+          });
+  const chargingStressTone: OperationalTone =
+    health.stress_level === 'Low'
+      ? 'success'
+      : health.stress_level === 'Medium'
+        ? 'warning'
+        : 'danger';
+  const chargingStressLabel =
+    health.stress_level === 'Low'
+      ? t('operations.battery.chargingStressLow', 'Low')
+      : health.stress_level === 'Medium'
+        ? t('operations.battery.chargingStressMedium', 'Medium')
+        : t('operations.battery.chargingStressHigh', 'High');
+  const thermalExposureTone: OperationalTone =
+    health.temp_exposure_score == null
+      ? 'neutral'
+      : health.temp_exposure_score <= 25
+        ? 'success'
+        : health.temp_exposure_score <= 50
+          ? 'warning'
+          : 'danger';
+  const healthOperationalTone: OperationalTone =
+    !healthMeasured
+      ? 'neutral'
+      : health.current_soh >= 90
+      ? 'success'
+      : health.current_soh >= 70
+        ? 'warning'
+        : 'danger';
+  const healthAttention = insights.slice(0, 4).map((item, index) => ({
+    key: `battery-insight-${index}`,
+    title: t('operations.battery.signalTitle', 'Signal: {{title}}', {
+      title: item.title,
+    }),
+    description: item.description,
+    tone: item.status === 'good'
+      ? 'success' as const
+      : item.status === 'warning'
+        ? 'warning' as const
+        : 'danger' as const,
+  }));
+  const narrativeEvidence: OperationalNarrative['evidence'] = history
+    .slice(-5)
+    .reverse()
+    .map((snapshot) => ({
+      id: `battery-health-${snapshot.date}`,
+      summary: t(
+        'operations.battery.narrative.snapshotSummary',
+        '{{date}}: {{health}} state of health with {{capacity}} estimated usable capacity.',
+        {
+          date: snapshot.date,
+          health: fmtPercent(snapshot.soh_pct),
+          capacity: formatEnergy(snapshot.capacity_wh),
+        },
+      ),
+      observedAt: snapshot.date,
+      provenance: {
+        source: t('operations.battery.narrative.historySource', 'Battery health history'),
+        recordId: snapshot.date,
+        method: t(
+          'operations.battery.narrative.snapshotMethod',
+          'Direct capacity and range snapshot retained by battery analytics.',
+        ),
+      },
+    }));
+  const narrative: OperationalNarrative = {
+    whatChanged: !healthMeasured ? healthUnavailable : t(
+      'operations.battery.narrative.whatChanged',
+      'Modeled pack health is {{health}}, with {{rate}} annualized degradation across the available history.',
+      {
+        health: fmtPercent(health.current_soh),
+        rate: `${fmtNumber(health.degradation_rate_pct_per_year)}%`,
+      },
+    ),
+    whyItMatters:
+      !healthMeasured ? healthUnavailable : healthAttention[0]?.description
+      ?? t(
+        'operations.battery.narrative.healthyImpact',
+        'Stable capacity preserves usable range and reduces near-term service uncertainty.',
+      ),
+    confidence: {
+      label:
+        rangeConfidence === 'high'
+          ? 'high'
+          : rangeConfidence === 'developing'
+            ? 'medium'
+            : 'low',
+      score: null,
+      basis: [
+        t(
+          'operations.battery.narrative.snapshotBasis',
+          '{{count}} retained battery-health snapshots support this assessment.',
+          { count: history.length },
+        ),
+        projectionTrustworthy
+          ? t(
+              'operations.battery.narrative.projectionBasis',
+              'The degradation projection passed the page stability bounds.',
+            )
+          : t(
+              'operations.battery.narrative.projectionLimitedBasis',
+              'The projection is withheld because the available trend did not pass stability bounds.',
+            ),
+      ],
+    },
+    likelyCause: null,
+    recommendedResponse:
+      !healthMeasured
+        ? t('battery.tip.needMeasurements', 'Keep monitoring as capacity measurements arrive; battery health cannot be assessed yet.')
+        : health.current_soh < 70
+        ? t(
+            'operations.battery.narrative.serviceResponse',
+            'Arrange an independent battery-health review and preserve the supporting snapshots.',
+          )
+        : chargingStressTone === 'danger'
+          ? t(
+              'operations.battery.narrative.chargingResponse',
+              'Review repeated fast charging and deep discharge exposure before the pattern continues.',
+            )
+          : t(
+              'operations.battery.narrative.monitorResponse',
+              'Continue monitoring capacity, thermal exposure, and charging stress as new snapshots arrive.',
+            ),
+    limitations: [
+      t(
+        'operations.battery.narrative.causeLimitation',
+        'Capacity history can identify a trend but does not diagnose the physical cause of degradation.',
+      ),
+      ...(health.temp_exposure_score == null
+        ? [
+            t(
+              'operations.battery.narrative.temperatureLimitation',
+              'Temperature history is insufficient to score thermal exposure.',
+            ),
+          ]
+        : []),
+      ...(!projectionTrustworthy
+        ? [
+            t(
+              'operations.battery.narrative.projectionLimitation',
+              'Time-to-threshold projections remain directional until a stable trend is available.',
+            ),
+          ]
+        : []),
+      t(
+        'operations.battery.narrative.evidenceLimit',
+        'Supporting evidence is limited to the five most recent retained snapshots.',
+      ),
+    ],
+    evidence: narrativeEvidence,
+    provenance: [
+      {
+        source: t('operations.battery.analyticsSource', 'Battery analytics'),
+        method: t(
+          'operations.battery.narrative.analyticsMethod',
+          'Models state of health and degradation from retained battery snapshots.',
+        ),
+      },
+      {
+        source: t('operations.battery.narrative.chargingSource', 'Charging history'),
+        method: t(
+          'operations.battery.narrative.chargingMethod',
+          'Measures fast-charge, depth-of-discharge, and cycle exposure from recorded sessions.',
+        ),
+      },
+      // The standalone provenance prop is superseded by this narrative: the
+      // BMS source must live here or it never reaches the drawer.
+      {
+        source: t('operations.battery.narrative.bmsSource', 'BMS telemetry'),
+        method: t(
+          'operations.battery.narrative.bmsMethod',
+          'Latest available BMS telemetry.',
+        ),
+      },
+    ],
+  };
+
   /* ── Main render ───────────────────────────────────────────────── */
   return (
-    <PageContainer
+    <PageLayout
       title={t('battery.title', 'Battery Health')}
       subtitle={t('battery.subtitle', 'Degradation tracking, prediction, charging habits & longevity insights')}
-      actions={
-        <span className="flex items-center gap-3">
-          <VehicleSelect />
-          <LiveIndicator variant="compact" />
-        </span>
-      }
     >
+      <Stack gap={6} className="min-w-0 w-full" data-testid="battery-health-sections">
       <LiveStaleDataBanner />
+      <StaleRefreshWarning state={healthDataState} label={t('battery.title', 'Battery Health')} />
+
+      <OperationalBrief
+        compact
+        testId="battery-operational-brief"
+        eyebrow={t('operations.battery.eyebrow', 'Battery posture')}
+        title={t('operations.battery.title', 'Long-term pack health remains measurable and actionable')}
+        description={t(
+          'operations.battery.description',
+          'Health, degradation, range confidence, charging stress, thermal impact, and cycle exposure are summarized before the deeper evidence.',
+        )}
+        statusLabel={
+          !healthMeasured
+            ? t('battery.health.unavailable', 'Not measured')
+            : health.current_soh >= 90
+            ? t('operations.battery.statusHealthy', 'Healthy')
+            : health.current_soh >= 70
+              ? t('operations.battery.statusMonitor', 'Monitor')
+              : t('operations.battery.statusService', 'Service review')
+        }
+        statusTone={healthOperationalTone}
+        narrative={narrative}
+        metricColumns={3}
+        freshness={
+          <div className="flex flex-wrap items-center gap-2">
+            <DataProvenanceBadge
+              provenance={healthDataState.provenance}
+              status={healthDataState.status}
+              updatedAt={healthDataState.updatedAt}
+            />
+            <FreshnessDotAuto
+              query={healthQuery}
+              source={t('operations.battery.analyticsSource', 'Battery analytics')}
+            />
+          </div>
+        }
+        scope={
+          <Badge variant="neutral" size="sm">
+            {t('operations.scope.lifetime', 'Lifetime model')}
+          </Badge>
+        }
+        metrics={[
+          {
+            key: 'health',
+            rawValue: healthMeasured ? health.current_soh : null,
+            valueState: healthMeasured ? 'value' : 'missing',
+            label: t('operations.battery.packScore', 'Pack score'),
+            value: healthValue,
+            detail: t(
+              'operations.battery.healthDetail',
+              'Current modeled health relative to the original usable pack.',
+            ),
+            tone: healthOperationalTone,
+          },
+          {
+            key: 'degradation',
+            rawValue: healthMeasured ? health.degradation_rate_pct_per_year : null,
+            valueState: healthMeasured && Number.isFinite(health.degradation_rate_pct_per_year) ? 'value' : 'missing',
+            label: t('operations.battery.degradationPace', 'Degradation pace'),
+            value: healthMeasured ? `${fmtNumber(health.degradation_rate_pct_per_year)}%/${t('battery.yr', 'yr')}` : '—',
+            detail: t(
+              'operations.battery.degradationDetail',
+              'Annualized capacity change inferred from available history.',
+            ),
+            tone: !healthMeasured ? 'neutral' : health.degradation_rate_pct_per_year <= 5 ? 'success' : 'warning',
+          },
+          {
+            key: 'range-confidence',
+            rawValue: rangeConfidenceLabel,
+            valueState: 'value',
+            label: t('operations.battery.rangeConfidence', 'Range confidence'),
+            value: rangeConfidenceLabel,
+            detail: rangeConfidenceDetail,
+            tone:
+              rangeConfidence === 'high'
+                ? 'success'
+                : rangeConfidence === 'developing'
+                  ? 'info'
+                  : 'warning',
+          },
+          {
+            key: 'charging-stress',
+            rawValue: chargingStressLabel,
+            valueState: 'value',
+            label: t('operations.battery.chargingStress', 'Charging stress'),
+            value: chargingStressLabel,
+            detail: t('operations.battery.chargingStressDetail', {
+              fast: fmtPercent(health.fast_charge_pct),
+              depth: fmtPercent(health.avg_depth_of_discharge_pct),
+              defaultValue:
+                '{{fast}} fast-charge sessions; {{depth}} average depth of discharge.',
+            }),
+            tone: chargingStressTone,
+          },
+          {
+            key: 'thermal-impact',
+            rawValue: health.temp_exposure_score,
+            valueState: health.temp_exposure_score == null ? 'missing' : 'value',
+            label: t('operations.battery.thermalImpact', 'Thermal impact'),
+            value:
+              health.temp_exposure_score == null
+                ? '—'
+                : `${fmtInt(health.temp_exposure_score)} / 100`,
+            detail:
+              health.temp_exposure_score == null
+                ? t(
+                    'operations.battery.thermalImpactUnavailable',
+                    'More temperature history is required to estimate thermal exposure.',
+                  )
+                : t(
+                    'operations.battery.thermalImpactDetail',
+                    'Lower exposure is better; sustained high temperatures increase pack wear.',
+                  ),
+            tone: thermalExposureTone,
+          },
+          {
+            key: 'cycles',
+            rawValue: health.total_cycles,
+            valueState: Number.isFinite(health.total_cycles) ? 'value' : 'missing',
+            label: t('operations.battery.cycleExposure', 'Cycle exposure'),
+            value: fmtNumber(health.total_cycles),
+            detail: t(
+              'operations.battery.cyclesDetail',
+              'Equivalent full cycles accumulated across charging activity.',
+            ),
+            tone: 'neutral',
+          },
+        ]}
+        attention={healthAttention}
+        provenance={t(
+          'operations.battery.provenance',
+          'Calculated from battery-health snapshots, charging history, and the latest available BMS telemetry.',
+        )}
+      />
+
       {/* AI battery-health forecast narrator. Hidden when ai_mode='off' or
           the per-feature toggle is off; baseline chart remains. */}
       <FadeIn>
         <AIBatteryHealthForecastNarrative vehicleId={vehicleId ?? undefined} />
       </FadeIn>
-      {/* ── 1. Health Score Hero ──────────────────────────────────── */}
-      <SectionErrorBoundary name="battery:health-hero" fallbackTitle={t('battery.section.heroFailed', 'Health score panel failed to load')}>
-        <FadeIn>
-          <GlassPanel className="p-4 sm:p-6 lg:p-8">
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4 sm:gap-6 items-center">
-            <div className="col-span-2 sm:col-span-1 flex flex-col items-center">
-              <RadialGauge
-                value={health.current_soh}
-                max={100}
-                label={t('battery.gauge.health', 'Health Score')}
-                unit="/100"
-                size={130}
-                color={gaugeColor(health.current_soh)}
-              />
-              <Badge variant={healthVariant(health.current_soh)} className="mt-2">
-                {healthLabel(health.current_soh, t)}
-              </Badge>
-            </div>
-            <RadialGauge
-              value={
-                health.original_capacity > 0
-                  ? Math.max(
-                      0,
-                      Math.min(100, (health.estimated_capacity / health.original_capacity) * 100),
-                    )
-                  : 0
-              }
-              max={100}
-              label={t('battery.gauge.capacity', 'Capacity')}
-              unit="%"
-              color="#00f0ff"
-            />
-            <RadialGauge
-              value={health.degradation_rate_yr}
-              max={10}
-              label={t('battery.gauge.degradation', 'Degradation')}
-              unit="%/yr"
-              color={degradationColor(health.degradation_rate_yr)}
-            />
-            <RadialGauge
-              value={health.total_cycles}
-              max={1500}
-              label={t('battery.gauge.cycles', 'Cycles')}
-              unit=""
-              color="#a855f7"
-            />
-            <div className="flex flex-col items-center text-center">
-              <p className="text-3xl font-bold text-[var(--text-primary)]">{yearsTo80}</p>
-              <p className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider mt-1">
-                {t('battery.yearsTo80', 'Years to 80%')}
-              </p>
-              <p className="text-[10px] text-[var(--text-muted)]">
-                {t('battery.warrantyNote', 'warranty threshold')}
-              </p>
-            </div>
-          </div>
-        </GlassPanel>
-      </FadeIn>
-      </SectionErrorBoundary>
 
-      {/* ── 2. Metric Bars ───────────────────────────────────────── */}
-      <SectionErrorBoundary name="battery:metric-bars" fallbackTitle={t('battery.section.metricBarsFailed', 'Metric bars failed to load')}>
-        <FadeIn delay={0.05}>
-          <GlassPanel className="p-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
-            <div>
-              <MetricBar
-                label={t('battery.bar.capacity', 'Current Capacity')}
-                value={Math.round(health.estimated_capacity / health.original_capacity * 100)}
-                max={100}
-                color="#00f0ff"
-              />
-              <p className="text-[10px] text-[var(--text-muted)] mt-1">
-                {fmtNumber(health.estimated_capacity, 1)} / {fmtNumber(health.original_capacity, 1)} kWh
-              </p>
-            </div>
-            <div>
-              <MetricBar
-                label={t('battery.bar.degradation', 'Degradation')}
-                value={health.degradation_rate_yr}
-                max={10}
-                color={degradationColor(health.degradation_rate_yr)}
-              />
-              <p className="text-[10px] text-[var(--text-muted)] mt-1">
-                {fmtNumber(health.degradation_rate_yr, 2)}% {t('battery.perYear', 'per year')}
-              </p>
-            </div>
-            <div>
-              <MetricBar
-                label={t('battery.bar.cycles', 'Charge Cycles')}
-                value={health.total_cycles}
-                max={1500}
-                color="#a855f7"
-              />
-              <p className="text-[10px] text-[var(--text-muted)] mt-1">
-                {t('battery.warrantyLimit', 'Tesla warranty: 1,500 cycles / 70%')}
-              </p>
-            </div>
-          </div>
-        </GlassPanel>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 3. Summary Metric Cards ──────────────────────────────── */}
+      {/* ── 1. KPI band — summary metrics ─────────────────────────── */}
       <SectionErrorBoundary name="battery:summary-cards" fallbackTitle={t('battery.section.summaryCardsFailed', 'Summary metrics failed to load')}>
-        <FadeIn delay={0.1}>
-          <Grid cols={{ default: 2, lg: 3 }} gap={4}>
-          <MetricCard
-            label={t('battery.metric.soh', 'State of Health')}
-            value={fmtPercent(health.current_soh)}
-            icon={<Heart className="h-5 w-5" />}
-            color="cyan"
-          />
-          <MetricCard
-            label={t('battery.metric.currentCap', 'Current Capacity')}
-            value={`${fmtNumber(health.estimated_capacity, 1)} kWh`}
-            icon={<Battery className="h-5 w-5" />}
-            color="green"
-          />
-          <MetricCard
-            label={t('battery.metric.originalCap', 'Original Capacity')}
-            value={`${fmtNumber(health.original_capacity, 1)} kWh`}
-            icon={<BatteryFull className="h-5 w-5" />}
-            color="blue"
-          />
-          <MetricCard
-            label={t('battery.metric.degradation', 'Degradation Rate')}
-            value={`${fmtNumber(health.degradation_rate_yr, 2)}%/${t('battery.yr', 'yr')}`}
-            icon={<Gauge className="h-5 w-5" />}
-            color="amber"
-          />
-          <MetricCard
-            label={t('battery.metric.cycles', 'Total Cycles')}
-            value={fmtNumber(health.total_cycles, 0)}
-            icon={<RefreshCcw className="h-5 w-5" />}
-            color="purple"
-          />
-          <MetricCard
-            label={t('battery.metric.age', 'Battery Age')}
-            value={
-              health.battery_age_months > 0
-                ? `${health.battery_age_months} ${t('battery.months', 'months')}`
-                : '—'
-            }
-            icon={<Clock className="h-5 w-5" />}
-            color="red"
-          />
-          <MetricCard
-            label={t('battery.metric.fullChargeComplete', 'Full Charge Complete')}
-            value={
-              chargingLive?.bms_fullcharge_complete == null
-                ? '—'
-                : chargingLive.bms_fullcharge_complete
-                  ? t('common.yes', 'Yes')
-                  : t('common.no', 'No')
-            }
-            icon={<CheckCircle className="h-5 w-5" />}
-            color={chargingLive?.bms_fullcharge_complete ? 'green' : 'cyan'}
-          />
-        </Grid>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 3b. Thermal Monitoring ───────────────────────────────── */}
-      <SectionErrorBoundary name="battery:thermal" fallbackTitle={t('battery.section.thermalFailed', 'Thermal monitoring failed to load')}>
-        <FadeIn delay={0.12}>
-          <GlassPanel className="p-6">
-          <div className="flex items-center gap-2 mb-4">
-            <Thermometer className="h-4 w-4 text-neon-amber" />
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-              {t('battery.thermal.title', 'Thermal Monitoring')}
-            </h3>
-          </div>
-          <Grid cols={{ default: 2, lg: 4 }} gap={4}>
-            <MetricCard
-              label={t('battery.thermal.moduleTempMax', 'Module Temp (Max)')}
-              value={
-                chargingLive?.module_temp_max != null
-                  ? `${fmtNumber(toTemperatureDisplay(chargingLive.module_temp_max), 1)} ${tempUnit}`
-                  : '—'
-              }
-              subtitle={
-                chargingLive?.num_module_temp_max != null
-                  ? t('battery.thermal.moduleNumber', 'Module #{{n}}', {
-                      n: chargingLive.num_module_temp_max,
-                    })
-                  : undefined
-              }
-              icon={<ThermometerSun className="h-5 w-5" />}
-              color="amber"
-            />
-            <MetricCard
-              label={t('battery.thermal.moduleTempMin', 'Module Temp (Min)')}
-              value={
-                chargingLive?.module_temp_min != null
-                  ? `${fmtNumber(toTemperatureDisplay(chargingLive.module_temp_min), 1)} ${tempUnit}`
-                  : '—'
-              }
-              subtitle={
-                chargingLive?.num_module_temp_min != null
-                  ? t('battery.thermal.moduleNumber', 'Module #{{n}}', {
-                      n: chargingLive.num_module_temp_min,
-                    })
-                  : undefined
-              }
-              icon={<ThermometerSnowflake className="h-5 w-5" />}
-              color="cyan"
-            />
-            <MetricCard
-              label={t('battery.thermal.heater', 'Battery Heater')}
-              value={
-                chargingLive?.battery_heater_on == null
-                  ? '—'
-                  : chargingLive.battery_heater_on
-                    ? t('common.on', 'On')
-                    : t('common.off', 'Off')
-              }
-              icon={<Flame className="h-5 w-5" />}
-              color={chargingLive?.battery_heater_on ? 'red' : 'green'}
-            />
-            <MetricCard
-              label={t('battery.thermal.tempSpread', 'Temperature Spread')}
-              value={
-                chargingLive?.module_temp_max != null && chargingLive?.module_temp_min != null
-                  ? `${fmtNumber(
-                      toTemperatureDisplay(chargingLive.module_temp_max) -
-                        toTemperatureDisplay(chargingLive.module_temp_min),
-                      1,
-                    )} ${tempUnit}`
-                  : '—'
-              }
-              icon={<Activity className="h-5 w-5" />}
-              color="purple"
-            />
-          </Grid>
-        </GlassPanel>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 4. Smart Insights ────────────────────────────────────── */}
-      <SectionErrorBoundary name="battery:insights" fallbackTitle={t('battery.section.insightsFailed', 'Smart insights failed to load')}>
-        <FadeIn delay={0.15}>
-          <div className="space-y-2">
-          <h3 className="section-title flex items-center gap-2">
-            <Heart className="h-4 w-4 text-neon-red" />
-            {t('battery.insights.title', 'Smart Insights')}
-          </h3>
-          {insights.length > 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {insights.map((ins, i) => (
-                <GlassPanel
-                  key={i}
-                  className={cn('border p-4 transition-all duration-normal', insightPanelClass[ins.status])}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className={cn('mt-0.5', insightIconClass[ins.status])}>{ins.icon}</div>
-                    <div>
-                      <p className="text-sm font-medium text-[var(--text-primary)]">{ins.title}</p>
-                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{ins.description}</p>
-                    </div>
-                  </div>
-                </GlassPanel>
-              ))}
-            </div>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Info className="h-8 w-8" />}
-              message={t('battery.insights.empty', 'Not enough data for insights yet')}
-              className="py-6"
-            />
-          )}
-        </div>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 5. Capacity Trend & Prediction ───────────────────────── */}
-      <FadeIn delay={0.2}>
-        {/* chart-a11y:no-table composed actual+predicted percentage trend; SR users get capacity numbers via the metric cards above */}
-        <ChartContainer
-          title={t('battery.chart.capacityTrend', 'Capacity Trend & Prediction')}
-          subtitle={t('battery.chart.dashedProjected', 'Dashed = projected')}
-          ariaLabel={t('battery.chart.capacityTrend.aria', 'Battery capacity trend with dashed projection line over time')}
-          exportable
-          exportFilename="capacity-trend"
-        >
-          {predictionChartData.length > 0 ? (
-            <div className="h-48 sm:h-72">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={predictionChartData}>
-                  <defs>
-                    <ChartGradient id="healthGrad" color={COLOR.CYAN} opacity={0.15} />
-                  </defs>
-                  {chartGrid}
-                  <XAxis dataKey="label" tick={axisTickSm} tickLine={false} axisLine={false} />
-                  <YAxis domain={[60, 100]} tick={axisTickSm} tickLine={false} axisLine={false} unit="%" />
-                  <Tooltip content={<ChartTooltip />} />
-                  <ReferenceLine y={70} stroke={STATUS_COLORS.critical} strokeDasharray="8 4" />
-                  <ReferenceLine y={80} stroke={STATUS_COLORS.warning} strokeDasharray="4 4" />
-                  <TimeMarker x={alertMarkerLabel} severity={alertCtx.signal ? 'critical' : undefined} />
-                  <Area {...AREA_DEFAULTS} dataKey="actual" name={t('battery.chart.actual', 'Actual %')} stroke="transparent" fill="url(#healthGrad)" />
-                  <Line {...AREA_DEFAULTS} dataKey="actual" name={t('battery.chart.actual', 'Actual %')} stroke={COLOR.CYAN} dot={{ fill: COLOR.CYAN, r: 2 }} connectNulls={false} />
-                  <Line {...AREA_DEFAULTS} dataKey="predicted" name={t('battery.chart.predicted', 'Predicted %')} stroke={COLOR.CYAN} strokeDasharray="6 4" opacity={0.5} />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Activity className="h-8 w-8" />}
-              message={t('battery.chart.noTrend', 'Not enough snapshots for trend analysis')}
-              className="py-8"
-            />
-          )}
-        </ChartContainer>
-      </FadeIn>
-
-      {/* ── 6. Range Trend ───────────────────────────────────────── */}
-      <FadeIn delay={0.25}>
-        {/* chart-a11y:no-table per-snapshot range area chart; latest range surfaced in the summary card above */}
-        <ChartContainer
-          title={t('battery.chart.rangeTrend', 'Estimated Range Over Time')}
-          ariaLabel={t('battery.chart.rangeTrend.aria', 'Estimated battery range over time area chart')}
-          exportable
-          exportFilename="range-trend"
-          annotations={{ vehicleId, scope: 'battery', chartId: 'battery-health-range-trend' }}
-        >
-          {({ annotations: chartAnnotations }) =>
-            rangeTrend.length > 0 ? (
-              <div className="h-44 sm:h-60">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={rangeTrend}>
-                    <defs>
-                      <ChartGradient id="rangeGrad" color={COLOR.GOOD} opacity={0.3} />
-                    </defs>
-                    {chartGrid}
-                    <XAxis dataKey="label" tick={axisTickSm} tickLine={false} axisLine={false} />
-                    <YAxis tick={axisTickSm} tickLine={false} axisLine={false} />
-                    <Tooltip content={<ChartTooltip />} />
-                    <TimeMarker x={alertMarkerLabel} severity={alertCtx.signal ? 'critical' : undefined} />
-                    {renderAnnotationLines(chartAnnotations, (ts) => ts)}
-                    <Area
-                      {...AREA_DEFAULTS}
-                      dataKey="range"
-                      name={`${t('battery.chart.range', 'Range')} (${unitPrefs.distance})`}
-                      stroke={COLOR.GOOD}
-                      fill="url(#rangeGrad)"
-                    />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Activity className="h-8 w-8" />}
-                message={t('battery.chart.noRange', 'No range data yet')}
-                className="py-8"
-              />
-            )
-          }
-        </ChartContainer>
-      </FadeIn>
-
-      {/* ── 7. Charge Level Distribution ─────────────────────────── */}
-      <SectionErrorBoundary name="battery:charge-level-dist" fallbackTitle={t('battery.section.chargeDistFailed', 'Charge level distribution failed to load')}>
-        <FadeIn delay={0.3}>
-          <GlassPanel className="p-6">
-          <h3 className="section-title mb-4 flex items-center gap-2">
-            <Zap className="h-4 w-4 text-neon-amber" />
-            {t('battery.chart.chargeDist', 'Charge Level Distribution')}
-            <span className="text-xs text-[var(--text-muted)] font-normal ml-2">
-              {t('battery.chart.chargeDistSub', 'Recent 100 sessions')}
-            </span>
-          </h3>
-          {chargeLevelDist.length > 0 ? (
-            <>
-              <div className="h-40 sm:h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chargeLevelDist}>
-                    {chartGrid}
-                    <XAxis dataKey="range" tick={axisTickSm} tickLine={false} axisLine={false} />
-                    <YAxis tick={axisTickSm} tickLine={false} axisLine={false} />
-                    <Tooltip content={<ChartTooltip />} />
-                    <Bar dataKey="startCount" name={t('battery.chart.chargeStarted', 'Charge Started')} fill="#ef4444" fillOpacity={0.5} radius={[3, 3, 0, 0]} />
-                    <Bar dataKey="endCount" name={t('battery.chart.chargeEnded', 'Charge Ended')} fill="#10b981" fillOpacity={0.5} radius={[3, 3, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-              {chargingHabits && (
-                <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="text-center">
-                    <p className="text-lg font-bold text-[var(--text-primary)]">{fmtPercent(chargingHabits.avgStart)}</p>
-                    <p className="text-[10px] text-[var(--text-muted)]">{t('battery.habit.avgStart', 'Avg Start Level')}</p>
-                  </div>
-                  <div className="text-center">
-                    <p className="text-lg font-bold text-emerald-300">{fmtPercent(chargingHabits.avgEnd)}</p>
-                    <p className="text-[10px] text-[var(--text-muted)]">{t('battery.habit.avgEnd', 'Avg End Level')}</p>
-                  </div>
-                  <div className="text-center">
-                    <p className="text-lg font-bold text-amber-300">{chargingHabits.superchargerCount}</p>
-                    <p className="text-[10px] text-[var(--text-muted)]">{t('battery.habit.supercharger', 'Supercharger Sessions')}</p>
-                  </div>
-                  <div className="text-center">
-                    <p className="text-lg font-bold text-cyan-300">
-                      {chargingHabits.total - chargingHabits.superchargerCount - chargingHabits.dcFastCount}
-                    </p>
-                    <p className="text-[10px] text-[var(--text-muted)]">{t('battery.habit.home', 'Home Charges')}</p>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Zap className="h-8 w-8" />}
-              message={t('battery.chart.noSessions', 'No charging session data yet')}
-              className="py-8"
-            />
-          )}
-        </GlassPanel>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 8. Capacity & Range: New vs Now ──────────────────────── */}
-      <SectionErrorBoundary name="battery:capacity-range" fallbackTitle={t('battery.section.capacityRangeFailed', 'Capacity & range comparison failed to load')}>
-        <FadeIn delay={0.35}>
-          <GlassPanel className="p-6">
-          <h3 className="section-title mb-6 flex items-center gap-2">
-            <Activity className="h-4 w-4 text-neon-cyan" />
-            {t('battery.newVsNow.title', 'Capacity & Range: New vs Now')}
-          </h3>
-          <Grid cols={{ default: 2, md: 4 }} gap={4}>
-            <GlassPanel className="p-4 text-center">
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('battery.newVsNow.capNew', 'Capacity When New')}
-              </p>
-              <p className="text-2xl font-bold text-[var(--text-primary)]">
-                {fmtNumber(health.original_capacity, 1)}
-                <span className="text-sm text-[var(--text-muted)]"> kWh</span>
-              </p>
-            </GlassPanel>
-            <GlassPanel className="p-4 text-center">
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('battery.newVsNow.capNow', 'Capacity Now')}
-              </p>
-              <p className="text-2xl font-bold text-cyan-300">
-                {fmtNumber(health.estimated_capacity, 1)}
-                <span className="text-sm text-[var(--text-muted)]"> kWh</span>
-              </p>
-              <p className="text-[10px] text-rose-300 mt-1">
-                -{fmtNumber(health.original_capacity - health.estimated_capacity, 1)} kWh
-              </p>
-            </GlassPanel>
-            <GlassPanel className="p-4 text-center">
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('battery.newVsNow.rangeNew', 'Range When New')}
-              </p>
-              <p className="text-2xl font-bold text-[var(--text-primary)]">
-                {health.history.length > 0
-                  ? fmtInt(fromKm(health.history[0].range_km))
-                  : '—'}
-                <span className="text-sm text-[var(--text-muted)]"> {unitPrefs.distance}</span>
-              </p>
-            </GlassPanel>
-            <GlassPanel className="p-4 text-center">
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('battery.newVsNow.rangeNow', 'Range Now')}
-              </p>
-              <p className="text-2xl font-bold text-emerald-300">
-                {health.history.length > 0
-                  ? fmtInt(fromKm(health.history[health.history.length - 1].range_km))
-                  : '—'}
-                <span className="text-sm text-[var(--text-muted)]"> {unitPrefs.distance}</span>
-              </p>
-              {health.history.length >= 2 && (
-                <p className="text-[10px] text-rose-300 mt-1">
-                  -{fmtInt(fromKm(
-                    health.history[0].range_km - health.history[health.history.length - 1].range_km,
-                  ))} {unitPrefs.distance} {t('battery.newVsNow.lost', 'lost')}
-                </p>
-              )}
-            </GlassPanel>
-          </Grid>
-        </GlassPanel>
-      </FadeIn>
-      </SectionErrorBoundary>
-
-      {/* ── 9. AC/DC Energy Breakdown ────────────────────────────── */}
-      <SectionErrorBoundary name="battery:acdc-breakdown" fallbackTitle={t('battery.section.acdcFailed', 'AC/DC energy breakdown failed to load')}>
-        <FadeIn delay={0.4}>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* chart-a11y:no-table pie chart of aggregate AC vs DC energy share; raw counts surfaced in the Charging Statistics panel beside it */}
-          <ChartContainer
-            title={t('battery.chart.acdc', 'AC / DC Energy Breakdown')}
-            ariaLabel={t('battery.chart.acdc.aria', 'AC versus DC energy share pie chart')}
-            exportable
-            exportFilename="energy-breakdown"
+        <FadeIn>
+          {/* HELP-03. These four words drive most of the misreadings on this
+              page: SoH looks like a fault code, degradation looks like a
+              defect, rated range looks like a measurement, and SOC looks like
+              a fuel gauge. Defining them where they are used — rather than
+              only in the Help glossary — is the whole point of the inline
+              affordance. Each `<GlossaryTerm>` self-gates on the user's
+              contextual-help preference and degrades to plain text. */}
+          <Text as="p" variant="caption"
+            className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1"
+            data-testid="battery-glossary-strip"
           >
-            {energyBreakdown ? (
-              <div className="h-52">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={energyBreakdown.pieData}
-                      dataKey="value"
-                      nameKey="name"
-                      cx="50%"
-                      cy="50%"
-                      outerRadius={80}
-                      innerRadius={40}
-                      strokeWidth={2}
-                      stroke="rgba(0,0,0,0.3)"
-                    >
-                      {energyBreakdown.pieData.map((entry) => (
-                        <Cell key={entry.name} fill={entry.fill} />
-                      ))}
-                    </Pie>
-                    <Legend />
-                    <Tooltip content={<ChartTooltip />} />
-                  </PieChart>
-                </ResponsiveContainer>
-              </div>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Zap className="h-8 w-8" />}
-                message={t('battery.chart.noBreakdown', 'No charging data for breakdown')}
-                className="py-8"
-              />
-            )}
-          </ChartContainer>
+            <span>{t('battery.glossary.lead', 'Terms on this page:')}</span>
+            <GlossaryTerm term="state_of_health" />
+            <GlossaryTerm term="degradation" />
+            <GlossaryTerm term="soc" />
+            <GlossaryTerm term="rated_range" />
+          </Text>
+          <HealthSummary
+            health={health}
+            chargingLive={chargingLive}
+            healthMeasured={healthMeasured}
+            healthValue={healthValue}
+            capacityMeasured={capacityMeasured}
+            originalCapacityMeasured={originalCapacityMeasured}
+            formatEnergy={formatEnergy}
+            formatNumber={fmtNumber}
+            retained={healthDataState.status === 'stale'}
+          />
+          {chargingSummaryEvidence}
+        </FadeIn>
+      </SectionErrorBoundary>
 
-          <GlassPanel className="p-6">
-            <h3 className="section-title mb-6 flex items-center gap-2">
-              <Gauge className="h-4 w-4 text-neon-purple" />
-              {t('battery.stats.title', 'Charging Statistics')}
-            </h3>
-            {energyBreakdown ? (
-              <div className="space-y-3">
-                {[
-                  { label: t('battery.stats.totalSessions', 'Total Sessions'), value: String(energyBreakdown.totalSessions) },
-                  { label: t('battery.stats.acSessions', 'AC Sessions'), value: String(energyBreakdown.acCount) },
-                  { label: t('battery.stats.dcSessions', 'DC / Supercharger'), value: String(energyBreakdown.dcCount) },
-                  { label: t('battery.stats.totalEnergy', 'Total Energy Added'), value: `${fmtNumber(energyBreakdown.totalEnergy, 1)} kWh` },
-                  { label: t('battery.stats.cycles', 'Charge Cycles'), value: String(health.total_cycles) },
-                ].map((row) => (
-                  <div key={row.label} className="flex justify-between items-center py-2 border-b border-[var(--border-subtle)]">
-                    <span className="text-xs text-[var(--text-secondary)]">{row.label}</span>
-                    <span className="text-sm font-semibold text-[var(--text-primary)]">{row.value}</span>
-                  </div>
-                ))}
+      {/* ── 2. Hero: health gauges + capacity/wear bars ───────────── */}
+      <FadeIn delay={0.05} className="min-w-0 w-full">
+        <BatteryPanelGrid
+          label={t('battery.section.overview', 'Health score and capacity')}
+          ids={['battery-health-hero', 'battery-metric-bars']}
+          sizes={['half', 'third']}
+        >
+          <SectionErrorBoundary name="battery:health-hero" fallbackTitle={t('battery.section.heroFailed', 'Health score panel failed to load')}>
+            <GlassPanel className={BATTERY_PANEL_CLASS}>
+              <PanelTitle className={BATTERY_PANEL_HEADER_CLASS}>
+                <Icon icon={Heart} className={typography.color.muted} />
+                {t('battery.hero.title', 'Health Overview')}
+              </PanelTitle>
+              <div className="grid min-w-0 grid-cols-2 items-center gap-4 sm:grid-cols-3 2xl:grid-cols-5">
+                <div className="col-span-2 flex flex-col items-center sm:col-span-1">
+                  {healthMeasured ? <LinearGauge
+                    value={health.current_soh}
+                    max={100}
+                    label={t('battery.gauge.health', 'Health Score')}
+                    unit="/100"
+                    hideScale
+                    size={130}
+                    tone={healthTone(health.current_soh)}
+                  /> : <Text variant="bodySm" className="text-center">{healthUnavailable}</Text>}
+                  <Badge variant={healthMeasured ? healthVariant(health.current_soh) : 'neutral'} className="mt-2">
+                    {healthMeasured ? healthLabel(health.current_soh, t) : t('battery.health.unavailable', 'Not measured')}
+                  </Badge>
+                </div>
+                {capacityMeasured && originalCapacityMeasured ? <LinearGauge
+                  value={capacityNowPct}
+                  max={100}
+                  label={t('battery.gauge.capacity', 'Capacity')}
+                  unit="%"
+                  tone="info"
+                /> : <Text variant="bodySm">{t('battery.gauge.capacity', 'Capacity')}: —</Text>}
+                {healthMeasured ? <LinearGauge
+                  value={health.degradation_rate_pct_per_year}
+                  max={10}
+                  label={t('battery.gauge.degradation', 'Degradation')}
+                  unit="%/yr"
+                  tone={degradationTone(health.degradation_rate_pct_per_year)}
+                /> : <Text variant="bodySm">{t('battery.gauge.degradation', 'Degradation')}: —</Text>}
+                <LinearGauge
+                  value={health.total_cycles}
+                  max={1500}
+                  label={t('battery.gauge.cycles', 'Cycles')}
+                  unit=""
+                  tone="neutral"
+                />
+                <div className="flex flex-col items-center justify-center text-center">
+                  <MetricValue as="p">{yearsTo80}</MetricValue>
+                  <MetricLabel className="mt-1">{t('battery.yearsTo80', 'Years to 80%')}</MetricLabel>
+                  <Caption as="span">{t('battery.warrantyNote', 'warranty threshold')}</Caption>
+                </div>
               </div>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Activity className="h-8 w-8" />}
-                message={t('battery.stats.empty', 'No charging statistics yet')}
-                className="py-8"
-              />
-            )}
-          </GlassPanel>
-        </div>
+            </GlassPanel>
+          </SectionErrorBoundary>
+
+          <SectionErrorBoundary name="battery:metric-bars" fallbackTitle={t('battery.section.metricBarsFailed', 'Metric bars failed to load')}>
+            <GlassPanel className={BATTERY_PANEL_CLASS}>
+              <PanelTitle className={BATTERY_PANEL_HEADER_CLASS}>
+                <Icon icon={Gauge} className={typography.color.muted} />
+                {t('battery.bars.title', 'Capacity & Wear')}
+              </PanelTitle>
+              <Stack gap={4}>
+                <div>
+                  {capacityMeasured && originalCapacityMeasured ? <MetricBar
+                    label={t('battery.bar.capacity', 'Current Capacity')}
+                    value={Math.round(capacityNowPct)}
+                    max={100}
+                    color={gaugeTone.info}
+                  /> : <Text variant="bodySm">{t('battery.bar.capacity', 'Current Capacity')}: —</Text>}
+                  <Caption as="p" className="mt-1">
+                    {capacityMeasured ? formatEnergy(health.estimated_capacity_wh) : '—'} / {originalCapacityMeasured ? formatEnergy(health.original_capacity_wh) : '—'}
+                  </Caption>
+                </div>
+                <div>
+                  {healthMeasured ? <MetricBar
+                    label={t('battery.bar.degradation', 'Degradation')}
+                    value={health.degradation_rate_pct_per_year}
+                    max={10}
+                    color={gaugeTone[degradationTone(health.degradation_rate_pct_per_year)]}
+                  /> : <Text variant="bodySm">{t('battery.bar.degradation', 'Degradation')}: —</Text>}
+                  <Caption as="p" className="mt-1">
+                    {healthMeasured ? `${fmtNumber(health.degradation_rate_pct_per_year)}% ${t('battery.perYear', 'per year')}` : '—'}
+                  </Caption>
+                </div>
+                <div>
+                  <MetricBar
+                    label={t('battery.bar.cycles', 'Charge Cycles')}
+                    value={health.total_cycles}
+                    max={1500}
+                    color={gaugeTone.neutral}
+                  />
+                  <Caption as="p" className="mt-1">
+                    {t('battery.warrantyLimit', 'Tesla warranty: 1,500 cycles / 70%')}
+                  </Caption>
+                </div>
+              </Stack>
+            </GlassPanel>
+          </SectionErrorBoundary>
+        </BatteryPanelGrid>
       </FadeIn>
-      </SectionErrorBoundary>
 
-      {/* ── 10. Quick Links ──────────────────────────────────────── */}
-      <SectionErrorBoundary name="battery:quick-links" fallbackTitle={t('battery.section.quickLinksFailed', 'Quick links failed to load')}>
-        <FadeIn delay={0.45}>
-          <GlassPanel>
-            <Grid cols={{ default: 2, md: 3 }} gap={3}>
-              {QUICK_LINKS.map((link) => (
-                <Link key={link.to} to={link.to}>
-                  <Button
-                    variant="outline"
-                    className="w-full justify-between"
-                    icon={<ArrowRight className="h-4 w-4" />}
-                  >
-                    {t(link.labelKey, link.fallback)}
-                  </Button>
-                </Link>
-              ))}
-            </Grid>
-          </GlassPanel>
+      {/* ── 3. Trend charts: capacity prediction + range ──────────── */}
+      <DeferredBatterySection
+        testId="battery-trend-charts"
+        fallback={
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+            <ChartBlockSkeleton height={300} className="xl:col-span-2" />
+            <ChartBlockSkeleton height={300} />
+          </div>
+        }
+      >
+        <BatteryTrendCharts health={health} vehicleId={vehicleId} />
+      </DeferredBatterySection>
+
+      {/* ── 4. Thermal monitoring + New vs Now bento ──────────────── */}
+      <FadeIn delay={0.15} className="min-w-0 w-full">
+        <BatteryPanelGrid
+          label={t('battery.section.thermalCompare', 'Thermal monitoring and capacity comparison')}
+          ids={['battery-thermal', 'battery-capacity-range']}
+        >
+          <SectionErrorBoundary name="battery:thermal" fallbackTitle={t('battery.section.thermalFailed', 'Thermal monitoring failed to load')}>
+            {thermalPanel}
+          </SectionErrorBoundary>
+
+          <SectionErrorBoundary name="battery:capacity-range" fallbackTitle={t('battery.section.capacityRangeFailed', 'Capacity & range comparison failed to load')}>
+            <GlassPanel className={BATTERY_PANEL_CLASS}>
+              <PanelTitle className={BATTERY_PANEL_HEADER_CLASS}>
+                <Icon icon={Activity} className={typography.color.muted} />
+                {t('battery.newVsNow.title', 'Capacity & Range: New vs Now')}
+              </PanelTitle>
+              <BatteryEvidenceBrief
+                variant="embedded"
+                title={t('battery.newVsNow.brief.summary', 'Capacity and range evidence')}
+                retained={healthDataState.status === 'stale'}
+                period={{ kind: 'unknown', label: t('battery.newVsNow.brief.scope', 'Reference capacity and first / latest range snapshots'),
+                  reason: t('battery.newVsNow.brief.description', 'Capacity values are modeled estimates; range comparison uses the first and latest available history points, not a controlled capacity test.') }}
+                metrics={[
+                  { metricId: 'energy', occurrenceId: 'capacity-new', rawValue: originalCapacityMeasured ? health.original_capacity_wh : null,
+                    label: t('battery.newVsNow.capNew', 'Capacity When New'),
+                    display: { formatter: raw => ({ value: formatEnergy(raw), unit: '' }) } },
+                  { metricId: 'energy', occurrenceId: 'capacity-now', rawValue: capacityMeasured ? health.estimated_capacity_wh : null,
+                    label: t('battery.newVsNow.capNow', 'Capacity Now'),
+                    display: { formatter: raw => ({ value: formatEnergy(raw), unit: '' }) },
+                    context: capacityChange != null
+                      ? `Δ ${capacityChange > 0 ? '+' : ''}${formatEnergy(capacityChange)}` : undefined },
+                  { metricId: 'distance', occurrenceId: 'range-new', rawValue: history.length > 0 ? history[0].range_m : null,
+                    label: t('battery.newVsNow.rangeNew', 'Range When New'),
+                    display: { formatter: raw => ({ value: fmtInt(fromMeters(raw)), unit: unitPrefs.distance }) } },
+                  { metricId: 'distance', occurrenceId: 'range-now', rawValue: history.length > 0 ? history[history.length - 1].range_m : null,
+                    label: t('battery.newVsNow.rangeNow', 'Range Now'),
+                    display: { formatter: raw => ({ value: fmtInt(fromMeters(raw)), unit: unitPrefs.distance }) },
+                    context: rangeChange != null
+                      ? `Δ ${rangeChange > 0 ? '+' : ''}${fmtInt(fromMeters(rangeChange))} ${unitPrefs.distance}` : undefined },
+                ]}
+              />
+            </GlassPanel>
+          </SectionErrorBoundary>
+        </BatteryPanelGrid>
+      </FadeIn>
+
+      {/* ── 5. Smart insights — full-width reflow ─────────────────── */}
+      <SectionErrorBoundary name="battery:insights" fallbackTitle={t('battery.section.insightsFailed', 'Smart insights failed to load')}>
+        <FadeIn delay={0.2} className="min-w-0 w-full">
+          <section aria-label={t('battery.insights.title', 'Smart Insights')} className="min-w-0 w-full space-y-4">
+            <SectionTitle className="flex min-w-0 items-center gap-2">
+              <Icon icon={Heart} className={typography.color.muted} />
+              {t('battery.insights.title', 'Smart Insights')}
+            </SectionTitle>
+            {insights.length > 0 ? (
+              <Grid minItemWidth="wide" gap={4} className="min-w-0 w-full">
+                {insights.map((ins, i) => {
+                  const sev = severityTokens[insightSeverity[ins.status]];
+                  return (
+                    <GlassPanel
+                      key={i}
+                      data-severity={insightSeverity[ins.status]}
+                      className={BATTERY_PANEL_CLASS}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className={cn('mt-0.5 shrink-0', ins.status === 'good' ? typography.color.muted : sev.fg)}>{ins.icon}</div>
+                        <div className="min-w-0">
+                          <Subhead as="p">{ins.title}</Subhead>
+                          <Text as="p" variant="bodySm" className="mt-2">{ins.description}</Text>
+                        </div>
+                      </div>
+                    </GlassPanel>
+                  );
+                })}
+              </Grid>
+            ) : (
+              <GlassPanel className={BATTERY_PANEL_CLASS}>
+              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+                icon={<Info className="h-8 w-8" aria-hidden="true" />}
+                message={t('battery.insights.empty', 'Not enough data for insights yet')}
+                className="py-6"
+              />
+              </GlassPanel>
+            )}
+          </section>
         </FadeIn>
       </SectionErrorBoundary>
 
-      {/* ── 11. Recommendations ──────────────────────────────────── */}
-      <SectionErrorBoundary name="battery:recommendations" fallbackTitle={t('battery.section.recommendationsFailed', 'Recommendations failed to load')}>
-        <FadeIn delay={0.5}>
-          <GlassPanel glow="green">
-            <Badge variant="success" className="mb-3">
-              <Lightbulb className="mr-1 inline h-4 w-4" />
-              {t('battery.recommendations.title', 'Recommendations')}
-            </Badge>
-            <ul className="space-y-2 text-sm text-[var(--text-secondary)]">
-              {recommendations.map((tip, idx) => (
-                <li key={idx} className="flex items-start gap-2">
-                  <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-green-400" />
-                  {tip}
-                </li>
-              ))}
-            </ul>
-          </GlassPanel>
-        </FadeIn>
-      </SectionErrorBoundary>
-    </PageContainer>
+      {/* ── 6–7. Charging distribution, energy mix, and statistics ── */}
+      <DeferredBatterySection
+        testId="battery-charging-charts"
+        fallback={
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <ChartBlockSkeleton height={280} />
+            <ChartBlockSkeleton height={280} />
+          </div>
+        }
+      >
+        <BatteryChargingCharts
+          analysis={health.charging_analysis}
+          totalCycles={health.total_cycles}
+        />
+      </DeferredBatterySection>
+
+      {/* ── 8. Quick links + recommendations bento ────────────────── */}
+      <FadeIn delay={0.35} className="min-w-0 w-full">
+        <BatteryPanelGrid
+          label={t('battery.section.linksTips', 'Related pages and recommendations')}
+          ids={['battery-quick-links', 'battery-recommendations']}
+        >
+          <SectionErrorBoundary name="battery:quick-links" fallbackTitle={t('battery.section.quickLinksFailed', 'Quick links failed to load')}>
+            <HealthQuickLinksPanel />
+          </SectionErrorBoundary>
+
+          <SectionErrorBoundary name="battery:recommendations" fallbackTitle={t('battery.section.recommendationsFailed', 'Recommendations failed to load')}>
+            <GlassPanel className={BATTERY_PANEL_CLASS}>
+              <PanelTitle className={BATTERY_PANEL_HEADER_CLASS}>
+                <Icon icon={Lightbulb} className={typography.color.muted} />
+                {t('battery.recommendations.title', 'Recommendations')}
+              </PanelTitle>
+              <ul className="space-y-4">
+                {recommendations.map((tip, idx) => (
+                  <li key={idx} className="flex items-start gap-2">
+                    <Icon icon={Lightbulb} className={cn('mt-0.5', typography.color.muted)} />
+                    <Text variant="body">{tip}</Text>
+                  </li>
+                ))}
+              </ul>
+            </GlassPanel>
+          </SectionErrorBoundary>
+        </BatteryPanelGrid>
+      </FadeIn>
+      </Stack>
+    </PageLayout>
   );
 }

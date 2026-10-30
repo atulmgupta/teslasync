@@ -90,7 +90,9 @@ interface InnerSectionProps {
  *     registered backend route. The body carries the in-scope
  *     window so the LLM cannot widen it.
  *   - Summarize button is disabled while a stream is open OR
- *     when the parent has not yet supplied a valid window.
+ *     when the parent has not yet supplied a valid window. When
+ *     disabled for a missing/invalid window an inline empty-state
+ *     hint explains why, so the control is never silently dead.
  *   - Title attribute carries the long-form explanation so a
  *     user hovering for a tooltip understands the privacy
  *     contract — the LLM never sees raw log lines, only the
@@ -137,18 +139,37 @@ function InnerSection({ fromUnix, toUnix, vehicleId }: InnerSectionProps) {
     url: '/ai/system/logs/summarize',
     body,
     onEvent: () => {},
+    // AI-01: only the VEHICLE scope is part of stream identity here.
+    // LiveLogsPage recomputes fromUnix/toUnix on every live log event
+    // (newest event time minus a fixed 30-minute lookback), so keying
+    // scope on the window as well would abort an in-flight summary —
+    // or silently wipe a just-completed one — on every incoming log
+    // line. The window is instead snapshotted into `body` at the
+    // moment the user clicks Summarize (useAiStream stringifies body
+    // once inside start()), so the request always reflects the
+    // freshest window without treating its drift as a scope change.
+    // Switching the selected vehicle is a real scope change and must
+    // still abort/clear.
+    scopeKey:
+      typeof vehicleId === 'number' && Number.isFinite(vehicleId) && vehicleId > 0
+        ? vehicleId
+        : null,
   })
 
-  
   return (
     <AIFeatureCard
       title={t('liveLogs.aiSummary.title', 'Helix log/trace summary')}
       description={t(
-                'liveLogs.aiSummary.description',
-                'Get a 3-6 sentence factual summary of the recent log and trace window. The narrator is grounded in a redacted envelope of the same window the table below shows; it never invents log lines and never speculates about root cause.',
-              )}
+        'liveLogs.aiSummary.description',
+        'Get a 3-6 sentence factual summary of the recent log and trace window. The narrator is grounded in a redacted envelope of the same window the table below shows; it never invents log lines and never speculates about root cause.',
+      )}
       buttonLabel={t('liveLogs.aiSummary.button', 'Summarize')}
       badgeLabel={t('liveLogs.aiSummary.badge', 'Helix')}
+      emptyHint={
+        windowAcceptable
+          ? undefined
+          : t('liveLogs.aiSummary.emptyHint', 'Waiting for a valid log window…')
+      }
       canStart={windowAcceptable}
       stream={stream}
     />

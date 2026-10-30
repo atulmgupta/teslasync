@@ -1,24 +1,98 @@
 /**
- * BrowserNotificationsPage — Browser/OS desktop push notification setup
- * (permission, test, and per-severity routing). Wraps NotificationSettings.
+ * BrowserNotificationsPage — Browser/OS notification control center:
+ * permission + delivery, browser-tab signals, and per-channel notification
+ * sounds. Full-width responsive bento; each section owns its own state.
  */
 
 import { useTranslation } from 'react-i18next';
-import { PageContainer } from '@/components/layout/PageContainer';
+import { PageLayout } from '@/components/layout';
+import { SectionTitle, Text } from '@/components/ui';
+import { FadeIn } from '@/components/motion';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { NotificationSettings } from '@/features/settings/components/NotificationSettings';
+import { useWebPush } from '@/hooks/useWebPush';
+import { useBrowserNotificationPrefs } from '@/hooks/useNotificationListener';
+import { BrowserNotificationsKpis } from '../components/BrowserNotificationsKpis';
+import { BrowserPushChannelCard } from '../components/BrowserPushChannelCard';
+import { BrowserPermissionPanel } from '../components/BrowserPermissionPanel';
+import { BrowserTabSignalsPanel } from '../components/BrowserTabSignalsPanel';
+import { DeviceDataUsagePanel } from '../components/DeviceDataUsagePanel';
+import { DeviceNotificationPrefsPanel } from '../components/DeviceNotificationPrefsPanel';
+import { NotificationSoundsPanel } from '../components/NotificationSoundsPanel';
 
 export default function BrowserNotificationsPage() {
   const { t } = useTranslation();
   usePageTitle(t('notifications.browser.title', 'Browser notifications'));
 
+  // Delivery belongs to the shell; this page only edits shared preferences.
+  const webPush = useWebPush();
+  const { permission, requestPermission, isSupported } = webPush;
+  const { prefs: pushPrefs, setPrefs: setPushPrefs } = useBrowserNotificationPrefs();
+
   return (
-    <PageContainer
+    <PageLayout
       title={t('notifications.browser.title', 'Browser notifications')}
-      subtitle={t('notifications.browser.subtitle', 'Native browser push notifications when alerts fire.')}
+      subtitle={t(
+        'notifications.browser.subtitle',
+        'Receive background push on this device and tune what happens while the tab is open.',
+      )}
       copyLink
     >
-      <NotificationSettings />
-    </PageContainer>
+      <div className="space-y-4 sm:space-y-6">
+        <FadeIn>
+          <section aria-label={t('webpush.title', 'Browser push')}>
+            <BrowserPushChannelCard className="p-4 sm:p-5" webPush={webPush} />
+          </section>
+        </FadeIn>
+
+        <FadeIn delay={0.05}>
+          <BrowserNotificationsKpis
+            permission={permission}
+            notificationsSupported={isSupported}
+            pushPrefs={pushPrefs}
+          />
+        </FadeIn>
+
+        <FadeIn delay={0.1}>
+          <SectionTitle>{t('notifications.browser.inTabTitle', 'While this tab is open')}</SectionTitle>
+          <Text as="p" variant="bodySm" className="mt-1 mb-3">
+            {t('notifications.browser.inTabHelp', 'These controls affect notifications and indicators in this browser tab. Browser push above delivers even when TeslaSync is closed.')}
+          </Text>
+          <section
+            aria-label={t(
+              'notifications.browser.controlsAria',
+              'Notification delivery controls',
+            )}
+            className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5"
+          >
+            <BrowserPermissionPanel
+              className="xl:col-span-2"
+              permission={permission}
+              requestPermission={requestPermission}
+              notificationsSupported={isSupported}
+              pushPrefs={pushPrefs}
+              setPushPrefs={setPushPrefs}
+            />
+            <BrowserTabSignalsPanel />
+          </section>
+        </FadeIn>
+
+        <FadeIn delay={0.2}>
+          <section
+            aria-label={t(
+              'notifications.device.sectionAria',
+              'Per-device notification and data rules',
+            )}
+            className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5"
+          >
+            <DeviceNotificationPrefsPanel className="xl:col-span-2" />
+            <DeviceDataUsagePanel />
+          </section>
+        </FadeIn>
+
+        <FadeIn delay={0.3}>
+          <NotificationSoundsPanel />
+        </FadeIn>
+      </div>
+    </PageLayout>
   );
 }

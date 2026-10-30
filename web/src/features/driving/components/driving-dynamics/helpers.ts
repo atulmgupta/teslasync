@@ -1,3 +1,4 @@
+import * as palette from '@/lib/colors';
 import type { MotorSnapshot } from '@/api/types';
 
 /* ---- Shared types ---- */
@@ -6,30 +7,37 @@ export type ThrottleStyle = 'conservative' | 'moderate' | 'aggressive';
 
 export interface MotorStats {
   totalReadings: number;
-  avgTorque: number;
-  maxTorque: number;
-  avgMotorTemp: number;
-  maxMotorTemp: number;
-  avgPower: number;
-  peakPower: number;
-  minPower: number;
-  peakRegen: number;
-  highTorquePct: number;
+  avgTorque: number | null;
+  maxTorque: number | null;
+  avgMotorTemp: number | null;
+  maxMotorTemp: number | null;
+  avgPower: number | null;
+  peakPower: number | null;
+  minPower: number | null;
+  peakRegen: number | null;
+  highTorquePct: number | null;
 }
 
 /* ---- Helper functions ---- */
 
 export function getThrottleStyle(avgPower: number): ThrottleStyle {
-  if (avgPower < 20) return 'conservative';
+  // Non-finite avg power (e.g. NaN from a degraded sample) is treated as the
+  // calmest style rather than silently falling through to 'aggressive'.
+  if (!Number.isFinite(avgPower) || avgPower < 20) return 'conservative';
   if (avgPower < 80) return 'moderate';
   return 'aggressive';
 }
 
 export function gForceColor(g: number): string {
-  if (g < 0.2) return '#22c55e';
-  if (g < 0.4) return '#3b82f6';
-  if (g < 0.6) return '#eab308';
-  return '#ef4444';
+  // Colour by g-force *intensity*: braking / left-turn readings arrive as
+  // negative longitudinal/lateral g (see DriveDynamicsSnapshot), so ramp on the
+  // magnitude instead of collapsing every negative value into the calm green
+  // band. Non-finite telemetry falls back to the neutral band.
+  const mag = Number.isFinite(g) ? Math.abs(g) : 0;
+  if (mag < 0.2) return palette.COLOR.GOOD;
+  if (mag < 0.4) return palette.DATA_VISUAL_COLORS.blue;
+  if (mag < 0.6) return palette.COLOR.WARN;
+  return palette.COLOR.BAD;
 }
 
 /* ---- Constants ---- */
@@ -49,11 +57,11 @@ export function computeMotorStats(motorHistory: MotorSnapshot[] | undefined): Mo
   if (h.length === 0) return null;
 
   const vals = (fn: (s: MotorSnapshot) => number | undefined | null) =>
-    h.map(fn).filter((v): v is number => v != null);
+    h.map(fn).filter((v): v is number => v != null && Number.isFinite(v));
 
-  const avg = (arr: number[]) => (arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
-  const max = (arr: number[]) => (arr.length > 0 ? Math.max(...arr) : 0);
-  const min = (arr: number[]) => (arr.length > 0 ? Math.min(...arr) : 0);
+  const avg = (arr: number[]) => (arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+  const max = (arr: number[]) => (arr.length > 0 ? Math.max(...arr) : null);
+  const min = (arr: number[]) => (arr.length > 0 ? Math.min(...arr) : null);
 
   const torques = vals((s) => {
     const f = s.torque_nm_front ?? 0;
@@ -83,6 +91,6 @@ export function computeMotorStats(motorHistory: MotorSnapshot[] | undefined): Mo
     highTorquePct:
       torques.length > 0
         ? (torques.filter((t) => t > 200).length / torques.length) * 100
-        : 0,
+        : null,
   };
 }

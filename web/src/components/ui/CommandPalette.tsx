@@ -1,16 +1,24 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, type RefObject } from 'react'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  Search, Command, ArrowRight, Zap, ChevronLeft, Car, ArrowRightLeft,
+  Search, ArrowRight, Zap, ChevronLeft, Car, ArrowRightLeft,
   Route, BatteryCharging, Bell, BellRing, MapPin, Workflow, Compass, MapPinned,
-  FileText, CalendarDays, X,
+  Bookmark, FileText, CalendarDays, X,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { useMotionPreference } from '@/hooks/useMotionPreference'
+import { useDataState } from '@/hooks/useDataState'
 import type { TFunction } from 'i18next'
-import { Input } from '@/components/ui'
+import { Input } from './Input'
+import { Button } from './Button'
+import { Text } from './Typography'
+import { SourceContent } from '@/components/layout/layout-reference/SourceContent'
+import { Skeleton } from '@/components/feedback/Skeleton'
+import { StaleRefreshWarning } from '@/components/feedback/StaleRefreshWarning'
 import { cn } from '@/lib/cn'
-import { navSearchKeywords, navSections } from '@/components/layout/Layout'
+import { navSections } from '@/components/layout/Layout'
+import { navSearchKeywords } from '@/components/layout/navSearchKeywords'
 import { useIsForwardAuth } from '@/api/hooks/useAuthMode'
 import { useVehicles } from '@/api/hooks/useVehicles'
 import { useVehicleCommand } from '@/api/hooks/useVehicleCommand'
@@ -25,8 +33,14 @@ import {
   type RecentEntry,
   type RecentPageKind,
 } from '@/lib/recentPages'
+import { getPinnedNavPaths, subscribeNavPins } from '@/lib/navPins'
+import { getRelatedRoutes, preserveWorkspaceScope } from '@/lib/contextNavigation'
+import { activateShellOverlayGuard, restoreShellFocus } from '@/components/layout/shellFocusTrap'
 import { useGlobalSearch } from '@/api/hooks/useSearch'
-import type { SearchHitType } from '@/api/types'
+import { useAllSavedViews } from '@/api/hooks/useSavedViews'
+import { useAcknowledgeAlert, useAlerts, useReopenAlert } from '@/api/hooks/useAlerts'
+import { useToast } from '@/components/feedback/Toast'
+import type { Alert, SearchHitType } from '@/api/types'
 import { markCommandPaletteDiscovered } from '@/features/onboarding/checklist'
 import {
   parsePrefix,
@@ -50,6 +64,8 @@ interface PaletteItem {
   /** Display-only shortcut hint shown next to the item (e.g. "?" or "g d") */
   shortcut?: string
 }
+
+type PaletteMode = 'search' | 'vehicle-select' | 'alert-select'
 
 // ─── Palette-eligible commands ──────────────────────────────────────────────
 
@@ -169,6 +185,13 @@ export function addRecentCommand(entry: RecentCommandEntry) {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+/** Stable ids so the input can point at the highlighted row. */
+const PALETTE_LISTBOX_ID = 'command-palette-listbox'
+
+function paletteRowId(index: number): string {
+  return `command-palette-option-${index}`
+}
+
 function getIconForConfig(cfg: PaletteCommandConfig, def: CommandDef): React.ReactNode {
   const IconComp = cfg.useOffIcon && def.iconOff ? def.iconOff : def.icon
   return <IconComp className="h-4 w-4" />
@@ -220,6 +243,41 @@ function searchSectionLabel(type: SearchHitType, t: TFunction): string {
 
 const RECENT_PAGES_DISPLAY_LIMIT = MOST_USED_MAX_DISPLAY
 
+/**
+ * Delay before the search input takes focus on open.
+ *
+ * The panel mounts behind an entrance animation; focusing synchronously fights
+ * that transition and, on iOS Safari, can raise the keyboard before the panel
+ * has settled. Exported so tests can advance exactly this long instead of
+ * hard-coding the number.
+ */
+export const PALETTE_INPUT_FOCUS_DELAY_MS = 50
+
+/**
+ * `useLayoutEffect` on the client, `useEffect` on the server.
+ *
+ * We need commit-phase timing for the latest-callback ref, but React logs a
+ * warning when `useLayoutEffect` runs during server rendering (it is a no-op
+ * there). Selecting the hook by environment keeps commit-phase ordering in the
+ * browser without assuming an SSR pass never happens.
+ *
+ * TeslaSync ships client-only today — `main.tsx` uses `createRoot` (not
+ * `hydrateRoot`), the build is `tsc && vite build` with no SSR entry, and
+ * sibling shared components (`Popover`, `ContextMenu`) already call
+ * `useLayoutEffect` unguarded. This guard is therefore cheap insurance rather
+ * than a live requirement, and is deliberately NOT unit-tested: under jsdom
+ * `window` is defined, so a `renderToString` probe would exercise the client
+ * branch and only assert React's own warning behaviour.
+ */
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+/**
+ * Cap for the "Related to this page" section. Contextual links are a nudge,
+ * not a second navigation tree — a long list would crowd out search results.
+ */
+const RELATED_ROUTES_DISPLAY_LIMIT = 4
+
 function recentPageIcon(kind: RecentPageKind): React.ReactNode {
   switch (kind) {
     case 'vehicle': return <Car className="h-4 w-4" />
@@ -235,12 +293,13 @@ function recentPageIcon(kind: RecentPageKind): React.ReactNode {
 function formatRecentVisitedAgo(t: TFunction, visitedAt: number, now: number): string {
   const diffMs = Math.max(0, now - visitedAt)
   const diffMin = Math.floor(diffMs / 60_000)
+  // relative-time: when the recent item was used
   if (diffMin < 1) return t('palette.recent.justNow', 'Just now')
-  if (diffMin < 60) return t('palette.recent.minutesAgo', { count: diffMin, defaultValue: `${diffMin}m ago` })
+  if (diffMin < 60) return t('palette.recent.minutesAgo', { count: diffMin, defaultValue: "{{count}}m ago" })
   const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return t('palette.recent.hoursAgo', { count: diffHr, defaultValue: `${diffHr}h ago` })
+  if (diffHr < 24) return t('palette.recent.hoursAgo', { count: diffHr, defaultValue: "{{count}}h ago" })
   const diffDay = Math.floor(diffHr / 24)
-  return t('palette.recent.daysAgo', { count: diffDay, defaultValue: `${diffDay}d ago` })
+  return t('palette.recent.daysAgo', { count: diffDay, defaultValue: "{{count}}d ago" })
 }
 
 // ─── CommandPalette ─────────────────────────────────────────────────────────
@@ -248,25 +307,99 @@ function formatRecentVisitedAgo(t: TFunction, visitedAt: number, now: number): s
 interface CommandPaletteProps {
   /** Called when the palette opens — Layout uses this to close the mobile sidebar */
   onOpen?: () => void
+  /** Used by the lazy host so the invocation that loaded the chunk is not lost. */
+  initialOpen?: boolean
+  /** Live visible shell control when opening intentionally hides the original invoker. */
+  returnFocusFallbackRef?: RefObject<HTMLElement>
 }
 
-export function CommandPalette({ onOpen }: CommandPaletteProps) {
+export function CommandPalette({ onOpen, initialOpen = false, returnFocusFallbackRef }: CommandPaletteProps) {
   const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
+  const { reduce, durationMs } = useMotionPreference()
+  const [open, setOpen] = useState(initialOpen)
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
-  const [mode, setMode] = useState<'search' | 'vehicle-select'>('search')
+  const [mode, setMode] = useState<PaletteMode>('search')
   const [pendingCommand, setPendingCommand] = useState<string | null>(null)
   const [recentVersion, setRecentVersion] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  // Latest-callback ref, same pattern as `<Modal>`'s `onCloseRef`.
+  //
+  // Production passes an inline arrow (`<CommandPaletteHost onOpen={() =>
+  // setSidebarOpen(false)} />` in Layout), so `onOpen` gets a fresh identity on
+  // EVERY Layout render — route changes, SSE alerts, live telemetry ticks,
+  // notification counts. Listing it in the focus effect's dependencies made
+  // that effect tear down and re-run while the palette was still open, which
+  // cancelled and rescheduled the 50 ms focus timer (deferring focus
+  // indefinitely under frequent renders), re-fired `onOpen`, and reset
+  // `query` / `mode` / `selectedIndex` — wiping whatever the user had typed.
+  //
+  // Reading the callback through a ref keeps the effect keyed on `open` alone,
+  // so it runs exactly once per false→true transition regardless of how often
+  // the parent re-renders.
+  //
+  // The ref is updated in the COMMIT phase, not during render. Concurrent
+  // React may start a render, abandon it, and render again with different
+  // props; a render-phase assignment would leave the ref holding a callback
+  // from a tree that was never committed. A layout effect runs only for
+  // committed work and, critically, runs BEFORE passive effects — so the
+  // focus effect below always reads the committed callback.
+  const onOpenRef = useRef(onOpen)
+  const fallbackRef = useRef(returnFocusFallbackRef)
+  useIsomorphicLayoutEffect(() => {
+    onOpenRef.current = onOpen
+    fallbackRef.current = returnFocusFallbackRef
+  })
+  // Element that had focus when the palette opened. Restored on close so
+  // keyboard users land back on the control they invoked the palette from
+  // instead of at the top of the document.
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  // Has `onOpen` already been announced for the CURRENT open epoch?
+  //
+  // Under `<StrictMode>` React deliberately replays effects (setup → cleanup →
+  // setup) on mount, and `<CommandPaletteHost>` mounts the palette with
+  // `initialOpen`, so the opening branch runs twice for a single user-visible
+  // open. The focus timer is safe to reschedule, but the callback is not
+  // idempotent from the parent's point of view. This flag survives the replay
+  // (a ref is not reset by an effect cleanup) and is cleared only by a
+  // committed close, so exactly one notification is delivered per open epoch.
+  const openNotifiedRef = useRef(false)
+  // Pending delayed input-focus timer + the intent it was scheduled under.
+  // Both are cleared the moment the palette stops wanting focus, so a timer
+  // that is already in flight cannot resurrect it. See the focus effect below.
+  const focusTimeoutRef = useRef<number | null>(null)
+  const focusIntentRef = useRef(false)
+  const clearPendingInputFocus = useCallback(() => {
+    if (focusTimeoutRef.current != null) {
+      window.clearTimeout(focusTimeoutRef.current)
+      focusTimeoutRef.current = null
+    }
+  }, [])
+  // Panel node — the focus-containment boundary for the `aria-modal` dialog.
+  const panelRef = useRef<HTMLDivElement>(null)
+  const returnFocusContainerRef = useRef<HTMLDivElement | null>(null)
   const navigate = useNavigate()
+  const location = useLocation()
 
-  const { data: vehicles } = useVehicles()
-  const vehicleList = vehicles ?? []
+  const vehiclesQuery = useVehicles()
+  const vehiclesState = useDataState(vehiclesQuery)
+  const vehicleList = vehiclesState.data ?? []
+  const savedViewsQuery = useAllSavedViews()
+  const savedViewsState = useDataState(savedViewsQuery)
+  const savedViewList = savedViewsState.data ?? []
+  const alertsQuery = useAlerts()
+  const alertsState = useDataState(alertsQuery)
+  const openAlertList = useMemo(
+    () => (alertsQuery.data ?? []).filter((alert) => !alert.acknowledged_at),
+    [alertsQuery.data],
+  )
   const commandMutation = useVehicleCommand()
+  const acknowledgeAlertMutation = useAcknowledgeAlert({ showSuccessToast: false })
+  const reopenAlertMutation = useReopenAlert()
   const { commands: registryCommands } = useCommandRegistry()
   const { vehicleId: activeVehicleId, setVehicleId } = useSelectedVehicle()
+  const toast = useToast()
 
   // Command def lookup (stable — COMMANDS is a module-level constant)
   const commandDefMap = useMemo(() => new Map(COMMANDS.map(c => [c.id, c])), [])
@@ -288,13 +421,35 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
 
   const bumpRecent = useCallback(() => setRecentVersion(v => v + 1), [])
 
+  const handFocusToDestination = useCallback(() => {
+    clearPendingInputFocus()
+    focusIntentRef.current = false
+    returnFocusRef.current = null
+
+    const active = document.activeElement
+    if (
+      active instanceof HTMLElement &&
+      panelRef.current?.contains(active)
+    ) {
+      active.blur()
+    }
+  }, [clearPendingInputFocus])
+
   const go = useCallback((path: string) => {
     addRecentCommand({ kind: 'nav', path })
     recordCommandUse(path)
     bumpRecent()
-    navigate(path)
+    // Carry the canonical global scope (selected vehicle / analysis window)
+    // onto destinations that own those controls, so a palette jump does not
+    // silently reset the user's scope. Deep links and back/forward keep
+    // working because the scope lives in the URL either way.
+    // A route change owns the next focus destination. Clear the palette's
+    // ordinary trigger restoration before navigation so it cannot race the
+    // route-focus manager and strand keyboard users back in the shell.
+    handFocusToDestination()
+    navigate(preserveWorkspaceScope(path, location.search))
     close()
-  }, [navigate, close, bumpRecent])
+  }, [navigate, close, bumpRecent, handFocusToDestination, location.search])
 
   const executeCommand = useCallback((command: string, vehicleId: number) => {
     commandMutation.mutate({ vehicleId, command })
@@ -314,6 +469,43 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       setQuery('')
     }
   }, [vehicleList, executeCommand])
+
+  const selectAlertToAcknowledge = useCallback(() => {
+    setMode('alert-select')
+    setSelectedIndex(0)
+    setQuery('')
+  }, [])
+
+  const acknowledgeAlert = useCallback((alert: Alert) => {
+    acknowledgeAlertMutation.mutate(
+      { id: alert.id },
+      {
+        onSuccess: () => {
+          toast.toast({
+            type: 'success',
+            title: t('alerts.ack.success', 'Alert acknowledged'),
+            duration: 5000,
+            action: {
+              label: t('alerts.ack.undo', 'Undo'),
+              onClick: () => {
+                reopenAlertMutation.mutate(alert.id)
+              },
+            },
+          })
+        },
+      },
+    )
+    recordCommandUse('action.alerts.acknowledge')
+    bumpRecent()
+    close()
+  }, [
+    acknowledgeAlertMutation,
+    bumpRecent,
+    close,
+    reopenAlertMutation,
+    t,
+    toast,
+  ])
 
   const switchActiveVehicle = useCallback((id: number) => {
     setVehicleId(id)
@@ -343,22 +535,81 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
         .filter(item => !('requiresAuth' in item) || !(item as { requiresAuth?: boolean }).requiresAuth || isForwardAuth)
         .map(item => {
           const keywords = navSearchKeywords[item.to] ?? []
+          const sectionLabel = section.titleKey ? t(section.titleKey, section.title) : section.title
           const sublabel = keywords.length > 0
-            ? `${section.title} · ${keywords.slice(0, 3).join(', ')}`
-            : section.title
+            ? `${sectionLabel} · ${keywords.slice(0, 3).join(', ')}`
+            : sectionLabel
           return {
             id: item.to,
-            label: item.label,
+            label: t(item.labelKey, item.label),
             section: t('palette.section.pages', 'Pages'),
             icon: <item.icon className="h-4 w-4" />,
             action: () => go(item.to),
-            keywords,
+            keywords: [...keywords, item.label],
             sublabel,
             type: 'navigate' as const,
           }
         })
     ),
   [go, t, isForwardAuth])
+
+  // ── Pinned destinations ───────────────────────────────────────────────────
+  //
+  // The sidebar's "Quick access" list, mirrored into the palette so a pinned
+  // page is reachable without leaving the keyboard. Backed by the same
+  // `lib/navPins` storage + change bus the sidebar writes to, so pinning from
+  // the sidebar updates an already-open palette. Pins that no longer resolve
+  // to a visible catalog entry (route removed, auth-gated in open mode) are
+  // silently dropped rather than rendering a dead row.
+  useEffect(() => subscribeNavPins(() => bumpRecent()), [bumpRecent])
+
+  const navItemByPath = useMemo(
+    () => new Map(navItems.map((item) => [item.id, item])),
+    [navItems],
+  )
+
+  const pinnedPageItems: PaletteItem[] = useMemo(() => {
+    if (query.trim()) return []
+    void recentVersion
+    const sectionLabel = t('palette.section.pinned', 'Pinned')
+    return getPinnedNavPaths()
+      .map((path) => navItemByPath.get(path))
+      .filter((item): item is PaletteItem => Boolean(item))
+      .map((item) => ({
+        ...item,
+        // Re-key so the canonical "Pages" row keeps its own React key.
+        id: `pinned-page-${item.id}`,
+        section: sectionLabel,
+        icon: <Bookmark className="h-4 w-4" />,
+        sublabel: item.id,
+      }))
+  }, [navItemByPath, query, recentVersion, t])
+
+  // ── Contextual destinations ───────────────────────────────────────────────
+  //
+  // "Where else can I go from here?" — derived strictly from the declared
+  // route hierarchy in `lib/routeMeta` (parent + siblings under the same
+  // parent). Nothing is invented: a route with no declared parent produces no
+  // rows at all, so the palette never shows speculative filler.
+  const relatedRouteItems: PaletteItem[] = useMemo(() => {
+    if (query.trim()) return []
+    const sectionLabel = t('palette.section.related', 'Related to this page')
+    return getRelatedRoutes(location.pathname, { limit: RELATED_ROUTES_DISPLAY_LIMIT }).map(
+      (route): PaletteItem => ({
+        id: `related-route-${route.path}`,
+        label: t(route.i18nKey, route.defaultLabel) as string,
+        sublabel:
+          route.relation === 'parent'
+            ? t('palette.related.parent', 'Back to section')
+            : t('palette.related.sibling', 'Same section'),
+        section: sectionLabel,
+        icon: <Compass className="h-4 w-4" />,
+        type: 'navigate' as const,
+        keywords: ['related', route.relation, route.path],
+        action: () => go(route.path),
+      }),
+    )
+  }, [go, location.pathname, query, t])
 
   const commandItems: PaletteItem[] = useMemo(() => {
     if (vehicleList.length === 0) return []
@@ -369,7 +620,7 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       const item: PaletteItem = {
         id: `cmd-${cfg.command}`,
         label: t(cfg.labelKey, cfg.labelFallback),
-        section: t('palette.section.commands', 'Vehicle Commands'),
+        section: t('palette.section.commands', "Vehicle commands"),
         icon: getIconForConfig(cfg, def),
         keywords: cfg.keywords,
         type: 'command',
@@ -390,7 +641,7 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       .filter(v => v.id !== activeVehicleId)
       .map(v => ({
         id: `switch-vehicle-${v.id}`,
-        label: t('palette.cmd.switchVehicle', { name: v.display_name || v.vin, defaultValue: `Switch to ${v.display_name || v.vin}` }),
+        label: t('palette.cmd.switchVehicle', { name: v.display_name || v.vin, defaultValue: "Switch to {{name}}" }),
         section: t('palette.section.vehicles', 'Vehicles'),
         icon: <ArrowRightLeft className="h-4 w-4" />,
         type: 'vehicle-switch' as const,
@@ -399,6 +650,53 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
         action: () => switchActiveVehicle(v.id),
       }))
   }, [vehicleList, activeVehicleId, t, switchActiveVehicle])
+
+  const savedViewItems: PaletteItem[] = useMemo(
+    () =>
+      savedViewList.map((view) => {
+        const queryString = view.query.trim().replace(/^\?/, '')
+        const destination = queryString
+          ? `${view.route}?${queryString}`
+          : view.route
+        const id = `saved-view-${view.id}`
+        return {
+          id,
+          label: view.name,
+          section: t('palette.section.savedViews', 'Saved views'),
+          icon: <Bookmark className="h-4 w-4" />,
+          type: 'navigate' as const,
+          sublabel: view.route,
+          keywords: [
+            'saved',
+            'view',
+            view.name.replace(/[-_]+/g, ' '),
+            view.route,
+            view.query,
+            view.is_pinned ? 'pinned' : '',
+            view.is_default ? 'default' : '',
+          ].filter(Boolean),
+          action: () => {
+            recordCommandUse(id)
+            go(destination)
+          },
+        }
+      }),
+    [savedViewList, t, go],
+  )
+
+  const contextualActionItems: PaletteItem[] = useMemo(
+    () => [{
+      id: 'action.alerts.acknowledge',
+      label: t('palette.cmd.acknowledgeAlert', 'Acknowledge an alert'),
+      section: t('palette.section.actions', 'Actions'),
+      icon: <BellRing className="h-4 w-4" />,
+      type: 'registry',
+      sublabel: t('palette.acknowledgeAlert.hint', 'Choose from recent open alerts'),
+      keywords: ['acknowledge', 'alert', 'open', 'resolve', 'triage', 'respond'],
+      action: selectAlertToAcknowledge,
+    }],
+    [selectAlertToAcknowledge, t],
+  )
 
   // Static registry: theme, refresh, navigate-to-feature, etc. Keep them in
   // their own section so power users can scan for "preferences" and "actions".
@@ -445,6 +743,8 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
     const candidates: PaletteItem[] = [
       ...registryItems,
       ...vehicleSwitchItems,
+      ...savedViewItems,
+      ...contextualActionItems,
       ...navItems,
       ...commandItems,
     ]
@@ -454,7 +754,7 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       .filter(s => s.score > 0)
       .sort((a, b) => b.score - a.score)
       .slice(0, MOST_USED_MAX_DISPLAY)
-    const sectionLabel = t('palette.section.mostUsed', 'Most Used')
+    const sectionLabel = t('palette.section.mostUsed', "Most used")
     return ranked.map(({ item }): PaletteItem => ({
       ...item,
       // Re-key so React doesn't see the same id twice (the underlying item
@@ -462,7 +762,17 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       id: `most-used-${item.id}`,
       section: sectionLabel,
     }))
-  }, [query, recentVersion, registryItems, vehicleSwitchItems, navItems, commandItems, t])
+  }, [
+    query,
+    recentVersion,
+    registryItems,
+    vehicleSwitchItems,
+    savedViewItems,
+    contextualActionItems,
+    navItems,
+    commandItems,
+    t,
+  ])
 
   // ── Recent pages ──────────────────────────────────────────────────────────
   //
@@ -509,13 +819,28 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
     vehicleList.map(v => ({
       id: `vehicle-${v.id}`,
       label: v.display_name || v.vin,
-      section: t('palette.section.selectVehicle', 'Select Vehicle'),
+      section: t('palette.section.selectVehicle', "Select vehicle"),
       icon: <Car className="h-4 w-4" />,
       type: 'navigate' as const,
       sublabel: `${v.model ?? ''} · ${v.state ?? 'unknown'}`.trim(),
       action: () => { if (pendingCommand) executeCommand(pendingCommand, v.id) },
     })),
   [vehicleList, pendingCommand, executeCommand, t])
+
+  const alertItems: PaletteItem[] = useMemo(
+    () =>
+      openAlertList.map((alert) => ({
+        id: `acknowledge-alert-${alert.id}`,
+        label: alert.title?.trim() || t('operations.alerts.untitled', "untitled alert"),
+        section: t('palette.section.openAlerts', 'Open alerts'),
+        icon: <BellRing className="h-4 w-4" />,
+        type: 'command' as const,
+        sublabel: [alert.severity, alert.message].filter(Boolean).join(' · '),
+        keywords: [alert.type, alert.severity, alert.message].filter(Boolean),
+        action: () => acknowledgeAlert(alert),
+      })),
+    [acknowledgeAlert, openAlertList, t],
+  )
 
   // ── Live entity search ────────────────────────────────────────────────────
   //
@@ -543,12 +868,21 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
     return () => window.clearTimeout(handle)
   }, [scopedTerm])
 
-  const { data: searchData } = useGlobalSearch(debouncedQuery, {
+  const searchQuery = useGlobalSearch(debouncedQuery, {
     // When a scope is active the search hits are filtered out anyway —
     // skip the network round-trip entirely.
     disabled: mode !== 'search' || activeScope !== null,
     limit: 5,
   })
+  const searchState = useDataState(searchQuery)
+  const searchData = searchState.data
+  const remoteEnabled = mode === 'search' && activeScope === null && scopedTerm.trim().length >= 2
+  const debouncePending = scopedTerm.trim() !== debouncedQuery
+  const remotePending = remoteEnabled && (debouncePending || searchState.status === 'initial' || searchState.isRefreshing || searchQuery.isPlaceholderData)
+  const remoteFailed = remoteEnabled && !debouncePending && (searchState.fatalError !== null || searchState.refreshError !== null)
+  const remoteBlocked = remoteEnabled && !debouncePending && searchState.isRefreshBlocked
+  const retainedQuery = remotePending && (searchData?.hits?.length ?? 0) > 0 && searchData?.query !== scopedTerm.trim()
+  const remoteUnresolved = remotePending || remoteFailed || remoteBlocked
 
   const searchResultItems: PaletteItem[] = useMemo(() => {
     const hits = searchData?.hits ?? []
@@ -578,8 +912,32 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
   // state, where the user sees Most Used → Recent → Pages → … .
 
   const allItems = useMemo(
-    () => [...searchResultItems, ...mostUsedItems, ...recentPageItems, ...registryItems, ...vehicleSwitchItems, ...navItems, ...commandItems],
-    [searchResultItems, mostUsedItems, recentPageItems, registryItems, vehicleSwitchItems, navItems, commandItems],
+    () => [
+      ...searchResultItems,
+      ...mostUsedItems,
+      ...pinnedPageItems,
+      ...relatedRouteItems,
+      ...recentPageItems,
+      ...savedViewItems,
+      ...contextualActionItems,
+      ...registryItems,
+      ...vehicleSwitchItems,
+      ...navItems,
+      ...commandItems,
+    ],
+    [
+      searchResultItems,
+      mostUsedItems,
+      pinnedPageItems,
+      relatedRouteItems,
+      recentPageItems,
+      savedViewItems,
+      contextualActionItems,
+      registryItems,
+      vehicleSwitchItems,
+      navItems,
+      commandItems,
+    ],
   )
 
   const filtered = useMemo(() => {
@@ -635,7 +993,12 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
     return scored.map(s => s.cmd)
   }, [allItems, activeScope, scopedTerm, recentVersion])
 
-  const displayItems = mode === 'vehicle-select' ? vehicleItems : filtered
+  const displayItems =
+    mode === 'vehicle-select'
+      ? vehicleItems
+      : mode === 'alert-select'
+        ? alertItems
+        : filtered
 
   // Stable semantic key over the visible items. `displayItems` is a fresh
   // ternary on every render — even when its underlying memoised value is
@@ -663,7 +1026,7 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
   // change would otherwise undo the user's navigation.
   useEffect(() => { setSelectedIndex(0) }, [query, mode, displayItemIdsKey])
 
-  // Esc closes the palette (or pops vehicle-select mode). Esc fires from
+  // Esc closes the palette (or pops a contextual selection mode). Esc fires from
   // anywhere — closing modals from inside an input is expected, and the
   // palette's own input is the most common Esc target.
   useEffect(() => {
@@ -674,7 +1037,7 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       // keypress (open → immediately close), so this branch was removed.
       // See the `toggle-command-palette` listener below for the real wiring.
       if (e.key === 'Escape') {
-        if (mode === 'vehicle-select') {
+        if (mode !== 'search') {
           goBack()
         } else if (open && activeScope !== null) {
           // First ESC with an active scope clears the scope chip + term so
@@ -700,9 +1063,39 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
     return () => window.removeEventListener('toggle-command-palette', handleToggle as EventListener)
   }, [])
 
-  // Focus input when opened; close sidebar on mobile
+  // Focus input when opened; close sidebar on mobile. On close, focus returns
+  // to whatever owned it before the palette took over (the header trigger, a
+  // page action, …) so keyboard and screen-reader users never lose their place.
+  //
+  // The input focus is DELAYED (the panel mounts behind an entrance
+  // animation), which opens a race: a user who hits Escape — or clicks the
+  // backdrop — within that window would get their trigger focus restored, and
+  // then the stale timer would yank focus straight back into a palette that is
+  // already closing. `AnimatePresence` keeps the panel (and the input) mounted
+  // through the exit transition, so `inputRef.current` is still a live,
+  // connected node at that point and the steal really does happen.
+  //
+  // Three guards close it: the timer id is stored and cleared by the effect
+  // cleanup (so a close, a re-open, or an unmount all cancel it), an intent
+  // flag is cleared on close, and the callback itself re-checks that the
+  // palette still wants focus and that the input is still connected.
+  //
+  // The `onOpen` notification is separately guarded by `openNotifiedRef` so a
+  // StrictMode effect replay (or any other repeated setup for the same open
+  // epoch) announces the open exactly once. Rescheduling the focus timer on
+  // replay is harmless; telling the parent twice is not.
   useEffect(() => {
+    clearPendingInputFocus()
+
     if (open) {
+      const active = document.activeElement
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        !active.closest('[data-role="command-palette"]')
+      ) {
+        returnFocusRef.current = active
+      }
       // First-open instrumentation marks the "try-command-palette"
       // onboarding-checklist task as complete the moment
       // the user discovers the palette. Idempotent — only writes the flag the
@@ -712,10 +1105,62 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       setSelectedIndex(0)
       setMode('search')
       setPendingCommand(null)
-      onOpen?.()
-      setTimeout(() => inputRef.current?.focus(), 50)
+      if (!openNotifiedRef.current) {
+        openNotifiedRef.current = true
+        onOpenRef.current?.()
+      }
+      focusIntentRef.current = true
+      const panel = panelRef.current
+      returnFocusContainerRef.current = panel
+      const releaseGuard = activateShellOverlayGuard({
+        focusContainer: panel,
+        isOwnRoot: (element) => element.getAttribute('data-role') === 'command-palette',
+      })
+      focusTimeoutRef.current = window.setTimeout(() => {
+        focusTimeoutRef.current = null
+        if (!focusIntentRef.current) return
+        const input = inputRef.current
+        if (!input || !input.isConnected) return
+        input.focus()
+      }, PALETTE_INPUT_FOCUS_DELAY_MS)
+      return () => {
+        clearPendingInputFocus()
+        releaseGuard()
+      }
     }
-  }, [open, onOpen])
+
+    // Committed close ends the epoch: the next open is a new one and must
+    // notify again.
+    openNotifiedRef.current = false
+    focusIntentRef.current = false
+    const target = returnFocusRef.current
+    returnFocusRef.current = null
+    restoreShellFocus(returnFocusContainerRef.current, target, fallbackRef.current?.current ?? null)
+    returnFocusContainerRef.current = null
+    return undefined
+    // Keyed on `open` (plus a stable clearer) ONLY — see `onOpenRef` above for
+    // why the callback must not be a dependency.
+  }, [open, clearPendingInputFocus])
+
+  // `aria-modal="true"` is only truthful when the rest of the page is actually
+  // unreachable. The palette is not portaled to <body>, so we lean on the
+  // shared shell guard: Tab / Shift+Tab wrap inside the panel, and every
+  // ancestor-sibling outside the overlay is marked inert + aria-hidden while
+  // it is open. The guard deliberately does NOT move or restore focus — the
+  // effect above owns both and releases the guard before restoring focus.
+  //
+  // The backdrop shares `data-role="command-palette"` with the positioner and
+  // is exempted from inerting, otherwise `inert` would swallow the
+  // click-outside-to-close gesture.
+  // Only mode transitions transfer focus; opening retains its delayed timer.
+  const previousModeRef = useRef(mode)
+  useEffect(() => {
+    const previousMode = previousModeRef.current
+    previousModeRef.current = mode
+    if (!open || previousMode === mode) return
+    if (mode === 'search') inputRef.current?.focus()
+    else listRef.current?.focus()
+  }, [mode, open])
 
   // Keyboard nav within palette
   function handleInputKey(e: React.KeyboardEvent) {
@@ -730,10 +1175,16 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       if (maxIndex >= 0) {
         setSelectedIndex(prev => Math.max(Math.min(prev, maxIndex) - 1, 0))
       }
+    } else if (e.key === 'Home' && maxIndex >= 0) {
+      e.preventDefault()
+      setSelectedIndex(0)
+    } else if (e.key === 'End' && maxIndex >= 0) {
+      e.preventDefault()
+      setSelectedIndex(maxIndex)
     } else if (e.key === 'Enter' && displayItems[effectiveSelectedIndex]) {
       e.preventDefault()
       displayItems[effectiveSelectedIndex].action()
-    } else if (e.key === 'Backspace' && query === '' && mode === 'vehicle-select') {
+    } else if (e.key === 'Backspace' && query === '' && mode !== 'search') {
       e.preventDefault()
       goBack()
     } else if (e.key === 'Backspace' && activeScope !== null && scopedTerm === '' && mode === 'search') {
@@ -790,68 +1241,109 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
       {open && (
         <>
           <motion.div
-            initial={{ opacity: 0 }}
+            initial={reduce ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+            exit={{ opacity: reduce ? 1 : 0 }}
+            transition={{ duration: durationMs / 1000, ease: [0.2, 0, 0, 1] }}
             data-role="command-palette"
             // Not migrated to <Modal>: the command palette is its own
             // keyboard-driven primitive
             // with custom search behavior, multi-mode navigation, and a
             // distinct visual treatment (top-anchored card, not centered
             // dialog). New interactive dialogs MUST use <Modal>.
-            // eslint-disable-next-line no-restricted-syntax
-            className="fixed inset-0 z-[200] bg-[var(--bg-app)] backdrop-blur-sm dark:bg-[var(--surface-overlay)]"
+            className="fixed inset-0 z-command-palette-backdrop bg-[var(--surface-overlay)]"
             onClick={close}
           />
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95, y: -20 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: -20 }}
-            transition={{ type: 'spring', bounce: 0.15, duration: 0.3 }}
-            data-role="command-palette"
-            className="fixed left-4 right-4 top-[10%] z-[201] max-w-lg sm:left-1/2 sm:right-auto sm:top-[15%] sm:-translate-x-1/2 sm:w-[calc(100%-2rem)]"
+          <div
+            data-command-palette-positioner
+            // Viewport-centered at EVERY width and zoom level. The palette
+            // deliberately does NOT offset by the sidebar width: that made the
+            // panel jump horizontally the moment the `xl` breakpoint flipped
+            // (browser zoom changes the CSS viewport, so zooming alone moved
+            // the panel). `inset-0` + `overflow-y-auto` also keeps the whole
+            // panel reachable at 200% zoom instead of clipping past the fold.
+            //
+            // Phase-45 / Prompt 04: NOT migrated to <Modal>. The palette is a
+            // keyboard-driven system overlay with its own combobox/listbox
+            // semantics and top-anchored geometry; <Modal> centres and traps
+            // differently. The backdrop above is the click-out surface.
+            className="pointer-events-none fixed inset-0 z-command-palette-positioner flex items-start justify-center overflow-y-auto px-4 py-command-palette-viewport"
           >
-            <div className="overflow-hidden rounded-2xl border border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] shadow-2xl backdrop-blur-xl">
-              {/* Search input / vehicle-select header */}
-              <div className="flex items-center gap-3 border-b border-[var(--glass-border)] px-5 py-4">
-                {mode === 'vehicle-select' ? (
+            <motion.div
+              ref={panelRef}
+              initial={reduce ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: reduce ? 1 : 0 }}
+              transition={{ duration: durationMs / 1000, ease: [0.2, 0, 0, 1] }}
+              data-role="command-palette"
+              data-command-palette-panel
+              className="pointer-events-auto w-full max-w-lg"
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('palette.dialogLabel', 'Command palette')}
+                className="flex max-h-command-palette flex-col overflow-hidden rounded-panel border border-[var(--border-default)] bg-[var(--surface-1)] text-[var(--text-primary)] shadow-e3"
+              >
+              {/* Search input / contextual selection header */}
+              <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-3 border-b border-[var(--border-default)] px-4 py-4 sm:px-5">
+                {mode !== 'search' ? (
                   <>
-                    <button
+                    <Button
+                      type="button"
+                      variant="ghost"
                       onClick={goBack}
-                      className="flex-shrink-0 rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+                      aria-label={t('palette.back', 'Back')}
+                      className="min-h-11 min-w-11 shrink-0 p-1.5 md:min-h-9 md:min-w-9"
                     >
-                      <ChevronLeft className="h-5 w-5" />
-                    </button>
-                    <div className="flex-1 flex items-center gap-2">
-                      <Zap className="h-4 w-4 text-[var(--theme-primary)]" />
-                      <span className="text-sm text-[var(--text-secondary)]">
-                        {t('palette.selectVehicleFor', { command: pendingCommandLabel, defaultValue: `Send "${pendingCommandLabel}" to…` })}
-                      </span>
+                      <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+                    </Button>
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      {mode === 'vehicle-select'
+                        ? <Zap className="h-4 w-4 text-[var(--theme-primary)]" aria-hidden="true" />
+                        : <BellRing className="h-4 w-4 text-[var(--theme-primary)]" aria-hidden="true" />}
+                      <Text variant="bodySm" className="min-w-0 break-words">
+                        {mode === 'vehicle-select'
+                          ? t('palette.selectVehicleFor', { command: pendingCommandLabel, defaultValue: "Send \"{{command}}\" to…" })
+                          : t('palette.acknowledgeAlert.select', 'Choose an open alert to acknowledge')}
+                      </Text>
                     </div>
                   </>
                 ) : (
                   <>
                     <Search className="h-5 w-5 flex-shrink-0 text-[var(--text-muted)]" />
                     {activeScope !== null && (
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost"
+                        wrapLabel
                         onClick={() => {
                           setQuery('')
                           setSelectedIndex(0)
                           inputRef.current?.focus()
                         }}
-                        aria-label={t('palette.clearScope', { scope: getScopeMeta(activeScope).label, defaultValue: `Clear ${getScopeMeta(activeScope).label} filter` })}
-                        className="flex-shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-[rgba(var(--theme-primary-rgb),0.25)] bg-[rgba(var(--theme-primary-rgb),0.10)] px-2 py-1 text-[11px] font-medium text-[var(--theme-primary)] hover:bg-[rgba(var(--theme-primary-rgb),0.18)] transition-colors"
+                        aria-label={t('palette.clearScope', 'Clear {{scope}} filter', { scope: getScopeMeta(activeScope).label })}
+                        className="min-h-11 min-w-11 max-w-full gap-1.5 border border-[var(--border-default)] bg-[var(--surface-2)] px-2 py-1 md:min-h-9"
                         data-palette-scope-chip={activeScope}
                       >
                         <span className="font-mono">{getScopeMeta(activeScope).prefix}</span>
-                        <span>{t(`palette.scope.${activeScope}`, getScopeMeta(activeScope).label)}</span>
+                        <span className="min-w-0 break-words">{t(`palette.scope.${activeScope}`, getScopeMeta(activeScope).label)}</span>
                         <X className="h-3 w-3 opacity-70" aria-hidden />
-                      </button>
+                      </Button>
                     )}
-                    <div className="flex-1">
+                    <div className="min-w-0 flex-1 basis-40">
                       <Input
                         ref={inputRef}
+                        role="combobox"
+                        aria-label={t('search.input.label', 'Search query')}
+                        aria-expanded
+                        aria-controls={PALETTE_LISTBOX_ID}
+                        aria-autocomplete="list"
+                        aria-activedescendant={
+                          displayItems.length > 0
+                            ? paletteRowId(effectiveSelectedIndex)
+                            : undefined
+                        }
                         value={scopedTerm}
                         onChange={e => {
                           const next = e.target.value
@@ -869,127 +1361,199 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
                             ? t(`palette.placeholder.${activeScope}`, getScopeMeta(activeScope).placeholder)
                             : t('palette.placeholder', 'Search pages, commands…')
                         }
-                        className="!rounded-none !border-0 !bg-transparent !p-0 text-sm text-[var(--text-primary)] !shadow-none !ring-0 placeholder:text-[var(--text-muted)]"
+                        className="min-h-11 !rounded-none !border-0 !bg-transparent !p-0 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] md:min-h-10"
                       />
                     </div>
-                    <kbd className="hidden items-center gap-1 rounded-lg border border-[var(--glass-border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-[10px] text-[var(--text-muted)] sm:flex">
+                    <kbd className="hidden items-center gap-1 rounded-lg border border-[var(--glass-border)] bg-[var(--surface-2)] px-2 py-1 font-mono text-2xs text-[var(--text-muted)] sm:flex">
                       ESC
                     </kbd>
                   </>
                 )}
               </div>
 
+              {remoteUnresolved && (
+                <div role="status" aria-live="polite" className="flex flex-wrap items-center gap-2 px-4 py-2">
+                  <Text variant="bodySm" className="min-w-0 break-words">
+                    {remoteFailed
+                      ? searchState.hasData
+                        ? t('dataState.stale.message', 'The latest values are temporarily unavailable. Previously loaded data remains visible.')
+                        : t('search.error.message', 'The search service did not respond. Try again or refine your query.')
+                      : remoteBlocked
+                        ? searchState.hasData
+                          ? t('dataState.refreshBlocked.message', 'The device is offline, so this section is showing the last values it received.')
+                          : t('dataState.offline.title', 'Offline')
+                        : retainedQuery
+                          ? t('search.palette.retainedQuery', {
+                              previousQuery: searchData?.query,
+                              query: scopedTerm.trim(),
+                              defaultValue: 'Showing results for "{{previousQuery}}" while search for "{{query}}" is pending.',
+                            })
+                          : t('common.loading', 'Loading...')}
+                  </Text>
+                  {remoteFailed && searchState.retry && (
+                    <Button variant="ghost" className="min-h-11 md:min-h-10" onClick={searchState.retry}>
+                      {t('common.retry', 'Retry')}
+                    </Button>
+                  )}
+                </div>
+              )}
+              {[
+                { id: 'vehicles', state: vehiclesState, count: vehicleList.length,
+                  visible: mode === 'vehicle-select' || (mode === 'search' && (activeScope === null || activeScope === 'vehicle-switch')),
+                  label: t('palette.section.vehicles', 'Vehicles'), empty: t('palette.noVehicles', 'No vehicles available') },
+                { id: 'saved-views', state: savedViewsState, count: savedViewList.length,
+                  visible: mode === 'search' && (activeScope === null || activeScope === 'navigate'),
+                  label: t('palette.section.savedViews', 'Saved views'), empty: t('savedViews.empty', 'No saved views yet') },
+                { id: 'alerts', state: alertsState, count: openAlertList.length, visible: mode === 'alert-select',
+                  label: t('palette.section.openAlerts', 'Open alerts'), empty: t('palette.acknowledgeAlert.empty', 'No open alerts to acknowledge') },
+              ].map(({ id, state, count, visible, label, empty }) => visible && (
+                state.status !== 'ok' || (count === 0 && (mode !== 'search' || !scopedTerm))
+              ) ? (
+                <section key={id} aria-label={label} className="min-w-0 px-4 py-2">
+                  <Text variant="label" color="secondary">{label}</Text>
+                  <SourceContent
+                    state={state.fatalError ? 'error' : !state.hasData ? 'loading' : count === 0 && state.status === 'ok' ? 'empty' : 'ready'}
+                    label={label} emptyMessage={empty}
+                    errorMessage={id === 'alerts'
+                      ? t('palette.acknowledgeAlert.error', 'Open alerts are unavailable right now')
+                      : t('dataState.unavailable.message', 'A required service is unavailable. This section will recover when the dependency returns.')}
+                    error={state.fatalError}
+                    errorRecovery={{ onRetry: state.retry ?? undefined }}
+                    loadingContent={<Skeleton className="h-11 w-full" />}
+                  >
+                    <StaleRefreshWarning state={state} label={label} />
+                  </SourceContent>
+                </section>
+              ) : null)}
               {/* Results */}
-              <div ref={listRef} className="max-h-80 overflow-y-auto py-2 px-2" onKeyDown={mode === 'vehicle-select' ? handleInputKey : undefined}>
-                {displayItems.length === 0 ? (
-                  <div className="py-8 text-center text-sm text-[var(--text-muted)]">
-                    {mode === 'vehicle-select'
-                      ? t('palette.noVehicles', 'No vehicles available')
-                      : activeScope !== null && !scopedTerm
+              <div
+                ref={listRef}
+                id={PALETTE_LISTBOX_ID}
+                role="listbox"
+                tabIndex={-1}
+                aria-label={t('palette.resultsLabel', 'Results')}
+                aria-activedescendant={mode !== 'search' && displayItems.length > 0 ? paletteRowId(effectiveSelectedIndex) : undefined}
+                className="max-h-80 min-h-0 overflow-y-auto px-2 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--focus-ring)]"
+                onKeyDown={mode !== 'search' ? handleInputKey : undefined}
+              >
+                {displayItems.length === 0 ? remoteUnresolved
+                  || (mode === 'vehicle-select' && (vehiclesState.status !== 'ok' || vehicleList.length === 0))
+                  || (mode === 'alert-select' && (alertsState.status !== 'ok' || openAlertList.length === 0)) ? null : (
+                  <Text as="div" variant="bodySm" className="break-words py-8 text-center text-[var(--text-muted)]">
+                    {activeScope !== null && !scopedTerm
                         ? t(`palette.scope.${activeScope}.empty`, {
                             scope: getScopeMeta(activeScope).label,
                             defaultValue: `No ${getScopeMeta(activeScope).label.toLowerCase()} available`,
                           })
-                        : t('palette.noResults', { query: scopedTerm || query, defaultValue: `No results for "${scopedTerm || query}"` })
+                        : t('palette.noResults', { query: scopedTerm || query, defaultValue: "No results for \"{{query}}\"" })
                     }
-                  </div>
+                  </Text>
                 ) : (
                   groupedItems.map((group, groupIndex) => (
-                    <div key={`${group.section}-${groupIndex}`}>
-                      <div className="px-4 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    <div key={`${group.section}-${groupIndex}`} role="group" aria-label={group.section}>
+                      <Text as="div" variant="label" className="break-words px-4 pt-3 pb-1">
                         {group.section}
-                      </div>
+                      </Text>
                       {group.items.map(({ item, globalIndex }) => {
                         const isCommand = item.type === 'command'
                         const isSelected = globalIndex === effectiveSelectedIndex
                         return (
-                          <button
+                          <Button
+                            variant="ghost"
                             key={item.id}
+                            id={paletteRowId(globalIndex)}
+                            role="option"
+                            type="button"
+                            // Options are NOT in the tab order: the ARIA
+                            // combobox pattern navigates them with Arrow keys
+                            // via `aria-activedescendant`. Keeping them
+                            // tabbable would also make Tab cycle through
+                            // dozens of rows inside the focus trap.
+                            tabIndex={-1}
                             data-palette-row={globalIndex}
+                            data-palette-selected={isSelected || undefined}
+                            aria-selected={isSelected}
                             aria-current={isSelected || undefined}
                             onClick={item.action}
                             onMouseEnter={() => setSelectedIndex(globalIndex)}
                             className={cn(
-                              'flex w-full items-center gap-3 rounded-xl px-4 py-3 text-left text-sm transition-colors min-h-[44px]',
+                              'flex h-auto min-h-11 w-full items-center justify-start gap-3 whitespace-normal rounded-shape-sm px-4 py-3 text-start',
                               isSelected
-                                ? 'bg-[rgba(var(--theme-primary-rgb),0.10)] text-[var(--text-primary)] ring-1 ring-[rgba(var(--theme-primary-rgb),0.18)]'
+                                ? 'bg-[var(--surface-2)] text-[var(--text-primary)]'
                                 : 'text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]'
                             )}
                           >
-                            <span className={cn(
-                              'flex-shrink-0',
-                              isCommand
-                                ? isSelected ? 'text-[var(--theme-primary)]' : 'text-[var(--theme-primary)] opacity-70'
-                                : isSelected ? 'text-[var(--theme-primary)]' : 'text-[var(--text-muted)]'
-                            )}>
+                            <span className="shrink-0 text-[var(--text-muted)]" aria-hidden="true">
                               {item.icon}
                             </span>
                             <div className="flex-1 min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="font-medium truncate">{item.label}</span>
+                              <div className="flex min-w-0 items-start gap-2">
+                                <Text variant="bodySm" className="min-w-0 break-words font-medium">{item.label}</Text>
                                 {isCommand && (
-                                  <Zap className="h-3 w-3 flex-shrink-0 text-[var(--theme-primary)] opacity-70" />
+                                  <Zap className="h-3 w-3 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
                                 )}
                               </div>
                               {item.sublabel && (
-                                <span className="block truncate text-[11px] text-[var(--text-muted)]">
+                                <Text variant="caption" className="block break-words">
                                   {item.sublabel}
-                                </span>
+                                </Text>
                               )}
                             </div>
                             {item.shortcut && (
-                              <kbd
-                                aria-label={t('palette.shortcut', { keys: item.shortcut, defaultValue: `Shortcut: ${item.shortcut}` })}
-                                className="hidden flex-shrink-0 rounded-md border border-[var(--glass-border)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:inline-flex"
+                              <Text as="kbd" variant="caption" mono
+                                aria-label={t('palette.shortcut', { keys: item.shortcut, defaultValue: "Shortcut: {{keys}}" })}
+                                className="hidden shrink-0 rounded-shape-sm border border-[var(--border-default)] bg-[var(--surface-2)] px-1.5 py-0.5 sm:inline-flex"
                               >
                                 {item.shortcut}
-                              </kbd>
+                              </Text>
                             )}
                             {isSelected && (
-                              <ArrowRight className="h-3.5 w-3.5 flex-shrink-0 text-[var(--theme-primary)]" />
+                              <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)] rtl:rotate-180" aria-hidden="true" />
                             )}
-                          </button>
+                          </Button>
                         )
                       })}
                     </div>
                   ))
                 )}
                 {showViewAllResults && mode === 'search' && (
-                  <div className="border-t border-[var(--glass-border)] mt-1 pt-2">
-                    <button
+                  <div className="border-t border-[var(--border-default)] mt-1 pt-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
                       onClick={() => go(`/search?q=${encodeURIComponent(debouncedQuery)}`)}
-                      className="flex w-full items-center justify-between gap-3 rounded-xl px-4 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
+                      className="flex h-auto min-h-11 w-full items-center justify-between gap-3 whitespace-normal rounded-shape-sm px-4 py-2 text-start text-[var(--text-secondary)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
                     >
-                      <span className="flex items-center gap-2">
-                        <Search className="h-3.5 w-3.5" />
-                        {t('search.palette.viewAll', { query: debouncedQuery, defaultValue: `View all results for "${debouncedQuery}"` })}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <Text variant="bodySm" className="min-w-0 break-words">{t('search.palette.viewAll', { query: debouncedQuery, defaultValue: "View all results for \"{{query}}\"" })}</Text>
                       </span>
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 rtl:rotate-180" aria-hidden="true" />
+                    </Button>
                   </div>
                 )}
               </div>
 
               {/* Footer */}
-              <div className="border-t border-[var(--glass-border)] px-5 py-3 text-[10px] text-[var(--text-muted)]">
+              <Text as="div" variant="caption" className="shrink-0 border-t border-[var(--glass-border)] px-4 py-3">
                 <div className="flex items-center gap-4 flex-wrap">
                   <span className="flex items-center gap-1">
-                    <kbd className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono">↑↓</kbd> {t('palette.navigate', 'Navigate')}
+                    <Text as="kbd" variant="caption" mono className="rounded-shape-sm bg-[var(--surface-2)] px-1.5 py-0.5">↑↓</Text> {t('palette.navigate', 'Navigate')}
                   </span>
                   <span className="flex items-center gap-1">
-                    <kbd className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono">↵</kbd> {t('palette.select', 'Select')}
+                    <Text as="kbd" variant="caption" mono className="rounded-shape-sm bg-[var(--surface-2)] px-1.5 py-0.5">↵</Text> {t('palette.select', 'Select')}
                   </span>
                   <span className="flex items-center gap-1">
-                    <kbd className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono">ESC</kbd>{' '}
-                    {mode === 'vehicle-select'
+                    <Text as="kbd" variant="caption" mono className="rounded-shape-sm bg-[var(--surface-2)] px-1.5 py-0.5">ESC</Text>{' '}
+                    {mode !== 'search'
                       ? t('palette.back', 'Back')
                       : activeScope !== null
                         ? t('palette.clearFilter', 'Clear filter')
                         : t('palette.close', 'Close')}
                   </span>
                   {mode === 'search' && vehicleList.length > 0 && (
-                    <span className="ml-auto flex items-center gap-1 text-[var(--theme-primary)]">
-                      <Zap className="h-3 w-3" /> {vehicleList.length} {vehicleList.length === 1 ? t('palette.vehicle', 'vehicle') : t('palette.vehicles', 'vehicles')}
+                    <span className="ms-auto flex items-center gap-1">
+                      <Zap className="h-3 w-3 shrink-0" aria-hidden="true" /> {vehicleList.length} {vehicleList.length === 1 ? t('palette.vehicle', 'vehicle') : t('palette.vehicles', 'vehicles')}
                     </span>
                   )}
                 </div>
@@ -998,53 +1562,36 @@ export function CommandPalette({ onOpen }: CommandPaletteProps) {
                     distracting from search results. */}
                 {mode === 'search' && activeScope === null && query === '' && (
                   <div
-                    className="mt-2 flex items-center gap-3 flex-wrap text-[var(--text-muted)]"
+                    className="mt-2 flex flex-wrap items-center gap-3"
                     data-palette-scope-hints
                   >
-                    <span className="text-[10px] uppercase tracking-wider opacity-70">
+                    <Text variant="caption">
                       {t('palette.filterBy', 'Filter')}
-                    </span>
+                    </Text>
                     {PALETTE_SCOPE_HINTS.map(hint => (
-                      <button
+                      <Button
                         key={hint.scope}
                         type="button"
+                        variant="ghost"
                         onClick={() => {
                           setQuery(`${hint.prefix} `)
                           setSelectedIndex(0)
                           inputRef.current?.focus()
                         }}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] hover:bg-[var(--surface-2)] hover:text-[var(--text-secondary)] transition-colors"
+                        className="h-auto min-h-11 min-w-11 max-w-full flex-wrap justify-start gap-1 whitespace-normal px-2 py-2 text-start text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-secondary)]"
                       >
-                        <kbd className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px]">{hint.prefix}</kbd>
-                        <span>{t(`palette.scope.${hint.scope}`, hint.label)}</span>
-                      </button>
+                        <Text as="kbd" variant="caption" mono className="shrink-0 rounded-shape-sm bg-[var(--surface-2)] px-1.5 py-0.5">{hint.prefix}</Text>
+                        <Text variant="caption" className="min-w-0 break-words">{t(`palette.scope.${hint.scope}`, hint.label)}</Text>
+                      </Button>
                     ))}
                   </div>
                 )}
+              </Text>
               </div>
-            </div>
-          </motion.div>
+            </motion.div>
+          </div>
         </>
       )}
     </AnimatePresence>
   )
 }
-
-// ─── Trigger button for the sidebar ─────────────────────────────────────────
-
-export function CommandPaletteTrigger() {
-  return (
-    <button
-      type="button"
-      onClick={() => window.dispatchEvent(new CustomEvent('toggle-command-palette'))}
-      className="flex w-full items-center gap-3 rounded-xl border border-[var(--glass-border)] bg-[var(--surface-1)] px-4 py-2.5 text-sm text-[var(--text-muted)] transition-all hover:border-[var(--theme-primary)] hover:text-[var(--text-secondary)]"
-    >
-      <Search className="h-4 w-4" />
-      <span className="flex-1 text-left">Search...</span>
-      <kbd className="hidden items-center gap-0.5 rounded-md border border-[var(--glass-border)] bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:flex">
-        <Command className="h-2.5 w-2.5" />K
-      </kbd>
-    </button>
-  )
-}
-

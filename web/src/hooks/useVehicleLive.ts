@@ -1,11 +1,46 @@
 import { useEffect, useCallback, useState, useRef } from 'react'
 import { useRealtimeEvents } from './useRealtimeEvents'
+import { useLiveRecovery } from './useLiveRecovery'
 import { useVehicleLiveSignals } from '@/api/hooks/useTelemetry'
+import { telemetryKeys } from '@/api/hooks/useTelemetry'
 import { parseEnumBool, parseBuckleStatus } from '../lib/parseEnums'
+
+interface LiveObservation<T> {
+  present: boolean
+  valid: boolean
+  value: T | null
+}
+
+export const LIVE_FRESHNESS_MS = 120_000
+
+export interface LiveFieldProvenance {
+  observedAtMs: number | null
+  ageMs: number | null
+  source: string
+  receivedAtMs: number
+}
+
+type AdvisorProvenance = Partial<Record<'batteryLevel' | 'chargeLimitSoc' | 'isCharging', LiveFieldProvenance>>
+
+export function liveFieldAge(provenance: LiveFieldProvenance | undefined, nowMs: number): number | null {
+  if (!provenance || provenance.observedAtMs == null || provenance.observedAtMs > nowMs) return null
+  return Math.max(
+    nowMs - provenance.observedAtMs,
+    (provenance.ageMs ?? 0) + Math.max(0, nowMs - provenance.receivedAtMs),
+  )
+}
+
+export function isLiveFieldFresh(provenance: LiveFieldProvenance | undefined, nowMs: number): boolean {
+  const age = liveFieldAge(provenance, nowMs)
+  return age != null && age <= LIVE_FRESHNESS_MS
+    && (provenance?.source === 'l1' || provenance?.source === 'timestamp')
+}
 
 /**
  * Vehicle live state from the in-memory SignalStore via SSE.
  * Always complete — never has null fields for known signals.
+ * Advisor observations distinguish missing/invalid evidence from measured zero
+ * and retain percentage precision independently of the rounded display fields.
  * Replaces polling multiple endpoints every 3-5 seconds.
  */
 export interface VehicleLiveState {
@@ -18,6 +53,7 @@ export interface VehicleLiveState {
 
   // Battery / Range
   batteryLevel: number
+  batteryLevelObservation: LiveObservation<number>
   soc: number
   idealRange: number
   ratedRange: number
@@ -65,8 +101,15 @@ export interface VehicleLiveState {
   chargeRate: number
   chargerPower: number
   chargeLimitSoc: number
+  chargeLimitSocObservation: LiveObservation<number>
   timeToFullCharge: number
   isCharging: boolean
+  isChargingObservation: LiveObservation<boolean>
+  chargePortLatch: string
+  packCurrent: number
+  packVoltage: number
+  fsdDistanceM: number
+  drivingDistanceM: number
 
   // Security
   locked: boolean
@@ -128,6 +171,7 @@ export interface VehicleLiveState {
   europeVehicle: boolean
   rightHandDrive: boolean
   remoteStartEnabled: boolean
+  remoteStartActive: boolean
   offroadLightbar: boolean
 
   // Navigation
@@ -141,8 +185,15 @@ export interface VehicleLiveState {
   locatedAtWork: boolean
   locatedAtFavorite: boolean
   gpsState: string
+  gpsAccuracyM: number
   originLatitude: number
   originLongitude: number
+  gradeEstimatePct: number
+  maxSpeedToDestinationMps: number
+  semiCruiseSpeedLimitMps: number
+  lifetimeEnergyChargedWh: number
+  brickSocMinPct: number
+  nominalFullPackEnergyWh: number
 
   // Software Update (live progress)
   swUpdateVersion: string
@@ -150,6 +201,8 @@ export interface VehicleLiveState {
   swUpdateInstallPct: number
   swUpdateExpectedMin: number
   swUpdateScheduledStart: string
+  swUpdateAvailable: boolean
+  swUpdateInProgress: boolean
 
   // User Preferences (from car)
   setting24HourTime: boolean
@@ -161,11 +214,15 @@ export interface VehicleLiveState {
   // Meta
   lastUpdated: Date | null
   signalCount: number
+  advisorProvenance: AdvisorProvenance
 }
 
 const EMPTY_STATE: VehicleLiveState = {
   speed: 0, odometer: 0, gear: '', power: 0, heading: 0,
   batteryLevel: 0, soc: 0, idealRange: 0, ratedRange: 0, estRange: 0, energyRemaining: 0,
+  batteryLevelObservation: { present: false, valid: false, value: null },
+  chargeLimitSocObservation: { present: false, valid: false, value: null },
+  isChargingObservation: { present: false, valid: false, value: null },
   latitude: 0, longitude: 0,
   insideTemp: 0, outsideTemp: 0, hvacPower: false, fanSpeed: 0,
   hvacACEnabled: false, hvacAutoMode: '', hvacFanStatus: 0,
@@ -179,6 +236,7 @@ const EMPTY_STATE: VehicleLiveState = {
   autoSeatClimateLeft: false, autoSeatClimateRight: false, seatVentEnabled: false,
   chargeState: '', detailedChargeState: '', chargerVoltage: 0, chargeAmps: 0,
   chargeRate: 0, chargerPower: 0, chargeLimitSoc: 0, timeToFullCharge: 0, isCharging: false,
+  chargePortLatch: '', packCurrent: 0, packVoltage: 0, fsdDistanceM: 0, drivingDistanceM: 0,
   locked: false, sentryMode: false, doorState: '', centerDisplay: '',
   fdWindow: '', fpWindow: '', rdWindow: '', rpWindow: '',
   guestMode: false, guestMobileAccess: '', valetMode: false, serviceMode: false,
@@ -193,16 +251,77 @@ const EMPTY_STATE: VehicleLiveState = {
   isolationResistance: 0,
   vehicleName: '', carType: '', version: '', wheelType: '', exteriorColor: '',
   trim: '', roofColor: '', efficiencyPackage: '', rearSeatHeaters: '', sunroofInstalled: '',
-  europeVehicle: false, rightHandDrive: false, remoteStartEnabled: false, offroadLightbar: false,
+  europeVehicle: false, rightHandDrive: false, remoteStartEnabled: false, remoteStartActive: false, offroadLightbar: false,
   destinationName: '', destinationLatitude: 0, destinationLongitude: 0,
   distanceToArrival: 0, minutesToArrival: 0, routeLine: '',
   locatedAtHome: false, locatedAtWork: false, locatedAtFavorite: false,
-  gpsState: '', originLatitude: 0, originLongitude: 0,
+  gpsState: '', gpsAccuracyM: 0, originLatitude: 0, originLongitude: 0,
+  gradeEstimatePct: 0, maxSpeedToDestinationMps: 0, semiCruiseSpeedLimitMps: 0,
+  lifetimeEnergyChargedWh: 0, brickSocMinPct: 0, nominalFullPackEnergyWh: 0,
   swUpdateVersion: '', swUpdateDownloadPct: 0, swUpdateInstallPct: 0,
   swUpdateExpectedMin: 0, swUpdateScheduledStart: '',
+  swUpdateAvailable: false, swUpdateInProgress: false,
   setting24HourTime: false, settingChargeUnit: '', settingDistanceUnit: '',
   settingTemperatureUnit: '', settingTirePressureUnit: '',
   lastUpdated: null, signalCount: 0,
+  advisorProvenance: {},
+}
+
+function parseLiveSignals(raw: Record<string, unknown>, receivedAtMs: number) {
+  const flat: Record<string, unknown> = {}
+  const metadata: Record<string, LiveFieldProvenance> = {}
+  for (const [key, entry] of Object.entries(raw)) {
+    const envelope = entry != null && typeof entry === 'object' && 'value' in entry
+      ? entry as Record<string, unknown>
+      : null
+    flat[key] = envelope ? envelope.value : entry
+    const timestamp = envelope?.timestamp ?? envelope?.ts
+    const parsedTimestamp = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
+    const observedAtMs = Number.isFinite(parsedTimestamp) && parsedTimestamp > 0 ? parsedTimestamp : null
+    metadata[key] = {
+      observedAtMs,
+      ageMs: typeof envelope?.age_ms === 'number' && Number.isFinite(envelope.age_ms) && envelope.age_ms >= 0
+        ? envelope.age_ms : null,
+      source: typeof envelope?.source === 'string' ? envelope.source : observedAtMs == null ? 'unknown' : 'timestamp',
+      receivedAtMs,
+    }
+  }
+  const parsed = parseSignals(flat)
+  const provenance: AdvisorProvenance = {}
+  if (parsed.batteryLevelObservation) provenance.batteryLevel = metadata.BatteryLevel
+  if (parsed.chargeLimitSocObservation) provenance.chargeLimitSoc = metadata.ChargeLimitSoc
+  if (parsed.isChargingObservation) {
+    // The status is authoritative when valid; otherwise current supplies the evidence.
+    const status = typeof flat.DetailedChargeState === 'string'
+      ? flat.DetailedChargeState.replace(/^DetailedChargeState/, '') : ''
+    const statusValid = ['Charging', 'Starting', 'Complete', 'Stopped', 'Disconnected', 'NoPower'].includes(status)
+    const statusCharging = status === 'Charging' || status === 'Starting'
+    provenance.isCharging = statusValid && (statusCharging || !(typeof flat.ChargeAmps === 'number' && flat.ChargeAmps > 1))
+      ? metadata.DetailedChargeState : metadata.ChargeAmps ?? metadata.DetailedChargeState
+  }
+  return { parsed, provenance }
+}
+
+function mergeAdvisorProvenance(previous: VehicleLiveState, parsed: Partial<VehicleLiveState>, provenance: AdvisorProvenance, raw?: Record<string, unknown>) {
+  const merged = { ...previous.advisorProvenance }
+  const fields = [
+    ['batteryLevel', 'batteryLevelObservation'],
+    ['chargeLimitSoc', 'chargeLimitSocObservation'],
+    ['isCharging', 'isChargingObservation'],
+  ] as const
+  for (const [field, observation] of fields) {
+    const incoming = provenance[field]
+    if (!incoming) continue
+    // Repeated untimed full-state values do not refresh a retained observation.
+    const unchanged = parsed[observation]?.value === previous[observation].value
+      && parsed[observation]?.valid === previous[observation].valid
+    const keys = field === 'batteryLevel' ? ['BatteryLevel']
+      : field === 'chargeLimitSoc' ? ['ChargeLimitSoc'] : ['DetailedChargeState', 'ChargeAmps']
+    const untimedScalar = raw != null && keys.every(key => raw[key] == null || typeof raw[key] !== 'object')
+    if (untimedScalar && incoming.observedAtMs == null && incoming.source === 'unknown' && unchanged && merged[field]) continue
+    merged[field] = incoming
+  }
+  return merged
 }
 
 function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
@@ -216,6 +335,16 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
     return typeof v === 'string' ? v : ''
   }
   const bool = (key: string): boolean => parseEnumBool(raw[key])
+  const present = (key: string): boolean => Object.prototype.hasOwnProperty.call(raw, key)
+  const finiteNumber = (key: string): number | null => {
+    const value = raw[key]
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  }
+  const percentageObservation = (key: string): LiveObservation<number> => {
+    const value = finiteNumber(key)
+    const valid = value != null && value >= 0 && value <= 100
+    return { present: true, valid, value: valid ? value : null }
+  }
 
   // Driving
   if (raw['VehicleSpeed'] != null) s.speed = n('VehicleSpeed')
@@ -232,6 +361,7 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
 
   // Battery
   if (raw['BatteryLevel'] != null) s.batteryLevel = Math.round(n('BatteryLevel'))
+  if (present('BatteryLevel')) s.batteryLevelObservation = percentageObservation('BatteryLevel')
   if (raw['Soc'] != null) s.soc = n('Soc')
   if (raw['IdealBatteryRange'] != null) s.idealRange = n('IdealBatteryRange')
   if (raw['RatedRange'] != null) s.ratedRange = n('RatedRange')
@@ -285,12 +415,33 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
   if (raw['DCChargingPower'] != null) s.chargerPower = n('DCChargingPower')
   else if (raw['ACChargingPower'] != null) s.chargerPower = n('ACChargingPower')
   if (raw['ChargeLimitSoc'] != null) s.chargeLimitSoc = Math.round(n('ChargeLimitSoc'))
+  if (present('ChargeLimitSoc')) s.chargeLimitSocObservation = percentageObservation('ChargeLimitSoc')
   if (raw['TimeToFullCharge'] != null) s.timeToFullCharge = n('TimeToFullCharge')
+  if (raw['ChargePortLatch'] != null) s.chargePortLatch = str('ChargePortLatch')
+  if (raw['PackCurrent'] != null) s.packCurrent = n('PackCurrent')
+  if (raw['PackVoltage'] != null) s.packVoltage = n('PackVoltage')
+  if (raw['SelfDrivingMilesSinceReset'] != null) s.fsdDistanceM = n('SelfDrivingMilesSinceReset')
+  if (raw['MilesSinceReset'] != null) s.drivingDistanceM = n('MilesSinceReset')
   
-  // Derive isCharging
+  // Derive isCharging from the live charge signals. Only override when a
+  // charge-related signal is present in this update so the merge in
+  // useVehicleLive preserves the last known value between partial updates
+  // instead of leaving a stale `true` after charging stops.
   const dcs = str('DetailedChargeState')
-  if (dcs.includes('Charging') || dcs.includes('Starting')) s.isCharging = true
-  else if (n('ChargeAmps') > 1) s.isCharging = true
+  if (raw['DetailedChargeState'] != null || raw['ChargeAmps'] != null) {
+    s.isCharging = dcs.includes('Charging') || dcs.includes('Starting') || n('ChargeAmps') > 1
+  }
+  if (present('DetailedChargeState') || present('ChargeAmps')) {
+    const chargeStatus = dcs.replace(/^DetailedChargeState/, '')
+    const statusValid = ['Charging', 'Starting', 'Complete', 'Stopped', 'Disconnected', 'NoPower'].includes(chargeStatus)
+    const amps = finiteNumber('ChargeAmps')
+    const valid = statusValid || amps != null
+    s.isChargingObservation = {
+      present: true,
+      valid,
+      value: valid ? (statusValid && (chargeStatus === 'Charging' || chargeStatus === 'Starting')) || (amps != null && amps > 1) : null,
+    }
+  }
 
   // Security
   if (raw['Locked'] != null) s.locked = bool('Locked')
@@ -355,6 +506,7 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
   if (raw['EuropeVehicle'] != null) s.europeVehicle = bool('EuropeVehicle')
   if (raw['RightHandDrive'] != null) s.rightHandDrive = bool('RightHandDrive')
   if (raw['RemoteStartEnabled'] != null) s.remoteStartEnabled = bool('RemoteStartEnabled')
+  if (raw['RemoteStartActive'] != null) s.remoteStartActive = bool('RemoteStartActive')
   if (raw['OffroadLightbarPresent'] != null) s.offroadLightbar = bool('OffroadLightbarPresent')
 
   // Navigation
@@ -371,6 +523,13 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
   if (raw['LocatedAtWork'] != null) s.locatedAtWork = bool('LocatedAtWork')
   if (raw['LocatedAtFavorite'] != null) s.locatedAtFavorite = bool('LocatedAtFavorite')
   if (raw['GpsState'] != null) s.gpsState = str('GpsState')
+  if (raw['GpsAccuracyMeters'] != null) s.gpsAccuracyM = n('GpsAccuracyMeters')
+  if (raw['GradeEstimatePercent'] != null) s.gradeEstimatePct = n('GradeEstimatePercent')
+  if (raw['MaxSpeedToReachDestinationMph'] != null) s.maxSpeedToDestinationMps = n('MaxSpeedToReachDestinationMph')
+  if (raw['SemiCruiseSpeedLimitMph'] != null) s.semiCruiseSpeedLimitMps = n('SemiCruiseSpeedLimitMph')
+  if (raw['LifetimeEnergyChargedKwh'] != null) s.lifetimeEnergyChargedWh = n('LifetimeEnergyChargedKwh')
+  if (raw['BrickSocMinPercent'] != null) s.brickSocMinPct = n('BrickSocMinPercent')
+  if (raw['NominalFullPackEnergyKwh'] != null) s.nominalFullPackEnergyWh = n('NominalFullPackEnergyKwh')
   if (raw['OriginLocation'] != null && typeof raw['OriginLocation'] === 'object') {
     const orig = raw['OriginLocation'] as Record<string, unknown>
     if (orig['latitude'] != null) s.originLatitude = orig['latitude'] as number
@@ -383,6 +542,8 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
   if (raw['SoftwareUpdateInstallationPercentComplete'] != null) s.swUpdateInstallPct = n('SoftwareUpdateInstallationPercentComplete')
   if (raw['SoftwareUpdateExpectedDurationMinutes'] != null) s.swUpdateExpectedMin = n('SoftwareUpdateExpectedDurationMinutes')
   if (raw['SoftwareUpdateScheduledStartTime'] != null) s.swUpdateScheduledStart = str('SoftwareUpdateScheduledStartTime')
+  if (raw['SoftwareUpdateAvailable'] != null) s.swUpdateAvailable = bool('SoftwareUpdateAvailable')
+  if (raw['SoftwareUpdateInProgress'] != null) s.swUpdateInProgress = bool('SoftwareUpdateInProgress')
 
   // User Preferences
   if (raw['Setting24HourTime'] != null) s.setting24HourTime = bool('Setting24HourTime')
@@ -396,7 +557,7 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
 
 /**
  * Hook that provides always-complete vehicle live state via SSE.
- * Merges incoming signal updates into the state — never loses known values.
+ * Retains known values within one vehicle identity; a scope change resets them.
  * 
  * Usage:
  * ```
@@ -406,11 +567,30 @@ function parseSignals(raw: Record<string, unknown>): Partial<VehicleLiveState> {
  */
 export function useVehicleLive(vehicleId?: number) {
   const [state, setState] = useState<VehicleLiveState>({ ...EMPTY_STATE })
-  const stateRef = useRef(state)
-  stateRef.current = state
+  const identityRef = useRef({ vehicleId })
+  const liveVehicleIdRef = useRef(vehicleId)
+  const identityChanged = identityRef.current.vehicleId !== vehicleId
+  if (identityChanged) {
+    // Reset before children can consume the new scope. A new token also
+    // rejects old callbacks after an A → B → A selection sequence.
+    identityRef.current = { vehicleId }
+    liveVehicleIdRef.current = vehicleId
+    setState({ ...EMPTY_STATE })
+  }
+  const identity = identityRef.current
   const { data: initialLiveSignals } = useVehicleLiveSignals(vehicleId)
 
+  // Redis Pub/Sub does not replay: every `vehicle_update` published while the
+  // EventSource was down is gone. Re-read the canonical live endpoint on
+  // reconnect so a silent 40-second gap cannot leave this state object
+  // permanently behind with no visible symptom.
+  useLiveRecovery({
+    queryKeys: [telemetryKeys.liveSignals(vehicleId)],
+    enabled: vehicleId != null && vehicleId > 0,
+  })
+
   const handleUpdate = useCallback((data: unknown) => {
+    if (identityRef.current !== identity) return
     const update = data as { vehicle_id?: number; state?: Record<string, unknown>; signals?: Record<string, unknown> }
     if (vehicleId && update.vehicle_id !== vehicleId) return
 
@@ -418,40 +598,44 @@ export function useVehicleLive(vehicleId?: number) {
     const raw = update.state || update.signals
     if (!raw) return
 
-    const parsed = parseSignals(raw)
-    setState(prev => ({
-      ...prev,
+    const receivedAtMs = Date.now()
+    const { parsed, provenance } = parseLiveSignals(raw, receivedAtMs)
+    const changedLiveVehicle = liveVehicleIdRef.current !== update.vehicle_id
+    liveVehicleIdRef.current = update.vehicle_id
+    setState(prev => identityRef.current !== identity ? prev : ({
+      ...(!vehicleId && changedLiveVehicle ? EMPTY_STATE : prev),
       ...parsed,
-      lastUpdated: new Date(),
+      advisorProvenance: mergeAdvisorProvenance(!vehicleId && changedLiveVehicle ? EMPTY_STATE : prev, parsed, provenance, raw),
+      lastUpdated: new Date(receivedAtMs),
       signalCount: Object.keys(raw).length,
     }))
-  }, [vehicleId])
+  }, [vehicleId, identity])
 
   const { connected } = useRealtimeEvents({
     onVehicleUpdate: handleUpdate,
+    onSignalChange: (data: unknown) => {
+      if (data == null || typeof data !== 'object') return
+      const event = data as Record<string, unknown>
+      if (typeof event.field !== 'string') return
+      handleUpdate({ vehicle_id: event.vehicle_id, signals: { [event.field]: event } })
+    },
     enabled: true,
   })
 
   useEffect(() => {
-    if (!initialLiveSignals?.signals) return
+    if (vehicleId == null || !initialLiveSignals?.signals) return
+    if (initialLiveSignals.vehicle_id != null && initialLiveSignals.vehicle_id !== vehicleId) return
 
-    const flat: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(initialLiveSignals.signals)) {
-      if (v && typeof v === 'object' && 'value' in (v as Record<string, unknown>)) {
-        flat[k] = (v as Record<string, unknown>).value
-      } else {
-        flat[k] = v
-      }
-    }
-
-    const parsed = parseSignals(flat)
-    setState(prev => ({
+    const receivedAtMs = Date.now()
+    const { parsed, provenance } = parseLiveSignals(initialLiveSignals.signals, receivedAtMs)
+    setState(prev => identityRef.current !== identity ? prev : ({
       ...prev,
       ...parsed,
-      lastUpdated: new Date(),
-      signalCount: Object.keys(flat).length,
+      advisorProvenance: mergeAdvisorProvenance(prev, parsed, provenance),
+      lastUpdated: new Date(receivedAtMs),
+      signalCount: Object.keys(initialLiveSignals.signals!).length,
     }))
-  }, [initialLiveSignals])
+  }, [initialLiveSignals, vehicleId, identity])
 
-  return { state, connected }
+  return { state: identityChanged ? EMPTY_STATE : state, connected }
 }

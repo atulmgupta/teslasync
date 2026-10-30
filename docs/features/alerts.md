@@ -9,15 +9,55 @@ If you want one paragraph: **rules fire when typed predicates over live signals 
 | Piece                    | What it is                                                                  | Where it lives                                     |
 | ------------------------ | --------------------------------------------------------------------------- | -------------------------------------------------- |
 | Alert rule               | Typed predicate + scope + throttle config                                   | `alert_rules` table; UI at **Alert Studio**         |
-| Alert (firing)           | An instance of a rule that became true                                      | `alerts` table; UI at **Alerts**                    |
+| Alert (firing)           | An alert-backed notification event                                          | Unified **Notifications → Inbox**                  |
 | Notification channel     | A way to deliver an alert (email, push, webhook, Pushover, Discord, etc.)   | `notification_channels` table; UI at **Notifications** |
-| Notification log         | One row per delivery attempt with provider response                         | `notification_logs` table                          |
+| Notification event       | One recorded trigger, even without a configured channel; alert-backed events can be acknowledged | Unified **Inbox** and activity report |
+| Notification delivery    | One recorded attempt per configured channel, correlated to its trigger when available | Delivery statistics in the activity report |
 | Automation               | A workflow that reacts to a trigger and runs a chain of actions             | `automations` table; UI at **Automations**          |
 | Guard Mode               | A special anti-theft/panic vehicle workflow                                 | `guard_mode_*` tables; UI at **Guard Mode**         |
 
 ## Rules are typed, not free-form
 
 TeslaSync does not accept arbitrary JavaScript or JSONPath for rule conditions. Every rule is a typed CTI (Conditional Trigger Intent) contract: a known operator over a known signal with a known parameter shape. The supported operators are documented in the Alert Studio UI itself — they appear in the dropdowns because they're enumerated in code.
+
+In Alert Studio, **Templates** opens the searchable rule gallery. The category filters show the number of templates in each category and wrap on narrow screens; selecting a category narrows the gallery without changing any saved rule.
+
+### Message formatting
+
+Message placeholder examples, preset examples, live previews, Test Message, and
+delivered rule notifications use the same server-side renderer and persisted
+Settings preferences: decimal precision, locale (language fallback), distance,
+temperature, pressure, currency symbol, and timezone. Changing preferences
+refreshes editor examples and previews; it does not rewrite saved templates.
+
+Telemetry measurements and rule thresholds remain raw SI. Conversion happens
+only when rendering message text, using signal metadata (including Pa pressure,
+boolean HVAC state, and range-added-per-hour semantics). Computed metrics retain
+their existing registry unit contracts and are converted at this same display
+boundary; this does not change metric API values or comparisons.
+
+Bare measurement placeholders include the selected display unit. A compatible
+literal unit in a custom template, such as `{{Value}} km/h` or `{{Soc}}%`, owns
+that unit: the value is rendered in it without adding another suffix. Numeric
+text, booleans, identifiers, and unknown placeholders are preserved. Null or
+nonfinite measurements render as `—`, not zero. `{{Now}}` retains its RFC3339
+representation in the chosen timezone; `{{NowRFC3339}}` explicitly provides the raw
+UTC instant. Use `{{NowDisplay}}` to honor Settings' relative/absolute timestamp
+preference. `{{NowAbsolute}}`, `{{NowRelative}}`, `{{NowDate}}`,
+`{{NowDateShort}}`, and `{{NowTime}}` explicitly select the corresponding existing
+date presentation without inventing additional persisted settings.
+
+Display dates use the seven locale choices offered by General Settings, including
+their month names, field order, and 12/24-hour cycle. Relative timestamps use the
+same minute/hour/day thresholds and seven-day date fallback as the shared frontend
+formatter. Display timezone resolution uses vehicle timezone (including event
+dispatch's vehicle lookup), configured user timezone as fallback, or explicit UTC.
+IANA timezone rules handle DST. Unknown/invalid timezone data falls back to UTC;
+browser-only timezone detection is not available to background workers, so select
+a persisted user timezone for consistent browser/worker output.
+
+The canonical notification title remains nonempty even when **Include title**
+is off; that toggle only suppresses the separate header on supporting transports.
 
 Why this matters:
 
@@ -45,7 +85,7 @@ sequenceDiagram
     participant Tel as Telemetry ingest
     participant L1 as signal.Store
     participant Eval as Typed-rule evaluator
-    participant DB as alerts table
+    participant DB as notification history
     participant Disp as Notification dispatcher
     participant Ch as Channels
     participant Auto as Automation engine
@@ -53,10 +93,10 @@ sequenceDiagram
     Tel->>L1: Update signal X
     L1-->>Eval: Subscriber callback
     Eval->>Eval: Re-evaluate rules touching X
-    Eval->>DB: Insert alert row (if predicate true & throttle clears)
-    DB-->>Disp: New alert
+    Eval-->>Disp: Trigger alert (if predicate true & throttle clears)
+    Disp->>DB: Record trigger once (including no-channel events)
     Disp->>Ch: Fan-out to user's channels
-    Ch-->>DB: Write notification_log row per attempt
+    Ch-->>DB: Record each delivery attempt separately
     DB-->>Auto: New alert may also trigger automations
 ```
 

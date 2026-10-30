@@ -1,4 +1,6 @@
 export { default as LiveMotorStatus } from './LiveMotorStatus';
+export { default as RideOverview } from './RideOverview';
+export { default as PowertrainSummary } from './PowertrainSummary';
 export { default as GForcePanel } from './GForcePanel';
 export { default as PedalUsage } from './PedalUsage';
 export { default as SpeedGearPanel } from './SpeedGearPanel';
@@ -9,3 +11,5 @@ export { default as SummaryStats } from './SummaryStats';
 export { default as DrivingCoachSection } from './DrivingCoachSection';
 export { default as DriveAnalyticsSection } from './DriveAnalyticsSection';
 export { default as DrivingTips } from './DrivingTips';
+export { default as GrokDynamicsBriefing } from './GrokDynamicsBriefing';
+export { default as DynamicsTripToolbar } from './DynamicsTripToolbar';

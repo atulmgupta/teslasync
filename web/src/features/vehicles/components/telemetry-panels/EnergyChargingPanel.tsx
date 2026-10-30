@@ -4,29 +4,31 @@ import { cn } from '@/lib/cn'
 import { GlassPanel } from '@/components/ui'
 import { MetricCard } from '@/components/data-display'
 import { EmptyState } from '@/components/feedback'
-import { fmtNumber, fmtWithUnit } from '@/lib/numberFormat'
+
 import { useUnits } from '@/hooks/useUnits'
 import type { ChargingTelemetry } from '@/api/types'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 interface EnergyChargingPanelProps {
   chargingTelemetry: ChargingTelemetry | null | undefined
 }
 
 export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation()
-  const { formatSpeed } = useUnits()
+  const { formatSpeed, formatPower, formatEnergy } = useUnits()
 
   return (
     <GlassPanel className="p-6 h-full">
       <h3 className="section-title flex items-center gap-2 mb-5">
-        <BatteryCharging className="h-4 w-4 text-cyan-300" />{' '}
-        {t('telemetry.energyCharging', 'Energy & Charging')}
+        <BatteryCharging className="h-4 w-4 text-cyan-300" aria-hidden="true" />{' '}
+        {t('telemetry.energyCharging', 'Energy & charging')}
       </h3>
       {chargingTelemetry ? (
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <MetricCard
-              label={t('telemetry.chargerVoltage', 'Charger Voltage')}
+              label={t('telemetry.chargerVoltage', 'Charger voltage')}
               value={
                 chargingTelemetry.charger_voltage != null
                   ? fmtNumber(chargingTelemetry.charger_voltage)
@@ -35,7 +37,7 @@ export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelPr
               subtitle="V"
             />
             <MetricCard
-              label={t('telemetry.chargerCurrent', 'Charger Current')}
+              label={t('telemetry.chargerCurrent', 'Charger current')}
               value={
                 chargingTelemetry.charger_actual_current != null
                   ? fmtNumber(chargingTelemetry.charger_actual_current)
@@ -47,22 +49,22 @@ export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelPr
 
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--text-muted)]">
-              {t('telemetry.chargerPower', 'Charger Power')}
+              {t('telemetry.chargerPower', 'Charger power')}
             </span>
             <span className="text-sm font-mono text-[var(--text-primary)]">
               {chargingTelemetry.charger_power_w != null
-                ? `${fmtWithUnit(chargingTelemetry.charger_power_w, 'kW')}`
+                ? formatPower(chargingTelemetry.charger_power_w)
                 : '—'}
             </span>
           </div>
 
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--text-muted)]">
-              {t('telemetry.energyAdded', 'Energy Added')}
+              {t('telemetry.energyAdded', 'Energy added')}
             </span>
             <span className="text-sm font-mono text-[var(--text-primary)]">
               {chargingTelemetry.charge_energy_added_wh != null
-                ? `${fmtWithUnit(chargingTelemetry.charge_energy_added_wh, 'kWh')}`
+                ? formatEnergy(chargingTelemetry.charge_energy_added_wh)
                 : '—'}
             </span>
           </div>
@@ -70,11 +72,11 @@ export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelPr
           {/* Charging State */}
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--text-muted)]">
-              {t('telemetry.chargingState', 'Charging State')}
+              {t('telemetry.chargingState', 'Charging state')}
             </span>
             <span
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold border',
+                'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border',
                 chargingTelemetry.charging_state === 'Charging'
                   ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-400'
                   : chargingTelemetry.charging_state === 'Complete'
@@ -89,7 +91,7 @@ export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelPr
           {/* Battery level */}
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--text-muted)]">
-              {t('telemetry.batteryLevel', 'Battery Level')}
+              {t('telemetry.batteryLevel', 'Battery level')}
             </span>
             <span className="text-sm font-mono text-[var(--text-primary)]">
               {chargingTelemetry.battery_level != null
@@ -101,7 +103,7 @@ export function EnergyChargingPanel({ chargingTelemetry }: EnergyChargingPanelPr
           {/* Charge rate */}
           <div className="flex items-center justify-between">
             <span className="text-xs text-[var(--text-muted)] flex items-center gap-1">
-              <Zap className="h-3 w-3" /> {t('telemetry.chargeRate', 'Charge Rate')}
+              <Zap className="h-3 w-3" aria-hidden="true" /> {t('telemetry.chargeRate', 'Charge rate')}
             </span>
             <span className="text-sm font-mono text-[var(--text-primary)]">
               {chargingTelemetry.range_added_meters_per_hour != null

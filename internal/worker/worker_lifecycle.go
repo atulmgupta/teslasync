@@ -9,11 +9,10 @@ import (
 
 	vehiclemodel "github.com/ev-dev-labs/teslasync/internal/models/vehicle"
 
-	settingsmodel "github.com/ev-dev-labs/teslasync/internal/models/settings"
-
 	authmodel "github.com/ev-dev-labs/teslasync/internal/models/auth"
 
 	"github.com/ev-dev-labs/teslasync/internal/config"
+	"github.com/ev-dev-labs/teslasync/internal/tesla"
 	"github.com/rs/zerolog/log"
 )
 
@@ -136,23 +135,30 @@ func (w *Worker) pollAllVehicles(ctx context.Context) {
 		return
 	}
 
-	// Load polling config for this cycle (per-vehicle configs are in the
-	// polling_config table; the worker still uses the legacy feature-flag
-	// struct for endpoint selection until the full migration is complete).
-	defaultPC := settingsmodel.DefaultPollingConfig()
-	pc := &defaultPC
+	// Endpoint selection is installation-wide; per-vehicle intervals remain
+	// in polling_config. Do not poll with defaults when the setting is unreadable.
+	controls, err := w.settingsRepo.GetEndpointControls(ctx)
+	if err != nil {
+		log.Error().Err(err).Msg("endpoint controls unavailable — skipping poll cycle")
+		return
+	}
+	pc := &controls
 	w.pollingConfig = pc
+	if !pc.AutoPollingEnabled {
+		log.Debug().Msg("Fleet API automatic polling disabled; token refresh remains active")
+		return
+	}
 
 	// When fleet telemetry is primary, periodically discover new vehicles
 	// via a lightweight ListVehicles call (no per-vehicle data fetching).
 	// Skipped if vehicle_discovery is disabled in polling config.
-	if pc.VehicleDiscovery && w.FleetTelemetryEnabled && time.Since(w.lastDiscovery) >= w.discoveryInterval {
+	if pc.PollsEndpoint("vehicles.list") && w.FleetTelemetryEnabled && time.Since(w.lastDiscovery) >= w.discoveryInterval {
 		w.discoverVehicles(ctx)
 		w.lastDiscovery = time.Now()
 	}
 
 	// Skip vehicle data polling if all sub-endpoints are disabled
-	if !pc.HasAnyVehicleDataEndpoint() {
+	if len(pc.EnabledAutoVehicleDataEndpoints()) == 0 {
 		log.Debug().Msg("all vehicle_data sub-endpoints disabled — skipping poll cycle")
 		return
 	}
@@ -161,6 +167,13 @@ func (w *Worker) pollAllVehicles(ctx context.Context) {
 	if err != nil {
 		log.Error().Err(err).Msg("failed to list vehicles for polling")
 		return
+	}
+	if w.PollEngine != nil {
+		vins := make([]string, 0, len(vehicles))
+		for _, vehicle := range vehicles {
+			vins = append(vins, vehicle.VIN)
+		}
+		w.PollEngine.ReconcileFleet(vins)
 	}
 
 	for _, vehicle := range vehicles {
@@ -233,7 +246,7 @@ func (w *Worker) discoverVehicles(ctx context.Context) {
 	listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	teslaVehicles, err := w.teslaClient.ListVehicles(listCtx)
+	teslaVehicles, err := w.teslaClient.ListVehicles(tesla.AutomaticPollingContext(listCtx))
 	if err != nil {
 		log.Warn().Err(err).Msg("fleet telemetry: vehicle discovery failed")
 		return
@@ -268,6 +281,41 @@ func (w *Worker) pollVehicleSafe(ctx context.Context, vehicle *vehiclemodel.Vehi
 		}
 	}()
 	w.pollVehicle(ctx, vehicle)
+}
+
+// HealthSnapshot reports how many vehicles the worker has ever recorded a
+// polling outcome for ("tracked") and how many of those currently have at
+// least degradedThreshold consecutive failures ("degraded"). It is the
+// probe the API server's health watchdog (internal/app) uses for the
+// "worker" component — see runHealthWatchdogTick.
+//
+// Semantics are deliberately conservative:
+//   - A vehicle fully covered by Fleet Telemetry streaming (so the
+//     worker never polls it — see IsVehicleStreaming/FleetTelemetryEnabled)
+//     never appears in vehicleHealth, so tracked stays 0 for an
+//     all-streaming fleet. tracked==0 means "no signal", not "healthy" —
+//     callers must NOT call RecordSuccess in that case.
+//   - degraded only counts vehicles at or above degradedThreshold
+//     consecutive failures, matching resilience.HealthMonitor's own
+//     degraded bar so the two layers agree on what "degraded" means.
+//   - Failure is reported only when EVERY tracked vehicle is degraded —
+//     a single flaky vehicle must not flip the whole worker component
+//     unhealthy; a fleet-wide failure (e.g. Tesla API outage, invalid
+//     token) degrades every polled vehicle at once and IS worth
+//     surfacing.
+func (w *Worker) HealthSnapshot(degradedThreshold int) (tracked, degraded int) {
+	if w == nil {
+		return 0, 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, vh := range w.vehicleHealth {
+		tracked++
+		if vh.consecFails >= degradedThreshold {
+			degraded++
+		}
+	}
+	return tracked, degraded
 }
 
 // recordVehicleFailure applies exponential backoff for a repeatedly failing vehicle.

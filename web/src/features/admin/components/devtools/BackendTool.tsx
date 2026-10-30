@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { useMutation } from '@tanstack/react-query'
 import { Play } from 'lucide-react'
 import { Button, Badge } from '@/components/ui'
+import { getErrorMessage } from '@/lib/errorMessage'
 import { ToolCard } from './ToolCard'
 import { ResultPanel } from './ResultPanel'
 import { apiFetch } from './helpers'
@@ -29,8 +30,16 @@ export function BackendTool({
 }: BackendToolProps) {
   const { t } = useTranslation()
   const mutation = useMutation({
+    networkMode: 'always',
     mutationFn: () => apiFetch(endpoint, method, bodyBuilder?.()),
   })
+
+  const result = mutation.data
+  const rawError: unknown = mutation.error ?? result?.error
+  const hasError = mutation.isError || Boolean(rawError)
+  const errorText = hasError
+    ? getErrorMessage(rawError, t('devtools.backendTool.requestFailed', 'Request failed'))
+    : undefined
 
   return (
     <ToolCard icon={icon} color={color} title={title} description={description}>
@@ -43,20 +52,23 @@ export function BackendTool({
           onClick={() => mutation.mutate()}
           icon={<Play className="h-3.5 w-3.5" />}
         >
-          {t('Run')}
+          {t('devtools.backendTool.run', 'Run')}
         </Button>
-        {mutation.data && (
-          <Badge variant={mutation.data.error ? 'danger' : 'success'} size="sm" dot>
-            {mutation.data.error ? t('Failed') : t('Success')}
+        {(result || hasError) && (
+          <Badge
+            variant={hasError ? 'danger' : 'success'}
+            size="sm"
+            dot
+            role="status"
+          >
+            {hasError
+              ? t('devtools.backendTool.failed', 'Failed')
+              : t('devtools.backendTool.success', 'Success')}
           </Badge>
         )}
       </div>
-      {mutation.data && (
-        <ResultPanel
-          title={title}
-          data={mutation.data.error ? undefined : mutation.data}
-          error={typeof mutation.data.error === 'string' ? mutation.data.error : undefined}
-        />
+      {(result || hasError) && (
+        <ResultPanel title={title} data={hasError ? undefined : result} error={errorText} />
       )}
     </ToolCard>
   )

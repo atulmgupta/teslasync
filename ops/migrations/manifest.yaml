@@ -1,0 +1,524 @@
+# OPS-04 — Migration review manifest.
+#
+# Every schema migration added after `baseline_version` MUST have an entry
+# here recording the four review dimensions the gate enforces:
+#
+#   forward_compatible  — can the PREVIOUS application revision still run
+#                         against the NEW schema? (Required for canary /
+#                         rolling deploys, where both revisions are live.)
+#   rollback_notes      — what an operator must do if the deploy is rolled
+#                         back after this migration applied.
+#   expected_duration   — measured or estimated apply time on production
+#                         data volumes.
+#   lock_risk           — none | low | medium | high, with the locks taken.
+#
+# Enforced by `go run ./cmd/ops-gate -check migrations`, which additionally
+# runs static SQL lock-risk analysis over EVERY migration and fails when a
+# declared lock_risk is weaker than the statically detected one.
+version: 1
+
+# Migrations at or below this version predate the manifest and are exempt
+# from the entry requirement (they still get static analysis, reported as
+# advisories).
+#
+# THE RATCHET IS ENFORCED, not merely asserted. A static gate cannot read
+# git history, so it cannot distinguish a legitimate baseline from one
+# raised this morning to skip a review. Instead both boundary values are
+# pinned in `internal/ops/migrations.go`
+# (`PinnedMigrationBaseline` / `PinnedBackfillThrough`) and the gate fails
+# if this file disagrees with them. Raising the baseline therefore needs a
+# reviewed Go change as well as a YAML change — it cannot be done in a
+# one-character diff.
+#
+# What this does NOT prove: that the pre-baseline migrations were ever
+# reviewed. They were not; they predate the manifest. The baseline is an
+# honest "we start from here", not a claim about history.
+baseline_version: 229
+
+# Entries at or below this version were backfilled from static analysis
+# when the manifest was introduced, so they may use the `ops-gate-backfill`
+# reviewer sentinel. Anything above it MUST name a real GitHub handle.
+# Also pinned in code (see above).
+backfill_through: 231
+
+# The review fields the gate requires on every non-exempt entry.
+review_requirements:
+  - forward_compatible
+  - rollback_notes
+  - expected_duration
+  - lock_risk
+  - reviewed_by
+
+lock_risk_levels: [none, low, medium, high]
+
+# Static analysis rules. `detects` is documentation; the implementation
+# lives in internal/ops/migrations.go and is covered by unit tests so the
+# two cannot silently diverge.
+static_rules:
+  - id: index-without-concurrently
+    level: high
+    detects: CREATE INDEX on a pre-existing table without CONCURRENTLY (ShareLock blocks writes).
+  - id: not-null-without-default
+    level: high
+    detects: ALTER TABLE ... ADD COLUMN ... NOT NULL without DEFAULT (full table rewrite on PG < 11 semantics / validation scan).
+  - id: column-type-change
+    level: high
+    detects: ALTER TABLE ... ALTER COLUMN ... TYPE (AccessExclusiveLock + rewrite).
+  - id: drop-column-or-table
+    level: medium
+    detects: DROP COLUMN / DROP TABLE (AccessExclusiveLock, irreversible data loss).
+  - id: validated-constraint
+    level: medium
+    detects: ADD CONSTRAINT ... CHECK/FOREIGN KEY without NOT VALID (full scan under lock).
+  - id: unqualified-dml
+    level: medium
+    detects: UPDATE or DELETE without a WHERE clause (whole-table row locks).
+  - id: create-table-only
+    level: none
+    detects: Migration only creates new objects — no lock contention with live traffic.
+
+migrations:
+  - version: 230
+    name: onboarding_setup_state
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Purely additive: creates `onboarding_state` and seeds a single row.
+      The previous application revision never reads or writes the table,
+      so old and new pods coexist safely.
+    rollback_notes: >-
+      `migrate down 1` drops `onboarding_state`. Safe to leave applied on
+      rollback — the old revision ignores it. Only drop the table if the
+      feature is abandoned; dropping it loses the operator's
+      "setup completed" acknowledgement and re-shows the onboarding wizard.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: >-
+      CREATE TABLE + two guarded INSERTs against a brand-new relation.
+      No lock is taken on any table serving live traffic.
+    reversible: true
+    reviewed_by: ops-gate-backfill
+    reviewed_on: "2026-08-26"
+
+  - version: 231
+    name: data_repair_cases
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Adds four new tables plus two indexes on the existing `drives` and
+      `charging_sessions` tables. No existing column is altered or
+      dropped, so the previous revision's queries and INSERTs are
+      unaffected and old/new pods coexist.
+    rollback_notes: >-
+      `migrate down 1` drops the four data_repair_* tables and the two
+      helper indexes. PREFER LEAVING IT APPLIED on an application
+      rollback — the old revision simply never touches the tables, while
+      dropping them destroys any operator case history and quarantine
+      rows recorded since the deploy. Only run the down migration when
+      the feature is being permanently removed, and export
+      `data_repair_cases` / `data_repair_quarantine` first.
+    expected_duration: seconds to minutes
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: >-
+      `CREATE INDEX ... ON drives` and `CREATE INDEX ... ON
+      charging_sessions` are NOT CONCURRENTLY, so each takes a SHARE lock
+      that blocks writes to those tables for the duration of the build.
+      On a large fleet history this can stall telemetry-driven session
+      writes. Mitigation for future re-application: build both indexes
+      with CREATE INDEX CONCURRENTLY outside the migration transaction,
+      or schedule the deploy in a low-ingest window.
+    reversible: true
+    reviewed_by: ops-gate-backfill
+    reviewed_on: "2026-08-26"
+
+  - version: 232
+    name: signal_log_normalization_version
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Adds two nullable provenance columns and a defensive update trigger to
+      `signal_log`. The previous application revision omits both columns, so
+      old and new pods can write concurrently during a rolling deployment.
+      If an old pod overwrites a row written by a new pod, the unchanged
+      attestation token causes the trigger to clear the trusted version.
+    rollback_notes: >-
+      Leave the migration applied if the application is rolled back. Older
+      revisions ignore the nullable column, while dropping it destroys the
+      provenance needed to keep legacy unit conversions out of analytics.
+      Only run the down migration if the provenance contract is permanently
+      abandoned.
+    expected_duration: seconds to minutes
+    duration_basis: estimate
+    lock_risk: medium
+    lock_details: >-
+      ALTER TABLE ADD COLUMN takes an ACCESS EXCLUSIVE lock on the signal_log
+      hypertable and TimescaleDB propagates the nullable metadata columns and
+      trigger to existing chunks. There is no default, validation scan, or row
+      rewrite, so hold time should be brief; deploy during a low-ingest window
+      and let the migration complete before starting new pods.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-08-28"
+
+  - version: 233
+    name: tesla_api_budget_usage
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Purely additive: creates one new aggregate table that previous application
+      revisions do not read or write. Old and new pods can coexist during a
+      rolling deployment without changing any existing query or write path.
+    rollback_notes: >-
+      Leave the table applied when rolling the application back. Older
+      revisions ignore it, while retaining the rows preserves the current
+      billing-period evidence. Drop it only if Fleet API budget enforcement is
+      permanently removed; doing so deletes spend counters for prior UTC days.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: >-
+      CREATE TABLE and COMMENT operate only on a new relation and take no lock
+      on tables serving live traffic.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-08-28"
+
+  - version: 234
+    name: signal_log_ingest_provenance
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Adds nullable signal_log metadata, a NOT VALID CHECK constraint, and the
+      independent signal_transport_evidence hypertable. Previous writers omit
+      the columns and cannot populate the evidence table. If one overwrites a
+      new writer's typed payload, the guard clears source-time/receipt evidence
+      before the capture trigger runs, preventing a false transport claim.
+      New writers retain one HTTP and one MQTT observation per source key
+      without changing signal_log's canonical primary key.
+    rollback_notes: >-
+      Prefer leaving this additive migration applied during an application
+      rollback; older writers safely ignore the nullable columns and the guard
+      prevents them from retaining trusted provenance after a payload change.
+      Down drops the capture trigger and evidence hypertable, then restores the
+      exact 000232 normalization-only trigger body before dropping DT-01
+      columns. This permanently removes independent transport evidence.
+    expected_duration: seconds to minutes
+    duration_basis: estimate
+    lock_risk: medium
+    lock_details: >-
+      ALTER TABLE metadata and CREATE TRIGGER take an ACCESS EXCLUSIVE lock on
+      signal_log and may propagate to TimescaleDB chunks. The new hypertable
+      and its vehicle/source-time-leading primary index contain no existing
+      rows. Existing columns have no defaults and the CHECK is NOT VALID, so
+      there is no signal_log rewrite or validation scan; deploy in a
+      low-ingest window before rolling new pods.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-08-29"
+
+  - version: 235
+    name: charge_autopilot_profiles
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Purely additive CREATE TABLE for per-vehicle charge autopilot profiles.
+      Previous application revisions never read or write the table.
+    rollback_notes: >-
+      Leave the table applied on application rollback. Drop only if the
+      feature is permanently removed; doing so deletes operator profiles.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE on a new relation; no lock on live traffic tables.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 236
+    name: tco_ledger_entries
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Additive ledger table plus indexes on the new relation only.
+    rollback_notes: >-
+      Prefer leaving applied. Down drops operator-entered TCO ledger rows.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE and indexes on a brand-new relation.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 237
+    name: fleet_driver_guardrails
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Adds nullable columns and a CHECK on fleet_drivers. Old writers omit
+      the columns; new CHECKs allow NULL so previous pods coexist.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops guardrail columns and the CHECK.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: medium
+    lock_details: >-
+      ALTER TABLE ADD COLUMN (nullable) plus ADD CONSTRAINT CHECK without
+      NOT VALID. Brief ACCESS EXCLUSIVE / validation scan on fleet_drivers.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 238
+    name: ocpp_integration
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New OCPP CSMS tables only. Previous revisions do not touch them.
+    rollback_notes: >-
+      Leave applied unless OCPP support is abandoned; down drops charge-point
+      history.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations only.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 239
+    name: session_share_tokens
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      Adds nullable charging_session_id, drops drive_id NOT NULL, and adds a
+      CHECK that exactly one target is set. Existing drive-only rows remain
+      valid. Old writers that always set drive_id still satisfy the CHECK.
+    rollback_notes: >-
+      Leave applied if share links for charging sessions may exist. Down
+      restores drive_id NOT NULL and drops charging_session_id.
+    expected_duration: seconds
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: >-
+      ALTER TABLE plus CREATE INDEX on existing share_tokens without
+      CONCURRENTLY (SHARE lock). ADD CONSTRAINT CHECK validates existing rows.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 240
+    name: stormguard
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New stormguard_config and stormguard_events tables only.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops config and event history.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 241
+    name: comfort
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New comfort_config and comfort_runs tables only.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops preconditioning config and runs.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 242
+    name: journey
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New journey_sessions and journey_plan_versions tables only.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops planned journeys and plan history.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-13"
+
+  - version: 243
+    name: journey_checklist
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New journey_checklist_runs table only.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops checklist run history.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-14"
+
+  - version: 244
+    name: journey_checkpoints
+    forward_compatible: true
+    forward_compatibility_notes: >-
+      New journey_checkpoints table only.
+    rollback_notes: >-
+      Leave applied on rollback. Down drops live trail checkpoints.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: none
+    lock_details: CREATE TABLE / INDEX on new relations.
+    reversible: true
+    reviewed_by: "@atulmgupta"
+    reviewed_on: "2026-09-14"
+
+  - version: 245
+    name: alert_packs
+    forward_compatible: true
+    forward_compatibility_notes: New installation and membership tables; ordinary alert rules unchanged.
+    rollback_notes: Leave applied on rollback. Down removes pack tracking, never alert rules.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: low
+    lock_details: Creates two empty tables and an index; foreign keys briefly lock referenced tables.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-18"
+
+  - version: 246
+    name: alert_rule_channels
+    forward_compatible: true
+    forward_compatibility_notes: Nullable channel selection preserves existing all-channel delivery.
+    rollback_notes: Leave applied on rollback. Older binaries ignore channel selections and deliver to all channels; disable restricted rules before rollback. Down removes selections.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: low
+    lock_details: Brief ACCESS EXCLUSIVE lock for nullable column addition; no table rewrite.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-18"
+
+  - version: 247
+    name: tesla_stream_usage
+    forward_compatible: true
+    forward_compatibility_notes: New stream usage evidence table; existing service/ts audit index reused. Removes automatic API log chunk expiry to preserve Tesla history.
+    rollback_notes: Leave applied during binary rollback to preserve accumulated evidence. Down drops stream evidence and restores 365-day log expiry; only run with explicit approval.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: low
+    lock_details: Indexes only the new empty table; retention policy removal is metadata-only.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-22"
+
+  - version: 248
+    name: notification_trigger_reporting
+    forward_compatible: true
+    forward_compatibility_notes: Nullable trigger correlation and event type do not change old writers or readers.
+    rollback_notes: Leave applied on binary rollback to preserve attribution. Down removes newly collected metadata only if explicitly approved.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: low
+    lock_details: Two nullable columns take a brief ACCESS EXCLUSIVE metadata lock; no table rewrite or backfill.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-22"
+
+  - version: 249
+    name: notification_event_rows
+    forward_compatible: false
+    forward_compatibility_notes: Old binaries scan channel_id into non-nullable Go ints and cannot read new event rows.
+    requires_downtime: true
+    rollback_notes: Leave migration applied on binary rollback to retain event/inbox rows. Down fails safely while event rows exist; export and remove them only with explicit operator approval.
+    expected_duration: <10s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Brief ACCESS EXCLUSIVE lock for nullable channel and constraint changes; partial unique index scans the existing delivery log without CONCURRENTLY.
+    reversible: false
+    irreversible_justification: Rolling back after storing event-only rows would erase real inbox history; leave the additive schema in place on binary rollback.
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-22"
+
+  - version: 250
+    name: api_log_headers
+    forward_compatible: true
+    forward_compatibility_notes: Previous binaries ignore nullable header columns; new binaries require the migration before deployment.
+    rollback_notes: Leave columns on binary rollback to preserve diagnostics. Down drops saved header snapshots only if explicitly approved.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: low
+    lock_details: Two nullable JSONB columns take a brief ACCESS EXCLUSIVE metadata lock without rewriting rows.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-23"
+
+  - version: 251
+    name: geofence_charging_classification
+    forward_compatible: true
+    forward_compatibility_notes: Old binaries ignore the new boolean. Previously disabled reviewed places become enabled intentionally; old binaries can still run against this schema.
+    rollback_notes: Leave the column on binary rollback to preserve reviewed charging classifications. Explicit down loses those decisions.
+    expected_duration: <10s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Brief ACCESS EXCLUSIVE metadata lock and updates of discovered geofences and previously disabled reviewed places.
+    reversible: true
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-23"
+
+  - version: 252
+    name: persistent_event_alert_rules
+    forward_compatible: true
+    forward_compatibility_notes: Existing signal and computed rules remain unchanged; old binaries ignore new columns and tables. Legacy notification writers can still write historical IDs without a foreign key.
+    rollback_notes: Leave applied on binary rollback; down drops event rule definitions, occupancy and cooldown history and must only run after exporting them. The old notification_logs alert_id FK must not be recreated while rule-linked rows exist.
+    expected_duration: <10s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Brief ACCESS EXCLUSIVE locks for kind/metric constraint replacement, column additions and removal of the obsolete notification_logs FK; validation scans existing alert rules. New tables have no existing data.
+    reversible: false
+    irreversible_justification: Down removes persistent geofence observations and rule attributes that cannot be reconstructed.
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-23"
+
+  - version: 253
+    name: navigation_pins
+    forward_compatible: true
+    forward_compatibility_notes: Adds a value to the pinned_items item_type CHECK; older binaries continue to read and write their existing pin types.
+    rollback_notes: Leave this migration applied when rolling back the binary; explicit down deletes navigation pins and should only run after exporting those rows.
+    expected_duration: <10s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Brief ACCESS EXCLUSIVE lock while replacing the pinned_items CHECK, followed by validation under a weaker lock; schedule outside write-heavy periods.
+    reversible: false
+    irreversible_justification: Explicit down removes saved navigation pins that cannot be reconstructed from the database.
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-23"
+
+  - version: 254
+    name: api_keys_subject
+    forward_compatible: true
+    forward_compatibility_notes: Existing device keys keep a NULL subject and previous binaries ignore the nullable column and index.
+    rollback_notes: Leave applied on binary rollback to retain app-token bindings. Explicit down removes all app-token subject bindings and must only run after revoking those tokens.
+    expected_duration: <10s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Adding a nullable column takes a brief ACCESS EXCLUSIVE metadata lock; the non-concurrent index build scans api_keys and blocks writes.
+    reversible: false
+    irreversible_justification: Dropping the subject column loses app-token identity bindings that cannot be reconstructed from hashed keys.
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-09-28"
+
+  - version: 255
+    name: automation_action_wait
+    forward_compatible: true
+    forward_compatibility_notes: Adds an enum label, empty typed child table and two descriptive automation command names backed by existing Tesla commands. Previous binaries support their existing graphs; do not enable new wait or descriptive-command graphs until every automation reader and worker is upgraded.
+    rollback_notes: Leave applied on binary rollback and disable wait or descriptive-command graphs before returning to an older worker. Explicit down requires exporting those graphs and removing descriptive-command steps first; old vocabulary validation fails closed if they remain. Down deletes wait steps and drops their definitions; the unused additive enum label is retained.
+    expected_duration: <1s
+    duration_basis: estimate
+    lock_risk: high
+    lock_details: Enum metadata lock and creation of a new empty child table; foreign key creation takes a brief lock on automation_steps. Command vocabulary CHECK replacement takes an ACCESS EXCLUSIVE metadata lock then validates existing automation_actions rows; schedule outside write-heavy periods.
+    reversible: false
+    irreversible_justification: Explicit down deletes wait steps and durations; export them first. PostgreSQL retains the unused enum label.
+    reviewed_by: "@Copilot"
+    reviewed_on: "2026-10-10"

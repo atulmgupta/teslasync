@@ -1,6 +1,13 @@
 import '@testing-library/jest-dom'
 import { beforeEach, vi } from 'vitest'
 import * as resilience from '@/lib/resilience'
+import * as numberFormat from '@/lib/numberFormat'
+import {
+  createReactI18nextMock,
+  installTestPolyfills,
+} from '@/test/setup'
+
+vi.mock('react-i18next', () => createReactI18nextMock({ language: 'en' }))
 
 // Global default mock for useSettings. Many components reach for it
 // transitively via useDateFormat / useUnits / useFormatting; without a
@@ -69,15 +76,139 @@ vi.mock('@/hooks/useSettings', async () => {
 // (react-query) AND useMatch / useSearchParams (Router context). Both
 // crash in bare jsdom renders. Stub it to return UTC by default;
 // tests that need vehicle/local-time can still mock it per-file.
+// ChartContainer always mounts annotation query/mutations. Bare page
+// tests have no QueryClient — stub the hooks so they don't throw.
+// useAnnotations.test.tsx calls vi.unmock to exercise the real module.
+vi.mock('@/api/hooks/useAnnotations', () => ({
+  useChartAnnotations: () => ({
+    data: [],
+    isPending: false,
+    isLoading: false,
+    isFetching: false,
+    isError: false,
+    error: null,
+    fetchStatus: 'idle',
+    dataUpdatedAt: 0,
+    refetch: vi.fn(),
+  }),
+  useChartAnnotationsAsData: () => ({
+    annotations: [],
+    isLoading: false,
+    isError: false,
+    error: null,
+  }),
+  useCreateAnnotation: () => ({ mutate: vi.fn(), isPending: false }),
+  useUpdateAnnotation: () => ({ mutate: vi.fn(), isPending: false }),
+  useDeleteAnnotation: () => ({ mutate: vi.fn(), isPending: false }),
+}))
+
+vi.mock('@/components/feedback/Toast', async () => {
+  const actual = await vi.importActual<typeof import('@/components/feedback/Toast')>(
+    '@/components/feedback/Toast',
+  )
+  const toastApi = {
+    toast: vi.fn(),
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+    dismiss: vi.fn(),
+  }
+  return {
+    ...actual,
+    useToast: () => {
+      try {
+        return actual.useToast()
+      } catch {
+        return toastApi
+      }
+    },
+  }
+})
+
+// Shared chart hooks (useChartPalette) read the theme and the raw settings
+// query. Bare component renders mount neither ThemeProvider nor a
+// QueryClient; outside those providers fall back to the default dark theme
+// and an idle settings query (palette defaults) instead of throwing. Inside a
+// provider the real hooks run unchanged, and files that mock either module
+// themselves still win.
+vi.mock('@/components/ui/ThemeProvider', async () => {
+  const actual = await vi.importActual<typeof import('@/components/ui/ThemeProvider')>(
+    '@/components/ui/ThemeProvider',
+  )
+  const fallback = {
+    themeId: 'neon-cyan' as const,
+    modeId: 'dark',
+    theme: {
+      id: 'neon-cyan' as const, name: 'Signal Blue',
+      primary: '#3b82f6', primaryRGB: '59, 130, 246', accent: '#06b6d4', accentRGB: '6, 182, 212',
+    },
+    mode: {
+      id: 'dark', name: 'Dark', bg: '#0b0d12', surface1: '#11151c', surface2: '#171c25',
+      surface3: '#202733', glassBg: 'rgba(255, 255, 255, 0.025)', glassBorder: 'rgba(255, 255, 255, 0.08)',
+      textPrimary: '#f4f7fb', textSecondary: '#aab4c3', textMuted: '#758195', colorScheme: 'dark' as const,
+    },
+    setTheme: () => {},
+    setMode: () => {},
+    setCustomColors: () => {},
+    themes: {},
+    modes: {},
+  }
+  return {
+    ...actual,
+    useTheme: () => {
+      try {
+        return actual.useTheme()
+      } catch {
+        return fallback as unknown as ReturnType<typeof actual.useTheme>
+      }
+    },
+  }
+})
+
+vi.mock('@/api/hooks/useSettings', async () => {
+  const actual = await vi.importActual<typeof import('@/api/hooks/useSettings')>(
+    '@/api/hooks/useSettings',
+  )
+  const { QueryClientContext } = await vi.importActual<typeof import('@tanstack/react-query')>(
+    '@tanstack/react-query',
+  )
+  const { useContext } = await vi.importActual<typeof import('react')>('react')
+  const idle = {
+    data: undefined, error: null, isError: false, isPending: true, isLoading: false,
+    isFetching: false, isSuccess: false, status: 'pending', fetchStatus: 'idle',
+    dataUpdatedAt: 0, refetch: () => Promise.resolve(idle),
+  }
+  return {
+    ...actual,
+    useSettings: () => {
+      // The provider is fixed for a mounted tree, so the branch is stable
+      // across renders of the same component.
+      const client = useContext(QueryClientContext)
+      if (client) return actual.useSettings()
+      return idle as unknown as ReturnType<typeof actual.useSettings>
+    },
+  }
+})
+
 vi.mock('@/lib/timezone', async () => {
   const actual = await vi.importActual<typeof import('@/lib/timezone')>(
     '@/lib/timezone',
   )
+  // Resolves through the (possibly file-mocked) settings so a test that saves
+  // a user timezone sees it. No vehicle is selected in bare renders, and the
+  // browser zone is replaced by UTC so results never depend on the host TZ.
+  const { useSettings } = await import('@/hooks/useSettings')
   return {
     ...actual,
-    useTimezone: () => 'UTC',
+    useTimezone: (mode: Parameters<typeof actual.useTimezone>[0] = 'vehicle') => {
+      const settings = (useSettings() as { settings?: { timezone_user?: string | null } } | undefined)?.settings
+      const userTz = settings?.timezone_user?.trim() ? settings.timezone_user : 'UTC'
+      return actual.resolveTimezone(mode, undefined, userTz)
+    },
   }
 })
+
 
 // Reset the module-scoped auth-expired latch in resilience.ts between
 // every test. vitest's per-file isolation is not enough on its own —
@@ -92,66 +223,16 @@ beforeEach(() => {
   } catch {
     /* test mocked the module and stripped the hook — fine */
   }
+  // Same leak class as the auth latch: formatter locale/precision is module
+  // state, so a French-locale or precision-4 case would otherwise bleed into
+  // later tests in the same file. Runs before file-level hooks, which can
+  // still pin their own values on top.
+  try {
+    numberFormat._resetFormatterPreferences?.()
+  } catch {
+    /* test mocked the module and stripped the hook — fine */
+  }
+  if (navigator.onLine) window.dispatchEvent(new Event('online'))
 })
 
-// Polyfill IntersectionObserver for jsdom (used by framer-motion's useInView)
-class MockIntersectionObserver {
-  readonly root: Element | null = null
-  readonly rootMargin: string = ''
-  readonly thresholds: ReadonlyArray<number> = []
-  constructor(private callback: IntersectionObserverCallback, _options?: IntersectionObserverInit) {}
-  observe(_target: Element) {
-    // Immediately trigger with isIntersecting = true
-    this.callback(
-      [{ isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry],
-      this as unknown as IntersectionObserver,
-    )
-  }
-  unobserve() {}
-  disconnect() {}
-  takeRecords(): IntersectionObserverEntry[] { return [] }
-}
-
-if (typeof globalThis.IntersectionObserver === 'undefined') {
-  globalThis.IntersectionObserver = MockIntersectionObserver as any
-}
-
-// Polyfill ResizeObserver for jsdom (used by Recharts ResponsiveContainer,
-// react-grid-layout, and a handful of our own chart wrappers). Individual
-// test files used to install ad-hoc `vi.stubGlobal('ResizeObserver', …)`,
-// but as soon as a non-stubbing test imports a chart/grid component
-// transitively, jsdom throws `ReferenceError: ResizeObserver is not
-// defined`. Installing it globally here matches what we do for
-// IntersectionObserver and EventSource and removes the per-test boilerplate.
-class MockResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-
-if (typeof globalThis.ResizeObserver === 'undefined') {
-  globalThis.ResizeObserver = MockResizeObserver as any
-}
-
-// Mock EventSource for SSE tests (not available in jsdom)
-global.EventSource = class EventSource {
-  static CONNECTING = 0
-  static OPEN = 1
-  static CLOSED = 2
-
-  readyState = 0
-  url: string
-  onopen: ((ev: Event) => void) | null = null
-  onmessage: ((ev: MessageEvent) => void) | null = null
-  onerror: ((ev: Event) => void) | null = null
-
-  constructor(url: string) {
-    this.url = url
-    this.readyState = 1
-  }
-
-  addEventListener() {}
-  removeEventListener() {}
-  dispatchEvent() { return true }
-  close() { this.readyState = 2 }
-} as any
+installTestPolyfills()

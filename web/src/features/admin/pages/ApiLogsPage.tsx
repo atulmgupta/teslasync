@@ -1,25 +1,33 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useQuery } from '@tanstack/react-query';
 import {
-  FileText, Clock, AlertTriangle, Activity, Download,
-  ChevronLeft, ChevronRight, Search, Filter, ChevronDown, ChevronUp, X, AlertCircle,
+  FileText,
+  Layers, RefreshCw,
 } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel, Button as UiButton, Select as UiSelect, Input as UiInput, Badge } from '@/components/ui';
-import { StatCard, DateTime } from '@/components/data-display';
+import { PageLayout } from '@/components/layout';
+import {
+  GlassPanel, Button, Badge, Icon,
+  PanelTitle, Caption, Text, IconButton } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
-import { Spinner, AlertBanner } from '@/components/feedback';
-import { RangePicker } from '@/components/forms';
-import { getErrorMessage } from '@/lib/errorMessage';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning } from '@/components/feedback';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useDataState } from '@/hooks/useDataState';
 import { useRangeState } from '@/hooks/useRangeState';
 import { useUrlNumber, useUrlString, useUrlBatch } from '@/hooks/useUrlState';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { getAPICallLogs, getAPICallLogStats } from '@/api/devtools';
-import type { APICallLog, APICallLogStats } from '@/api/types';
+
+import { typography } from '@/lib/tokens';
+import { exportAsCSV, exportAsJSON } from '@/lib/export';
+import { useAPICallLogs, useAPICallLogStats, useSystemErrorStats } from '@/api/hooks/useAdmin';
+import type { APICallLog } from '@/api/types';
 import { deriveServiceOptions } from '../lib/serviceOptions';
+import {
+  ApiLogsEvidenceTable, type ApiLogsServerFilterKey, type ApiLogsServerFilters,
+} from '../components/ApiLogsEvidenceTable';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { ApiLogsBackendErrors } from '../components/ApiLogsBackendErrors';
+import { ApiLogsFrontendErrors } from '../components/ApiLogsFrontendErrors';
+import { ApiLogsSummary } from '../components/statstrip-api-quality/ApiLogsSummary';
 
 /* ------------------------------------------------------------------ */
 /*  Local helpers                                                      */
@@ -27,61 +35,33 @@ import { deriveServiceOptions } from '../lib/serviceOptions';
 
 type LogBadgeVariant = 'success' | 'info' | 'warning' | 'danger' | 'neutral';
 
-const METHOD_VARIANTS: Record<string, LogBadgeVariant> = {
-  GET: 'success',
-  POST: 'info',
-  PUT: 'warning',
-  PATCH: 'warning',
-  DELETE: 'danger',
-};
-
 const SERVICE_CONFIG: Record<string, { label: string; variant: LogBadgeVariant }> = {
-  'teslasync-api':      { label: 'TeslaSync API',      variant: 'info'    },
-  'tesla-api':          { label: 'Tesla API',          variant: 'info'    },
-  'tesla-auth':         { label: 'Tesla Auth',         variant: 'info'    },
-  'geocoder-google':    { label: 'Geocoder (Google)',  variant: 'warning' },
-  'geocoder-nominatim': { label: 'Geocoder (Nominatim)', variant: 'warning' },
-  'geocoder-azure':     { label: 'Geocoder (Azure)',   variant: 'warning' },
-  'geocoder-search':    { label: 'Geocoder (Search)',  variant: 'warning' },
-  'github-releases':    { label: 'GitHub Releases',    variant: 'neutral' },
+  'teslasync-api':      { label: 'TeslaSync API',      variant: 'neutral' },
+  'tesla-api':          { label: 'Tesla API',          variant: 'neutral' },
+  'tesla-auth':         { label: 'Tesla auth',         variant: 'neutral' },
+  'geocoder-google':    { label: 'Geocoder (Google)',  variant: 'neutral' },
+  'geocoder-nominatim': { label: 'Geocoder (Nominatim)', variant: 'neutral' },
+  'geocoder-azure':     { label: 'Geocoder (Azure)',   variant: 'neutral' },
+  'geocoder-search':    { label: 'Geocoder (search)',  variant: 'neutral' },
+  'github-releases':    { label: 'GitHub releases',    variant: 'neutral' },
   'notify-generic':     { label: 'Notifications',      variant: 'neutral' },
-  'system-dns-check':   { label: 'DNS Health Check',   variant: 'neutral' },
+  'system-dns-check':   { label: 'DNS health check',   variant: 'neutral' },
   'eia':                { label: 'EIA',                variant: 'neutral' },
 };
 
 /** Static catalog of services the frontend knows the backend can write.
  *  Stable identity → safe to pass to deriveServiceOptions / useMemo deps. */
 const KNOWN_SERVICES = Object.freeze(Object.keys(SERVICE_CONFIG));
+const APP_ID_PATTERN = /^(windows|macos|linux|desktop|android|ios|mobile):([0-9a-f]{8})-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function statusBadgeVariant(code: number | null): LogBadgeVariant {
-  if (!code) return 'neutral';
-  if (code < 300) return 'success';
-  if (code < 400) return 'info';
-  if (code < 500) return 'warning';
-  return 'danger';
+function appInstallation(headers: APICallLog['request_headers']): { id: string; platform: string; shortId: string } | null {
+  const id = headers?.['X-Teslasync-App'];
+  const match = id?.match(APP_ID_PATTERN);
+  return match && id ? { id, platform: match[1], shortId: match[2] } : null;
 }
 
 function serviceBadgeConfig(service: string): { label: string; variant: LogBadgeVariant } {
   return SERVICE_CONFIG[service] ?? { label: service, variant: 'neutral' };
-}
-
-// localDateTimeToISO has been removed — the page now uses the unified
-// <RangePicker> which emits `YYYY-MM-DD`; conversion to UTC ISO happens
-// inline at the query call site.
-
-function JsonViewer({ data, label }: { data: string | null; label: string }) {
-  const { t } = useTranslation();
-  if (!data) return <p className="text-xs text-[var(--text-muted)] italic">{t('apiLogs.noData', { label: label.toLowerCase(), defaultValue: `No ${label.toLowerCase()}` })}</p>;
-  let formatted = data;
-  try { formatted = JSON.stringify(JSON.parse(data), null, 2); } catch { /* raw */ }
-  return (
-    <div>
-      <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)] mb-1">{label}</p>
-      <GlassPanel className="!p-3 text-xs font-mono overflow-x-auto max-h-60 whitespace-pre-wrap break-all">
-        {formatted}
-      </GlassPanel>
-    </div>
-  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -89,20 +69,30 @@ function JsonViewer({ data, label }: { data: string | null; label: string }) {
 /* ------------------------------------------------------------------ */
 
 export default function ApiLogsPage() {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('apiLogs.title', 'API Logs'));
+  usePageTitle(t('apiLogs.title', 'API logs'));
+  const serviceConfig = useCallback((svc: string) => {
+    const config = serviceBadgeConfig(svc);
+    return SERVICE_CONFIG[svc]
+      ? { ...config, label: t(`apiLogs.services.${svc}`, config.label) }
+      : config;
+  }, [t]);
 
-  const [page, setPage] = useUrlNumber('page', 0);
+  const [requestedPage, setPage] = useUrlNumber('page', 0);
   const [method] = useUrlString('method', '');
   const [status] = useUrlString('status', '');
   const [endpoint] = useUrlString('endpoint', '');
   const [service] = useUrlString('service', '');
-  const [expandedId, setExpandedId] = useState<number | null>(null);
-  const limit = 25;
+  const [client] = useUrlString('client', '');
+  const [key] = useUrlString('key', '');
+  const [requestedSize] = useUrlNumber('size', 25);
+  const limit = [25, 50, 100].includes(requestedSize) ? requestedSize : 25;
+  const page = Number.isSafeInteger(requestedPage) && requestedPage >= 0
+    && Number.isSafeInteger(requestedPage * limit) ? requestedPage : 0;
 
-  // Unified date range — no hardcoded windows. Picker drives the
-  // `from`/`to` URL params; absence of bounds = full history.
-  const { start, end, setRange } = useRangeState({
+  // The header owns the `from`/`to` window for both KPIs and request rows.
+  const { startInstant, endInstantExclusive, timezone, presetId } = useRangeState({
     persistKey: 'api-logs.range',
     defaultPresetId: 'all',
   });
@@ -114,54 +104,75 @@ export default function ApiLogsPage() {
   // resets `page` AND writes its own key, so all of them MUST go through
   // useUrlBatch. See useUrlState.ts §useUrlBatch JSDoc.
   const setUrl = useUrlBatch();
+  useEffect(() => {
+    if (requestedPage !== page) setUrl({ page: null });
+  }, [requestedPage, page, setUrl]);
 
-  type FilterKey = 'method' | 'status' | 'endpoint' | 'service';
+  const previousRange = useRef(`${startInstant}:${endInstantExclusive}`);
+  const rangeChanged = previousRange.current !== `${startInstant}:${endInstantExclusive}`;
+  useEffect(() => {
+    const currentRange = `${startInstant}:${endInstantExclusive}`;
+    if (previousRange.current === currentRange) return;
+    previousRange.current = currentRange;
+    if (page !== 0) setUrl({ page: null });
+  }, [startInstant, endInstantExclusive, page, setUrl]);
+
   const setFilter = useCallback(
-    (key: FilterKey, value: string) => {
+    (key: ApiLogsServerFilterKey, value: string) => {
       setUrl({ [key]: value, page: '' });
     },
     [setUrl],
   );
 
-  const { data: stats, error: statsError } = useQuery<APICallLogStats>({
-    queryKey: ['api-log-stats'],
-    queryFn: getAPICallLogStats,
-    refetchInterval: 30_000,
-  });
+  const statsQuery = useAPICallLogStats(startInstant, endInstantExclusive);
+  const {
+    data: stats,
+    isLoading: statsLoading,
+    refetch: refetchStats,
+  } = statsQuery;
+  const statsState = useDataState(statsQuery);
 
-  const { data, isLoading, error: logsError } = useQuery({
-    queryKey: ['api-logs', page, method, status, endpoint, service, start, end],
-    queryFn: () => getAPICallLogs({
-      limit,
-      offset: page * limit,
-      method: method || undefined,
-      status: status || undefined,
-      endpoint: endpoint || undefined,
-      service: service || undefined,
-      // RangePicker emits `YYYY-MM-DD`; backend stores ts as UTC timestamptz.
-      // Send local-day boundaries so the comparison window matches the user's
-      // picked dates (start of day .. end of day in their local zone).
-      start: start ? new Date(`${start}T00:00:00`).toISOString() : undefined,
-      end: end ? new Date(`${end}T23:59:59.999`).toISOString() : undefined,
-    }),
-    refetchInterval: 10_000,
-  });
-
-  const anyError = [statsError, logsError].find(Boolean);
+  const logsQuery = useAPICallLogs(page, {
+    method: method || undefined,
+    status: status || undefined,
+    endpoint: endpoint || undefined,
+    service: service || undefined,
+    client: client || undefined,
+    key: key || undefined,
+    start: startInstant,
+    endExclusive: endInstantExclusive,
+  }, limit);
+  const { data, isLoading: logsLoading, refetch: refetchLogs } = logsQuery;
+  const logsState = useDataState(logsQuery);
+  const runtimeQuery = useSystemErrorStats();
+  const {
+    data: runtimeErrors,
+    isLoading: runtimeLoading,
+    refetch: refetchRuntime,
+  } = runtimeQuery;
+  const runtimeState = useDataState(runtimeQuery);
 
   const logs = data?.data ?? [];
-  const total = data?.total ?? 0;
-  const totalPages = Math.ceil(total / limit);
-  const hasFilters = !!(method || status || endpoint || service);
+  const totalIsKnown = typeof data?.total === 'number'
+    && Number.isSafeInteger(data.total) && data.total >= 0;
+  const total = totalIsKnown ? data.total : 0;
+  const lastPage = Math.max(0, Math.ceil(total / limit) - 1);
+  const reconcilePage = totalIsKnown && logsQuery.isSuccess
+    && !logsQuery.isFetching && !logsQuery.isPlaceholderData
+    && !rangeChanged && logsState.status === 'ok' && page > lastPage;
+
+  useEffect(() => {
+    if (reconcilePage) setPage(lastPage);
+  }, [reconcilePage, lastPage, setPage]);
+
+  const hasFilters = !!(method || status || endpoint || service || client || key);
+  const serverFilters = useMemo<ApiLogsServerFilters>(
+    () => ({ method, status, endpoint, service, client, key }),
+    [method, status, endpoint, service, client, key],
+  );
 
   const clearFilters = useCallback(() => {
-    setUrl({
-      method: '',
-      status: '',
-      endpoint: '',
-      service: '',
-      page: '',
-    });
+    setUrl({ method: '', status: '', endpoint: '', service: '', client: '', key: '', page: '' });
   }, [setUrl]);
 
   const selectService = useCallback(
@@ -174,303 +185,293 @@ export default function ApiLogsPage() {
       deriveServiceOptions({
         byService: stats?.by_service,
         activeService: service,
-        labelFor: (svc) => serviceBadgeConfig(svc).label,
-        allLabel: t('apiLogs.allServices', 'All Services'),
+        labelFor: (svc) => serviceConfig(svc).label,
+        allLabel: t('apiLogs.allServices', 'All services'),
         knownServices: KNOWN_SERVICES,
       }),
-    [stats?.by_service, service, t],
+    [stats?.by_service, service, t, serviceConfig],
+  );
+
+  // Busiest-first list for the "By Service" rail — quick-pick filter chips
+  // that also surface per-service call counts.
+  const serviceRows = useMemo(
+    () =>
+      Object.entries(stats?.by_service ?? {})
+        .map(([svc, count]) => ({ svc, count }))
+        .sort((a, b) => b.count - a.count),
+    [stats?.by_service],
+  );
+
+  const methodOptions = useMemo(
+    () => [
+      { value: '', label: t('apiLogs.allMethods', 'All methods') },
+      { value: 'GET', label: 'GET' },
+      { value: 'POST', label: 'POST' },
+      { value: 'PUT', label: 'PUT' },
+      { value: 'PATCH', label: 'PATCH' },
+      { value: 'DELETE', label: 'DELETE' },
+    ],
+    [t],
+  );
+
+  const statusOptions = useMemo(
+    () => [
+      { value: '', label: t('apiLogs.allStatus', 'All status') },
+      { value: '2xx', label: t('apiLogs.statusSuccess', '2xx success') },
+      { value: '3xx', label: t('apiLogs.statusRedirect', '3xx redirect') },
+      { value: '4xx', label: t('apiLogs.statusClientError', '4xx client error') },
+      { value: '5xx', label: t('apiLogs.statusServerError', '5xx server error') },
+    ],
+    [t],
   );
 
   const trackedCount = stats?.by_service ? Object.keys(stats.by_service).length : 0;
 
-  const handleExport = useCallback(() => {
-    const blob = new Blob([JSON.stringify(logs, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `teslasync-api-logs-${new Date().toISOString().split('T')[0]}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [logs]);
+  const exportFilename = `teslasync-api-logs-${new Date().toISOString().slice(0, 10)}`;
+  const exportRows = useMemo(
+    () =>
+      logs.map((log) => ({
+        id: log.id,
+        timestamp: log.ts,
+        vehicle_id: log.vehicle_id,
+        service: log.service,
+        app_installation: appInstallation(log.request_headers)?.id ?? '',
+        app_key_id: log.request_headers?.['App-Key-ID'] ?? '',
+        app_key_name: log.request_headers?.['App-Key-Name'] ?? '',
+        method: log.http_method,
+        endpoint: log.endpoint,
+        status_code: log.status_code,
+        duration_ms: log.duration_ms,
+        rate_limited: log.rate_limited,
+        error: log.error_message,
+        request_body: log.request_body,
+        response_body: log.response_body,
+        request_headers: log.request_headers,
+        response_headers: log.response_headers,
+      })),
+    [logs],
+  );
+  const handleExportCsv = useCallback(() => {
+    exportAsCSV(exportRows, `${exportFilename}.csv`);
+  }, [exportFilename, exportRows]);
+  const handleExportJson = useCallback(() => {
+    exportAsJSON(logs, `${exportFilename}.json`);
+  }, [exportFilename, logs]);
 
   return (
-    <PageContainer
-      title={t('apiLogs.title', 'API Logs')}
+    <PageLayout
+      title={t('apiLogs.title', 'API logs')}
       subtitle={t('apiLogs.subtitle', 'Record of all API calls with request/response details')}
-      actions={
-        <RangePicker
-          value={{ start, end }}
-          onChange={(r) => {
-            setRange(r);
-            if (page !== 0) setPage(0);
-          }}
-          align="end"
-          triggerTestId="api-logs-range"
-        />
+      query={logsQuery}
+      busy={logsQuery.isFetching}
+      secondaryActions={
+        <IconButton icon={<Icon icon={RefreshCw} />} label={t('common.refresh', 'Refresh')} onClick={() => { void refetchLogs(); void refetchStats(); void refetchRuntime(); }} disabled={logsQuery.isFetching || statsQuery.isFetching || runtimeQuery.isFetching} />
       }
     >
-      {anyError && (
-        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" />}>
-          {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
-        </AlertBanner>
-      )}
-
-      {/* Stats */}
+      {/* 1 — KPI band: full-width responsive metric grid */}
       <FadeIn>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <StatCard
-            icon={<FileText className="h-5 w-5" />}
-            label={t('apiLogs.totalCalls', 'Total Calls')}
-            value={stats?.total_calls != null ? fmtInt(stats.total_calls) : '—'}
-          />
-          <StatCard
-            icon={<AlertTriangle className="h-5 w-5" />}
-            label={t('apiLogs.errorRate', 'Error Rate')}
-            value={stats ? `${fmtNumber(stats.error_rate)}%` : '—'}
-            trend={stats && stats.error_rate > 5 ? { direction: 'up' as const, value: String(stats.error_count), positive: false } : undefined}
-          />
-          <StatCard
-            icon={<Clock className="h-5 w-5" />}
-            label={t('apiLogs.avgDuration', 'Avg Duration')}
-            value={stats ? `${fmtInt(stats.avg_duration_ms)}ms` : '—'}
-          />
-          <StatCard
-            icon={<Activity className="h-5 w-5" />}
-            label={t('apiLogs.last24h', 'Last 24h')}
-            value={stats?.last_24h != null ? fmtInt(stats.last_24h) : '—'}
-          />
-        </div>
-        {stats?.by_service && Object.keys(stats.by_service).length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 mt-3">
-            <span className="text-xs font-medium text-[var(--text-muted)]">
-              {t('apiLogs.byService', 'By Service')}:
-            </span>
-            {Object.entries(stats.by_service).map(([svc, count]) => {
-              const config = serviceBadgeConfig(svc);
-              return (
-                <UiButton
-                  key={svc}
-                  type="button"
-                  variant="ghost"
-                  onClick={() => selectService(svc)}
-                  className="!h-auto cursor-pointer gap-1.5 border-0 !bg-transparent !p-0"
-                >
-                  <Badge variant={config.variant} size="sm">{config.label}</Badge>
-                  <span className="text-xs text-[var(--text-secondary)]">{fmtInt(count)}</span>
-                </UiButton>
-              );
-            })}
-          </div>
-        )}
+        <ApiLogsSummary state={statsState} loading={statsLoading && !stats}
+          start={startInstant} endExclusive={endInstantExclusive} timezone={timezone} allTime={presetId === 'all'} />
       </FadeIn>
 
-      {/* Filters */}
       <FadeIn delay={0.05}>
-        <GlassPanel className="p-4">
-          <div className="flex items-center gap-2 mb-3">
-            <Filter className="h-4 w-4 text-[var(--text-muted)]" />
-            <span className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('apiLogs.filters', 'Filters')}
-            </span>
-            {hasFilters && (
-              <UiButton type="button" variant="ghost" size="sm" icon={<X className="h-3 w-3" />} onClick={clearFilters} className="ml-auto">
-                {t('apiLogs.clear', 'Clear')}
-              </UiButton>
-            )}
-          </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
-            <div>
-              <UiSelect
-                value={service}
-                onChange={(e) => selectService(e.target.value)}
-                options={serviceOptions}
-                aria-label={t('apiLogs.serviceFilterAria', 'Filter by service')}
-              />
+        <Caption className="block">
+          {t('apiLogs.statsScope', 'API call totals and service counts use the View settings range. Service, method, status, endpoint, app key, and installation filters apply only to the request list.')}
+        </Caption>
+      </FadeIn>
+
+      {/* Full-width evidence workspace; server predicates stay separate from column layout. */}
+      <FadeIn delay={0.1}>
+        <section
+          aria-label={t('apiLogs.logTitle', 'API call log')}
+          className="min-w-0 space-y-3"
+        >
+          {/* Service quick-picks complement the server-owned column filters. */}
+          <div className="space-y-3">
+            {/* By Service — quick-pick filter list with counts */}
+            <GlassPanel className="p-3 sm:p-4">
+              <div className="mb-2 flex items-center gap-2">
+                <Icon icon={Layers} className={typography.color.muted} />
+                <PanelTitle>{t('apiLogs.byService', 'By service')}</PanelTitle>
+              </div>
+              <StaleRefreshWarning state={statsState} label={t('apiLogs.byService', 'By service')} hideRetry />
+              {statsLoading && !stats ? (
+                <div className="space-y-2">
+                  {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} height={32} />)}
+                </div>
+              ) : statsState.fatalError ? (
+                <QueryError error={statsState.fatalError} onRetry={() => refetchStats()} />
+              ) : statsState.status === 'initial' ? (
+                <div className="space-y-2">
+                  <Text as="p" variant="bodySm" role="status">
+                    {statsState.isRefreshBlocked
+                      ? t('dataSources.status.paused', 'Refresh paused')
+                      : t('dataSources.status.pending', 'Pending')}
+                  </Text>
+                  {statsState.isRefreshBlocked && (
+                    <Button variant="secondary" size="sm" onClick={() => { void refetchStats(); }}>
+                      {t('common.retry', 'Retry')}
+                    </Button>
+                  )}
+                </div>
+              ) : serviceRows.length === 0 ? (
+                // no-action: the header's View settings controls this window; no service rows exist yet.
+                <EmptyState
+                  icon={<Layers className="h-8 w-8" aria-hidden="true" />}
+                  message={t('apiLogs.noServices', 'No service activity yet')}
+                />
+              ) : (
+                <ul className="flex flex-wrap gap-2">
+                  {serviceRows.map(({ svc, count }) => {
+                    const cfg = serviceConfig(svc);
+                    const active = service === svc;
+                    return (
+                      <li key={svc} className="min-w-0 max-w-full">
+                        <Button
+                          type="button"
+                          variant={active ? 'secondary' : 'ghost'}
+                          size="sm"
+                          wrapLabel
+                          aria-pressed={active}
+                          onClick={() => selectService(active ? '' : svc)}
+                          className="min-h-11 min-w-11 md:min-h-9 md:min-w-9"
+                        >
+                          <span className="flex min-w-0 items-center justify-between gap-2">
+                            <Badge variant={cfg.variant} size="sm" className="min-w-0 whitespace-normal break-words">{cfg.label}</Badge>
+                            <Text as="span" variant="caption" mono color="secondary" className="shrink-0 tabular-nums">
+                              {fmtInt(count)}
+                            </Text>
+                          </span>
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
               {stats?.by_service && (
-                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                <Caption className="mt-3 block">
                   {t('apiLogs.serviceCount', '{{tracked}} with data · {{known}} known', {
                     tracked: trackedCount,
                     known: KNOWN_SERVICES.length,
                   })}
-                </p>
+                </Caption>
               )}
-            </div>
-            <UiSelect
-              value={method}
-              onChange={(e) => setFilter('method', e.target.value)}
-              options={[
-                { value: '', label: t('apiLogs.allMethods', 'All Methods') },
-                { value: 'GET', label: 'GET' },
-                { value: 'POST', label: 'POST' },
-                { value: 'PUT', label: 'PUT' },
-                { value: 'DELETE', label: 'DELETE' },
-              ]}
-            />
-            <UiSelect
-              value={status}
-              onChange={(e) => setFilter('status', e.target.value)}
-              options={[
-                { value: '', label: t('apiLogs.allStatus', 'All Status') },
-                { value: '2xx', label: '2xx Success' },
-                { value: '3xx', label: '3xx Redirect' },
-                { value: '4xx', label: '4xx Client Error' },
-                { value: '5xx', label: '5xx Server Error' },
-              ]}
-            />
-            <div className="relative">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <UiInput
-                type="text"
-                placeholder={t('apiLogs.filterEndpoint', 'Filter by endpoint...')}
-                value={endpoint}
-                onChange={(e) => setFilter('endpoint', e.target.value)}
-                className="pl-8"
-              />
-            </div>
-          </div>
-        </GlassPanel>
-      </FadeIn>
+            </GlassPanel>
 
-      {/* Table */}
-      <FadeIn delay={0.1}>
-        <GlassPanel className="overflow-hidden">
-          {/* Header with export */}
-          <div className="flex items-center justify-between p-4 border-b border-[var(--glass-border)]">
-            <p className="text-sm text-[var(--text-secondary)]">
-              {total > 0
-                ? t('apiLogs.showing', { from: page * limit + 1, to: Math.min((page + 1) * limit, total), total: fmtInt(total), defaultValue: `Showing ${page * limit + 1}–${Math.min((page + 1) * limit, total)} of ${fmtInt(total)}` })
-                : t('apiLogs.noLogs', 'No logs found')}
-            </p>
-            <UiButton
-              type="button"
-              variant="secondary"
-              size="sm"
-              icon={<Download className="h-3.5 w-3.5" />}
-              onClick={handleExport}
-              disabled={logs.length === 0}
-            >
-              {t('apiLogs.exportJson', 'Export JSON')}
-            </UiButton>
           </div>
 
-          {isLoading ? (
-            <div className="p-8 flex flex-col items-center">
-              <Spinner size="md" />
-              <p className="text-sm text-[var(--text-muted)] mt-2">{t('apiLogs.loading', 'Loading logs...')}</p>
-            </div>
-          ) : logs.length === 0 ? (
-            <div className="p-12 text-center">
-              <FileText className="h-10 w-10 text-[var(--text-muted)] mx-auto mb-3 opacity-40" />
-              <p className="text-sm text-[var(--text-muted)]">{t('apiLogs.noLogsFound', 'No API call logs found')}</p>
-              {hasFilters && <p className="text-xs text-[var(--text-muted)] mt-1">{t('apiLogs.adjustFilters', 'Try adjusting your filters')}</p>}
-            </div>
-          ) : (
-            <>
-              {/* Log entries */}
-              <div className="divide-y divide-[var(--glass-border)]">
-                {logs.map((log: APICallLog) => {
-                  const serviceConfig = serviceBadgeConfig(log.service);
-                  return (
-                    <div key={log.id}>
-                      <div
-                        onClick={() => setExpandedId(expandedId === log.id ? null : log.id)}
-                        className="flex items-center gap-2 px-4 py-3 cursor-pointer hover:bg-white/[0.02] transition-colors"
-                      >
-                        <span className="text-xs font-mono text-[var(--text-muted)] whitespace-nowrap w-36 shrink-0 hidden sm:block">
-                          <DateTime value={log.ts} in="utc" />
-                        </span>
-                        <Badge variant={serviceConfig.variant} size="sm">{serviceConfig.label}</Badge>
-                        <Badge variant={METHOD_VARIANTS[log.http_method] ?? 'neutral'} size="sm">
-                          {log.http_method}
-                        </Badge>
-                        <span className="text-xs font-mono text-[var(--text-secondary)] line-clamp-1 break-all flex-1" title={log.endpoint}>
-                          {log.endpoint ?? ''}
-                        </span>
-                        <Badge variant={statusBadgeVariant(log.status_code)} size="sm">
-                          {log.status_code ?? 'N/A'}
-                        </Badge>
-                        <span className="text-xs font-mono text-[var(--text-secondary)] w-16 text-right shrink-0">
-                          {log.duration_ms}ms
-                        </span>
-                        <span className="text-xs text-red-400 truncate max-w-[250px] hidden md:block">
-                          {log.error_message || '—'}
-                        </span>
-                        {expandedId === log.id
-                          ? <ChevronUp className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-                          : <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />}
-                      </div>
-
-                      {/* Mobile date + error (visible on small screens) */}
-                      {expandedId !== log.id && (
-                        <div className="px-4 pb-2 sm:hidden">
-                          <DateTime value={log.ts} in="utc" className="text-[10px] text-[var(--text-muted)]" />
-                          {log.error_message && <p className="text-[10px] text-red-400 truncate mt-0.5">{log.error_message}</p>}
-                        </div>
-                      )}
-
-                      {/* Expanded detail */}
-                      {expandedId === log.id && (
-                        <div className="p-4 space-y-3 bg-[var(--surface-2)]">
-                          <div className="sm:hidden mb-2">
-                            <DateTime value={log.ts} in="utc" className="text-[10px] text-[var(--text-muted)]" />
-                            {log.error_message && <p className="text-xs text-red-400 mt-1">{log.error_message}</p>}
-                          </div>
-                          <div>
-                            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)] mb-1">{t('apiLogs.requestUrl', 'Request URL')}</p>
-                            <GlassPanel className="!p-3 text-xs font-mono overflow-x-auto whitespace-pre-wrap break-all">
-                              {log.http_method} {log.endpoint}
-                            </GlassPanel>
-                          </div>
-                          {log.error_message && (
-                            <div>
-                              <p className="text-[10px] font-medium uppercase tracking-wider text-red-400 mb-1">{t('apiLogs.error', 'Error')}</p>
-                              <GlassPanel className="!p-3 text-xs font-mono text-red-300 overflow-x-auto whitespace-pre-wrap break-all">
-                                {log.error_message}
-                              </GlassPanel>
-                            </div>
-                          )}
-                          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                            <JsonViewer data={log.request_body} label={t('apiLogs.requestBody', 'Request Body')} />
-                            <JsonViewer data={log.response_body} label={t('apiLogs.responseBody', 'Response Body')} />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+          {/* Hero — API call log table (grows with the viewport) */}
+          <GlassPanel className="min-w-0">
+            {/* Header with export */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--glass-border)] p-3">
+              <div className="min-w-0">
+                <PanelTitle>{t('apiLogs.logTitle', 'API call log')}</PanelTitle>
+                <Caption className="mt-0.5 block">
+                  {total > 0 && page <= lastPage
+                    ? t('apiLogs.showing', {
+                        from: page * limit + 1,
+                        to: Math.min((page + 1) * limit, total),
+                        total: fmtInt(total),
+                        defaultValue: `Showing ${page * limit + 1}–${Math.min((page + 1) * limit, total)} of ${fmtInt(total)}`,
+                      })
+                    : totalIsKnown && total === 0 ? t('apiLogs.totalCount', '{{count}} total', { count: 0 }) : '—'}
+                </Caption>
+                <Caption className="mt-1 block">
+                  {t('apiLogs.loadedPageScope', 'Newest first. Filters query all matching requests; exports include only this loaded page.')}
+                </Caption>
               </div>
-            </>
-          )}
-
-          {/* Pagination */}
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between p-4 border-t border-[var(--glass-border)]">
-              <UiButton
-                type="button"
-                variant="secondary"
-                size="sm"
-                icon={<ChevronLeft className="h-3.5 w-3.5" />}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                disabled={page === 0}
-              >
-                {t('apiLogs.previous', 'Previous')}
-              </UiButton>
-              <span className="text-xs text-[var(--text-muted)]">
-                {t('apiLogs.pageOf', { page: page + 1, total: totalPages, defaultValue: `Page ${page + 1} of ${totalPages}` })}
-              </span>
-              <UiButton
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-                disabled={page >= totalPages - 1}
-              >
-                {t('apiLogs.next', 'Next')} <ChevronRight className="h-3.5 w-3.5" />
-              </UiButton>
             </div>
-          )}
-        </GlassPanel>
+
+            <StaleRefreshWarning state={logsState} label={t('apiLogs.logTitle', 'API call log')} hideRetry />
+            <ApiLogsEvidenceTable
+              logs={logs}
+              paginationControls={{
+                page: page + 1,
+                pageSize: limit,
+                total,
+                totalKind: totalIsKnown ? 'exact' : 'unknown',
+                onPageChange: (next) => setPage(next - 1),
+                onPageSizeChange: (size) => setUrl({ size: String(size), page: null }),
+              }}
+              serviceConfig={serviceConfig}
+              installationFor={appInstallation}
+              filters={serverFilters}
+              onFilterChange={setFilter}
+              onFiltersClear={clearFilters}
+              methodOptions={methodOptions}
+              statusOptions={statusOptions}
+              serviceOptions={serviceOptions}
+              toolbarHeading={
+                <Caption>{t('apiLogs.inspectHint', 'Expand a request to inspect headers, bodies, and metadata.')}</Caption>
+              }
+              controls={{
+                search: {
+                  value: endpoint,
+                  onChange: (value) => setFilter('endpoint', value),
+                  ariaLabel: t('apiLogs.filterEndpoint', 'Filter by endpoint...'),
+                  placeholder: t('apiLogs.filterEndpoint', 'Filter by endpoint...'),
+                  historyScope: 'api-logs',
+                },
+                exports: {
+                  onExportCsv: handleExportCsv,
+                  onExportJson: handleExportJson,
+                  visibleCount: logs.length,
+                  disabled: logs.length === 0,
+                  testId: 'api-logs-export',
+                },
+              }}
+            />
+            {logsLoading && logs.length === 0 ? (
+              <div className="divide-y divide-[var(--glass-border)]">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <div key={i} className="px-4 py-3"><Skeleton height={20} /></div>
+                ))}
+              </div>
+            ) : logsState.fatalError ? (
+              <div className="p-6">
+                <QueryError error={logsState.fatalError} onRetry={() => refetchLogs()} />
+              </div>
+            ) : logsState.status === 'initial' || reconcilePage ? (
+              <div className="space-y-2 p-6">
+                <Text as="p" variant="bodySm" role="status">
+                  {logsState.isRefreshBlocked
+                    ? t('dataSources.status.paused', 'Refresh paused')
+                    : t('dataSources.status.pending', 'Pending')}
+                </Text>
+                {logsState.isRefreshBlocked && (
+                  <Button variant="secondary" size="sm" onClick={() => { void refetchLogs(); }}>
+                    {t('common.retry', 'Retry')}
+                  </Button>
+                )}
+              </div>
+            ) : logs.length === 0 ? (
+              <EmptyState
+                icon={<FileText className="h-10 w-10" aria-hidden="true" />}
+                title={t('apiLogs.noLogsTitle', 'No API call logs')}
+                message={hasFilters
+                  ? t('apiLogs.adjustFilters', 'Try adjusting your filters')
+                  : t('apiLogs.noLogsFound', 'No API call logs found')}
+                action={hasFilters ? { label: t('apiLogs.clear', 'Clear'), onClick: clearFilters } : undefined}
+              />
+            ) : null}
+
+          </GlassPanel>
+        </section>
       </FadeIn>
-    </PageContainer>
+      <FadeIn delay={0.15}>
+        <section
+          aria-label={t('apiLogs.errorDiagnostics', 'Error diagnostics')}
+          className="grid gap-3 lg:grid-cols-2"
+        >
+          <ApiLogsBackendErrors
+            data={runtimeErrors}
+            state={runtimeState}
+            loading={runtimeLoading}
+            onRetry={() => refetchRuntime()}
+          />
+          <ApiLogsFrontendErrors />
+        </section>
+      </FadeIn>
+    </PageLayout>
   );
 }

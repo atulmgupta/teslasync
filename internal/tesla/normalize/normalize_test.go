@@ -123,6 +123,28 @@ type fakeRouter struct {
 	err    error // optional: returned from every Route call
 }
 
+type fakeBatchRouter struct {
+	mu          sync.Mutex
+	singleCalls int
+	batches     [][]codec.Atomic
+}
+
+func (r *fakeBatchRouter) Route(_ context.Context, _ codec.Atomic) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.singleCalls++
+	return nil
+}
+
+func (r *fakeBatchRouter) RouteBatch(_ context.Context, atomics []codec.Atomic) ([]error, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make([]codec.Atomic, len(atomics))
+	copy(cp, atomics)
+	r.batches = append(r.batches, cp)
+	return make([]error, len(atomics)), nil
+}
+
 func (r *fakeRouter) Route(_ context.Context, atomic codec.Atomic) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -136,6 +158,29 @@ func (r *fakeRouter) routesCopy() []codec.Atomic {
 	out := make([]codec.Atomic, len(r.routes))
 	copy(out, r.routes)
 	return out
+}
+
+func TestPipeline_UsesBatchRouterWhenAvailable(t *testing.T) {
+	routes := &fakeBatchRouter{}
+	pipeline := New(&fakeRepo{}, routes, zerolog.Nop())
+	ts := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+
+	err := pipeline.ProcessAtomics(context.Background(), []codec.Atomic{
+		{Field: "Soc", Value: float32(75), EmittedAt: ts, VehicleID: "VIN"},
+		{Field: "Locked", Value: true, EmittedAt: ts, VehicleID: "VIN"},
+	}, 42)
+	if err != nil {
+		t.Fatalf("ProcessAtomics: %v", err)
+	}
+
+	routes.mu.Lock()
+	defer routes.mu.Unlock()
+	if routes.singleCalls != 0 {
+		t.Fatalf("single Route calls = %d, want 0", routes.singleCalls)
+	}
+	if len(routes.batches) != 1 || len(routes.batches[0]) != 2 {
+		t.Fatalf("batch calls = %#v, want one two-atomic batch", routes.batches)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +327,61 @@ func TestPipeline_FixedMileNoUnitHistory(t *testing.T) {
 		if op.kind == "at" {
 			t.Errorf("histRepo.At was called for Odometer with no unit history — bypass regressed: %+v", op)
 		}
+	}
+}
+
+// TestPipeline_FixedChargingKiloUnits verifies that Tesla's fixed kWh/kW
+// charging fields bypass unit history and reach every downstream writer as
+// canonical Wh/W values. This is the regression net for charging sessions
+// that previously displayed 0.02 kWh for a real 15.09 kWh charge.
+func TestPipeline_FixedChargingKiloUnits(t *testing.T) {
+	t.Parallel()
+
+	const vehicleID int64 = 102
+	tNow := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		field string
+		raw   float32
+		want  float64
+	}{
+		{field: "ACChargingEnergyIn", raw: 15.089165, want: float64(float32(15.089165)) * 1000},
+		{field: "DCChargingEnergyIn", raw: 42.5, want: 42500},
+		{field: "ACChargingPower", raw: 7.2, want: float64(float32(7.2)) * 1000},
+		{field: "DCChargingPower", raw: 250, want: 250000},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.field, func(t *testing.T) {
+			t.Parallel()
+			repo := &fakeRepo{}
+			rt := &fakeRouter{}
+			p := New(repo, rt, zerolog.Nop())
+
+			err := p.processAtomics(context.Background(), []codec.Atomic{{
+				Field: tc.field, Value: tc.raw, EmittedAt: tNow, VehicleID: "VIN-CHARGE-SI",
+			}}, vehicleID)
+			if err != nil {
+				t.Fatalf("processAtomics returned error: %v", err)
+			}
+
+			for _, op := range repo.opsCopy() {
+				if op.kind == "at" {
+					t.Fatalf("histRepo.At called for fixed-wire field %s", tc.field)
+				}
+			}
+			routes := rt.routesCopy()
+			if len(routes) != 1 {
+				t.Fatalf("router received %d routes, want 1: %+v", len(routes), routes)
+			}
+			got, ok := routes[0].Value.(float64)
+			if !ok {
+				t.Fatalf("routed value type = %T, want float64", routes[0].Value)
+			}
+			if math.Abs(got-tc.want) > 1e-6 {
+				t.Fatalf("%s SI value = %v, want %v", tc.field, got, tc.want)
+			}
+		})
 	}
 }
 

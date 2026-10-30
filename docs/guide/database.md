@@ -1,5 +1,9 @@
 # Database
 
+<script setup>
+import { withBase } from 'vitepress'
+</script>
+
 TeslaSync's database isn't a passive store. It's where multi-million-row time series live next to relational settings, where vector embeddings power the Helix chatbot, where continuous aggregates keep charts fast over multi-year ranges, and where retention policies quietly garden the tables you'd otherwise have to babysit.
 
 Everything that persists more than a few seconds — telemetry signals, drives, charging sessions, alert rules, audit logs, Helix call records, RAG embeddings — sits in one PostgreSQL instance with TimescaleDB and pgvector enabled. The bundled Compose image is `timescale/timescaledb-ha:pg17` which has both extensions pre-installed.
@@ -39,7 +43,7 @@ The live schema diagram renders below — drag to pan, scroll to zoom, hover to 
 <div id="diagram-container" style="position: relative; width: 100%; height: 80vh; border: 1px solid var(--vp-c-divider); border-radius: 12px; overflow: hidden; margin-top: 16px;">
   <iframe
     id="diagram-iframe"
-    src="/teslasync/database-diagram.html"
+    :src="withBase('/database-diagram.html')"
     style="width: 100%; height: 100%; border: none;"
     title="TeslaSync Database Diagram"
     loading="lazy"
@@ -80,9 +84,16 @@ The platform's hypertables:
 | `positions`       | 7 days per chunk        | GPS positions over time                                         |
 | `signal_history`  | Variable                | Older format retained for compatibility; new code reads `signal_log` |
 | `audit_logs`      | 30 days per chunk       | Auth events, settings changes, sensitive operations             |
-| `api_logs`        | 7 days per chunk        | HTTP access log (when enabled)                                  |
+| `api_call_logs`   | 7 days per chunk        | Outbound API calls and app-request diagnostics                    |
 
 You query a hypertable like any normal table. TimescaleDB's planner handles chunk pruning and parallelism transparently.
+
+The `/api-logs/stats` totals and service/method breakdowns use one grouped
+scan of `api_call_logs`. Supplying a date range lets TimescaleDB exclude
+irrelevant chunks; the All range still reads across the retained history.
+The `/api-logs` paginated list separately calculates an **exact** filtered
+total, which can be expensive for broad ranges or text searches. Do not
+replace that total with an estimate without changing the pagination contract.
 
 ## Continuous aggregates — how charts stay fast
 
@@ -118,24 +129,40 @@ The platform's maintenance worker runs retention policies on a schedule. The def
 | ---------------------------------- | ----------- | ------------------------------------------------------------------- |
 | `DATA_RETENTION_DAYS`              | `0` (off)   | Old `vehicle_live_state` rows; legacy table                          |
 | `POSITION_RETENTION_DAYS`          | `0` (off)   | `positions` rows older than N days                                  |
-| `SIGNAL_HISTORY_RETENTION_DAYS`    | `0` (off)   | Legacy `signal_history` rows                                        |
+| `SIGNAL_HISTORY_RETENTION_DAYS`    | `365`       | Raw `signal_log` and transport-evidence chunk window                 |
+| `SIGNAL_HISTORY_RETENTION_ACKNOWLEDGED` | `false` | Enables destructive signal retention after a verified backup        |
 | `AUDIT_RETENTION_DAYS`             | `365`       | `audit_logs` rows                                                   |
 | `AUDIT_IP_RETENTION_DAYS`          | `30`        | Redact `ip` and `user_agent` from `audit_logs` after N days         |
 
-Setting any of these to `0` disables that policy. The defaults are conservative — TeslaSync **does not delete telemetry data unless you tell it to**. If you want long-term storage, leave the position/signal retention off; if you want shorter retention to control disk, set the values that make sense for your fleet size.
+Setting a day value to `0` disables that policy. Signal history cleanup also
+requires `SIGNAL_HISTORY_RETENTION_ACKNOWLEDGED=true`, so upgrading an
+existing installation never activates deletion implicitly. Verify a
+recoverable backup before acknowledging the 365-day default or a shorter
+window. Cleanup drops complete TimescaleDB chunks and advances through at
+most eight seven-day chunk windows per daily run.
 
-For hypertable chunks, retention can also be configured as a TimescaleDB policy (`add_retention_policy('signal_log', INTERVAL '730 days')`) which drops whole chunks rather than row-by-row deletion. That's faster on large tables but loses fine-grained control.
+Do not add a separate TimescaleDB retention policy for these tables; the
+application-managed schedule keeps `signal_log` and
+`signal_transport_evidence` aligned and enforces the upgrade-safety
+acknowledgement.
 
 ## pgvector — RAG embeddings
 
-The Helix help chatbot uses retrieval-augmented generation grounded in the markdown corpus under `docs/user/`. Embeddings live in `ai_embeddings`:
+Vector-backed Helix features such as `rag-help` can use retrieval-augmented
+generation over indexed documentation. Embeddings live in the dimensioned
+embedding tables:
 
 - One row per chunk of a source document
 - `embedding vector(N)` column with an ivfflat or hnsw index for cosine-similarity search
 - `source_type` + `source_id` link each chunk back to its origin (e.g., `('docs', 'charging/quickstart.md')`)
 - Content hash prevents re-embedding unchanged files
 
-Retrieval is a parameterised SQL query — no separate vector service, no extra hop. The chatbot's dispatcher composes the user question with the top-k chunks and sends both to the active LLM provider.
+Retrieval is a parameterised SQL query, with no separate vector service.
+
+Helix Chat's application-knowledge tool takes a different production path:
+maintained Markdown is embedded in the API binary and ranked in process with
+BM25-style lexical retrieval. Chat therefore does not require an embedding
+provider, a populated vector index, or the `rag-help` feature toggle.
 
 ## Migrations
 

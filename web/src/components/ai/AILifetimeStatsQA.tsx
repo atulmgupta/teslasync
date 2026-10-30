@@ -89,10 +89,34 @@ function InnerSection({ vehicleId }: InnerSectionProps) {
     url: '/ai/analytics/lifetime/qa',
     body,
     onEvent: () => {},
+    // AI-01: vehicle scope is part of stream identity — switching the
+    // active vehicle aborts any in-flight answer and clears the
+    // previous vehicle's answer before the new scope streams in.
+    scopeKey: Number.isFinite(numericVehicleId) && numericVehicleId > 0 ? numericVehicleId : null,
   })
   const haveVehicle = Number.isFinite(numericVehicleId) && numericVehicleId > 0
   const haveQuestion =
     trimmedQuestion.length > 0 && trimmedQuestion.length <= MaxQuestionChars
+
+  // Empty-state affordance: when the Ask button is disabled, tell the
+  // user WHICH precondition is missing rather than leaving a bare,
+  // unexplained disabled control (never a blank panel). The vehicle
+  // gate is reported first because it is the coarser precondition —
+  // without a vehicle in scope, no question can be answered — so a
+  // parent that has not yet resolved the active vehicle gets the most
+  // actionable hint. AIFeatureCard only renders the hint while
+  // `canStart` is false, so it disappears the moment both gates pass.
+  const emptyHint = !haveVehicle
+    ? t(
+        'lifetime.aiQA.noVehicle',
+        'Select a vehicle to ask about its lifetime stats.',
+      )
+    : !haveQuestion
+      ? t(
+          'lifetime.aiQA.noQuestion',
+          'Type a question to ask Helix about your lifetime stats.',
+        )
+      : undefined
 
   return (
     <AIFeatureCard
@@ -103,6 +127,7 @@ function InnerSection({ vehicleId }: InnerSectionProps) {
       )}
       buttonLabel={t('lifetime.aiQA.askButton', 'Ask')}
       badgeLabel={t('lifetime.aiQA.badge', 'Helix')}
+      emptyHint={emptyHint}
       canStart={haveVehicle && haveQuestion}
       stream={stream}
       inputSlot={

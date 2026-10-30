@@ -67,6 +67,14 @@ import { AIFeatureCard } from '@/components/ai/AIFeatureCard'
 import { withAiFeature } from '@/components/ai/withAiFeature'
 import { useAiStream } from '@/hooks/useAiStream'
 
+// This feature renders its narrative purely through useAiStream's
+// built-in delta-text accumulator (surfaced by AiOutputPanel), so it
+// has no per-event work to do. A module-level no-op keeps the onEvent
+// callback identity stable across renders instead of allocating a
+// fresh closure in the render path (which would re-run useAiStream's
+// onEvent-ref effect on every render).
+const noop = (): void => {}
+
 interface InnerSectionProps {
   /**
    * vehicleId surfaced by the parent TrueCostPage. Optional
@@ -118,18 +126,22 @@ function InnerSection({ vehicleId }: InnerSectionProps) {
   const stream = useAiStream({
     url: '/ai/analytics/tco/narrate',
     body,
-    onEvent: () => {},
+    onEvent: noop,
+    // AI-01: vehicle scope is part of stream identity — switching
+    // vehicles aborts an in-flight narration and clears the previous
+    // vehicle's narrative before the new scope streams in.
+    scopeKey: numericVehicleId > 0 ? numericVehicleId : null,
   })
   const haveInputs = numericVehicleId > 0
   return (
     <AIFeatureCard
       title={t(
         'tco.aiNarration.title',
-        'Explain my total cost of ownership',
+        'Explain my lifetime operating cost',
       )}
       description={t(
         'tco.aiNarration.description',
-        'Ask Helix to walk through the deterministic operating-cost figures shown below — the EV charging spend, the equivalent gas cost, the cumulative savings, and the cost-per-kilometre comparison. The narrator quotes the same numbers the chart shows and is honest about the four limiting assumptions: operating cost only (no depreciation, resale, insurance, registration, or financing); a flat $50/month maintenance heuristic; equivalent gas cost estimated from charged energy not real-world distance; and gas-price / efficiency / electricity-rate defaults from your editable Settings.',
+        'Ask Helix to explain the deterministic operating-cost evidence below. Lifetime equivalent gas cost is derived from positive-drive distance, configured gas price per unit, and comparison MPG; only monthly equivalent gas rows estimate distance from recorded-cost charging energy. The layer also discloses the positive-cost charging filter, the flat $50-per-modeled-month maintenance heuristic, and the excluded ownership costs.',
       )}
       buttonLabel={t(
         'tco.aiNarration.button',

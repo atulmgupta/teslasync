@@ -1,9 +1,11 @@
 import { memo, type ReactNode } from 'react'
-import { fmtNumber } from '../../lib/numberFormat'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting'
+import { useDateFormat } from '@/hooks/useDateFormat'
+import { Text } from '../ui/Typography'
 import { formatDateTime } from '../../lib/dateFormat'
 
 interface TooltipPayload {
-  name: string
+  name?: string | number
   value: unknown
   color?: string
   fill?: string
@@ -22,6 +24,19 @@ export interface ChartTooltipProps {
    * numbers and `String(...)` for everything else.
    */
   valueFormatter?: (value: unknown, name: string, unit?: string) => ReactNode
+   /**
+    * Recharts injects its `formatter` prop into custom tooltip content. Accept
+    * that standard shape so `<Tooltip formatter={...}
+    * content={<ChartTooltip />}>` retains the caller's value and series-name
+    * formatting instead of silently falling back to the shared default.
+    */
+   formatter?: (
+     value: unknown,
+     name: string,
+     entry: TooltipPayload,
+     index: number,
+     payload: TooltipPayload[],
+   ) => ReactNode | [ReactNode, ReactNode]
   /**
    * Optional label formatter. Defaults to ISO-detection: if `label` parses
    * as a date AND looks like an ISO timestamp, it's rendered via
@@ -29,7 +44,18 @@ export interface ChartTooltipProps {
    * passed through as-is — preserving the existing "HH:MM" string labels in
    * Drive Detail and other pages.
    */
-  labelFormatter?: (label: string | number | undefined) => ReactNode
+  labelFormatter?: (
+    label: string | number | undefined,
+    payload?: TooltipPayload[],
+  ) => ReactNode
+  /**
+   * IANA timezone for ISO timestamp labels. Defaults to the user's
+   * display zone (`useDateFormat().tz`); an explicit value wins for
+   * the rare chart that must pin a frame.
+   */
+  timezone?: string
+  /** Fraction digits for the default numeric formatter (0–20, defaults to settings). */
+  precision?: number
 }
 
 /**
@@ -43,9 +69,20 @@ function isIsoTimestamp(value: unknown): value is string {
   return typeof value === 'string' && ISO_TS_RE.test(value)
 }
 
-function defaultLabelFormatter(label: string | number | undefined): ReactNode {
+function defaultLabelFormatter(
+  label: string | number | undefined,
+  timezone?: string,
+): ReactNode {
   if (label == null) return ''
-  if (isIsoTimestamp(label)) return formatDateTime(label)
+  if (isIsoTimestamp(label)) {
+    // Intl throws RangeError for an invalid IANA zone. Mirror dateFormat's
+    // invalid-zone convention: keep the timestamp usable in the browser zone.
+    try {
+      return formatDateTime(label, timezone ? { tz: timezone } : undefined)
+    } catch {
+      return formatDateTime(label)
+    }
+  }
   return String(label)
 }
 
@@ -53,13 +90,21 @@ function defaultValueFormatter(
   value: unknown,
   _name: string,
   unit: string | undefined,
+  precision: number | undefined,
+  fmtNumber: ReturnType<typeof useNumberFormatting>['fmtNumber'],
 ): ReactNode {
   const formatted =
-    typeof value === 'number' ? fmtNumber(value) : String(value ?? '')
+    typeof value === 'number'
+      ? !Number.isFinite(value) ? '—' : precision == null
+        ? fmtNumber(value)
+        : fmtNumber(value, Math.max(0, Math.min(20, precision)))
+      : value == null
+        ? '—'
+        : String(value)
   return (
     <>
       {formatted}
-      {unit && <span className="ml-0.5 opacity-60">{unit}</span>}
+      {unit && <Text size="xs" color="secondary" className="ms-0.5">{unit}</Text>}
     </>
   )
 }
@@ -78,36 +123,63 @@ export function ChartTooltipBase({
   active,
   payload,
   label,
-  valueFormatter = defaultValueFormatter,
-  labelFormatter = defaultLabelFormatter,
+  valueFormatter,
+  formatter,
+  labelFormatter,
+  timezone,
+  precision,
 }: ChartTooltipProps) {
+  const { fmtNumber } = useNumberFormatting()
+  const { tz } = useDateFormat()
   if (!active || !payload?.length) return null
+  const displayLabel = labelFormatter
+    ? labelFormatter(label, payload)
+    : defaultLabelFormatter(label, timezone ?? tz)
+
   return (
     <div
       role="tooltip"
       aria-live="polite"
-      className="rounded-xl border px-4 py-3 text-xs shadow-xl backdrop-blur-xl bg-[var(--surface-elevated)] border-[var(--border-subtle)]"
-      style={{ boxShadow: '0 8px 32px rgba(0,0,0,0.3)' }}
+      className="min-w-0 max-w-tooltip-viewport rounded-panel border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-4 py-3 shadow-e2"
     >
-      <p className="mb-1.5 font-medium text-[var(--text-secondary)]">
-        {labelFormatter(label)}
-      </p>
-      {payload.map((p, i) => (
-        <div key={`${p.name}-${i}`} className="flex items-center gap-2 py-0.5">
-          <span
-            aria-hidden="true"
-            className="inline-block h-2.5 w-2.5 rounded-full"
-            style={{ backgroundColor: p.color || p.fill, boxShadow: `0 0 6px ${p.color || p.fill}60` }}
-          />
-          <span className="text-[var(--text-secondary)]">{p.name}:</span>
-          <span className="font-mono font-semibold text-[var(--text-primary)]">
-            {valueFormatter(p.value, p.name, p.unit)}
-          </span>
-        </div>
-      ))}
+      <Text as="p" size="xs" weight="medium" color="secondary" className="mb-2 break-words">
+        {displayLabel}
+      </Text>
+      {payload.map((p, i) => {
+        const defaultName = String(p.name ?? p.dataKey ?? '')
+        let displayName: ReactNode = defaultName
+        let displayValue: ReactNode
+
+        if (valueFormatter) {
+          displayValue = valueFormatter(p.value, defaultName, p.unit)
+        } else if (formatter) {
+          const formatted = formatter(p.value, defaultName, p, i, payload)
+          if (Array.isArray(formatted) && formatted.length === 2) {
+            displayValue = formatted[0]
+            displayName = formatted[1]
+          } else {
+            displayValue = formatted
+          }
+        } else {
+          displayValue = defaultValueFormatter(p.value, defaultName, p.unit, precision, fmtNumber)
+        }
+
+        return (
+          <div key={`${defaultName}-${i}`} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 py-0.5">
+            <span
+              aria-hidden="true"
+              className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+              style={{ backgroundColor: p.color || p.fill }}
+            />
+            <Text size="xs" color="secondary" className="min-w-0 break-words">{displayName}:</Text>
+            <Text size="xs" weight="medium" color="primary" mono className="min-w-0 break-words tabular-nums">
+              {displayValue}
+            </Text>
+          </div>
+        )
+      })}
     </div>
   )
 }
 
 export const ChartTooltip = memo(ChartTooltipBase)
-

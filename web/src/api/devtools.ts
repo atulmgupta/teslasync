@@ -1,4 +1,5 @@
-import { apiUrl, request } from './client'
+import { apiUrl, request, ApiError } from './client'
+import { authHeaders } from '../lib/serverConnection'
 import type {
   CaptureStats,
   TelemetryStatus,
@@ -31,9 +32,24 @@ import type {
 export const getCaptureStats = () => request<CaptureStats>('/dev-tools/telemetry-capture/stats')
 
 // === Redis Signal Cache ===
+export type RedisSignalValue =
+  | number
+  | string
+  | boolean
+  | null
+  | RedisSignalValue[]
+  | { [key: string]: RedisSignalValue }
+
 export interface RedisSignalEntry {
-  value: number | string | boolean
+  value: RedisSignalValue
+  // The backend labels non-numeric, non-boolean JSON (including objects
+  // and null) as "string"; this is not a JSON-shape discriminator.
   type: 'number' | 'string' | 'boolean'
+  observed_at?: string | null
+  source?: 'redis'
+  timestamp_provenance?: 'observation' | 'unknown'
+  freshness?: 'fresh' | 'stale' | 'unknown'
+  read_availability?: 'available'
 }
 
 export interface RedisSignalsMeta {
@@ -41,9 +57,9 @@ export interface RedisSignalsMeta {
   redis_key: string
   redis_field_count: number
   l1_signal_count: number
-  l1_last_seen_at: string | null
-  l2_last_seen_at: string | null
-  vehicle_vin: string
+  l1_last_seen_at?: string | null
+  l2_last_seen_at?: string | null
+  vehicle_vin?: string
 }
 
 export interface RedisSignalsResponse {
@@ -65,11 +81,11 @@ export interface RedisSignalKeysResponse {
   total: number
 }
 
-export const getRedisSignals = (vehicleId: number) =>
-  request<RedisSignalsResponse>(`/dev-tools/redis-signals?vehicle_id=${vehicleId}`)
+export const getRedisSignals = (vehicleId: number, opts?: { signal?: AbortSignal }) =>
+  request<RedisSignalsResponse>(`/dev-tools/redis-signals?vehicle_id=${vehicleId}`, opts)
 
-export const getRedisSignalKeys = (limit = 50) =>
-  request<RedisSignalKeysResponse>(`/dev-tools/redis-signals/keys?limit=${limit}`)
+export const getRedisSignalKeys = (limit = 50, opts?: { signal?: AbortSignal }) =>
+  request<RedisSignalKeysResponse>(`/dev-tools/redis-signals/keys?limit=${limit}`, opts)
 
 export interface RedisSignalsPurgeResponse {
   vehicle_id: number
@@ -86,13 +102,13 @@ export interface RedisSignalsPurgeAllResponse {
 export const purgeRedisSignals = (vehicleId: number) =>
   request<RedisSignalsPurgeResponse>(
     `/dev-tools/redis-signals?vehicle_id=${vehicleId}`,
-    { method: 'DELETE' },
+    { method: 'DELETE', requiresLiveMode: true },
   )
 
 export const purgeAllRedisSignals = () =>
   request<RedisSignalsPurgeAllResponse>(
     '/dev-tools/redis-signals/keys',
-    { method: 'DELETE' },
+    { method: 'DELETE', requiresLiveMode: true },
   )
 
 // === Fleet Telemetry ===
@@ -100,16 +116,21 @@ export const getTelemetryStatus = () =>
   request<TelemetryStatus>('/telemetry')
 
 // === API Call Logs ===
-export const getAPICallLogs = (params: {
+export interface APICallLogParams {
   limit?: number
   offset?: number
   method?: string
   status?: string
   endpoint?: string
   service?: string
+  client?: string
+  key?: string
   start?: string
   end?: string
-} = {}) => {
+  endExclusive?: string
+}
+
+export const getAPICallLogs = (params: APICallLogParams = {}, opts?: { signal?: AbortSignal }) => {
   const query = new URLSearchParams()
   if (params.limit) query.set('limit', String(params.limit))
   if (params.offset) query.set('offset', String(params.offset))
@@ -117,23 +138,38 @@ export const getAPICallLogs = (params: {
   if (params.status) query.set('status', params.status)
   if (params.endpoint) query.set('endpoint', params.endpoint)
   if (params.service) query.set('service', params.service)
+  if (params.client) query.set('client', params.client)
+  if (params.key) query.set('key', params.key)
   if (params.start) query.set('start', params.start)
   if (params.end) query.set('end', params.end)
-  return request<APICallLogResponse>(`/api-logs?${query.toString()}`)
+  if (params.endExclusive) query.set('end_exclusive', params.endExclusive)
+  return request<APICallLogResponse>(`/api-logs?${query.toString()}`, opts)
 }
 
-export const getAPICallLogStats = () => request<APICallLogStats>('/api-logs/stats')
+export const getAPICallLogStats = (start?: string, endExclusive?: string, opts?: { signal?: AbortSignal }) => {
+  if (start === undefined && endExclusive === undefined) {
+    return request<APICallLogStats>('/api-logs/stats', opts)
+  }
+  if (!start || !endExclusive) {
+    throw new Error('API call log stats require both start and endExclusive')
+  }
+  return request<APICallLogStats>(`/api-logs/stats?${new URLSearchParams({ start, end_exclusive: endExclusive })}`, opts)
+}
 
 // === System / Admin ===
 export const getAPIUsage = () => request<APIUsage>('/system/api-usage')
 
 export const getCompressionStats = () => request<CompressionStats>('/system/compression-stats')
 
-export const getExtendedHealth = () => request<ExtendedHealthResponse>('/system/health')
+export const getExtendedHealth = () =>
+  request<ExtendedHealthResponse>('/system/health', {
+    acceptedStatuses: [503],
+  })
 
 export const getBackupStats = () => request<BackupStats>('/system/backup/stats')
 
-export const getErrorStats = () => request<ErrorStats>('/system/errors/stats')
+export const getErrorStats = (opts?: { signal?: AbortSignal }) =>
+  request<ErrorStats>('/system/errors/stats', opts)
 
 // === Workers Health ===
 /** Fetches health status of background worker services. */
@@ -195,16 +231,36 @@ export const getExportJob = (jobId: string) =>
   request<ExportJobSummary>(`/export/jobs/${jobId}`)
 export const getExportJobDownloadUrl = (jobId: string) =>
   apiUrl(`/export/jobs/${jobId}/download`)
-export const submitImportJob = (type: 'import_drives' | 'import_charging', file: File) => {
+export const submitImportJob = async (
+  type: 'import_drives' | 'import_charging',
+  file: File,
+): Promise<ExportJobSubmitResponse> => {
   const formData = new FormData()
   formData.append('type', type)
   formData.append('file', file)
-  // Override Content-Type to let browser set multipart/form-data with boundary
-  return request<ExportJobSubmitResponse>('/export/jobs/import', {
+  // Multipart uploads MUST bypass request(): the shared client's buildHeaders
+  // forces `Content-Type: application/json` on any non-null body, which strips
+  // the `boundary=…` the browser needs to emit for a FormData body and makes
+  // the server's multipart parser reject the upload. Mirror the canonical
+  // raw-fetch pattern in useUploadVehiclePhoto so the browser owns Content-Type.
+  const res = await fetch(apiUrl('/export/jobs/import'), {
     method: 'POST',
+    headers: authHeaders(),
     body: formData,
-    headers: {},
   })
+  if (!res.ok) {
+    let message = res.statusText
+    let code: string | undefined
+    try {
+      const body = (await res.json()) as { error?: string; code?: string }
+      if (body.error) message = body.error
+      code = body.code
+    } catch {
+      // Non-JSON error body — keep the status-text fallback.
+    }
+    throw new ApiError(message, res.status, code)
+  }
+  return (await res.json()) as ExportJobSubmitResponse
 }
 
 // === Chatbot ===
@@ -213,7 +269,10 @@ export const sendChatMessage = (message: string, sessionId?: string) =>
   request<ChatResponse>('/chatbot', { method: 'POST', body: JSON.stringify({ message, session_id: sessionId }) })
 /** Fetches the full chat history for a given session. */
 export const getChatHistory = (sessionId: string, opts?: { signal?: AbortSignal | null }) =>
-  request<ChatMessage[]>(`/chatbot/history?session_id=${sessionId}`, { signal: opts?.signal })
+  request<ChatMessage[]>(
+    `/chatbot/history?session_id=${encodeURIComponent(sessionId)}`,
+    { signal: opts?.signal },
+  )
 /** Lists chat sessions with rich metadata (title, message count, timestamps). */
 export const getChatSessions = (opts?: { signal?: AbortSignal | null }) =>
   request<ChatSessionInfo[]>('/chatbot/sessions', { signal: opts?.signal })

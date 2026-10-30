@@ -1,8 +1,19 @@
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
-import { Button } from '@/components/ui';
-import { ANNOTATION_COLORS } from '@/types/annotations';
-import type { DataAnnotation } from '@/types/annotations';
+import { Button } from '../ui/Button';
+import { Text } from '../ui/Typography';
+import { Icon } from '../ui/Icon';
+import { neonColorMap, type NeonColor } from '@/lib/tokens';
+import type { AnnotationCategory, DataAnnotation } from '@/types/annotations';
+
+const categoryTones: Record<AnnotationCategory, NeonColor> = {
+  milestone: 'blue',
+  maintenance: 'amber',
+  trip: 'green',
+  issue: 'red',
+  upgrade: 'purple',
+  custom: 'neutral',
+};
 
 interface AnnotationListProps {
   annotations: DataAnnotation[];
@@ -12,43 +23,56 @@ interface AnnotationListProps {
 export function AnnotationList({ annotations, onRemove }: AnnotationListProps) {
   const { t } = useTranslation();
 
-  if (annotations.length === 0) return null;
+  // Defensive: this list is fed from the async annotations hook, which can
+  // hand us `undefined`/`null` before it resolves. Guard the `.length`/`.map`
+  // so a not-yet-loaded state renders nothing instead of throwing (mirrors the
+  // sibling `renderAnnotationLines` helper).
+  const items = annotations ?? [];
+  if (items.length === 0) return null;
 
   return (
     <div className="mt-2 space-y-1">
-      <span className="text-[10px] font-medium uppercase tracking-wider text-gray-400 dark:text-white/30">
+      <Text as="span" variant="metricLabel">
         {t('annotation.listTitle', 'Annotations')}
-      </span>
-      {annotations.map((ann) => (
-        <div
-          key={ann.id}
-          className="group flex items-center gap-2 rounded-lg border border-gray-100 bg-gray-50 px-3 py-1.5 text-xs dark:border-white/[0.04] dark:bg-white/[0.02]"
-        >
+      </Text>
+      {items.map((ann) => {
+        const label = ann.label ?? '—';
+        const tone = categoryTones[ann.category] ?? categoryTones.custom;
+        return (
           <div
-            className="h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: ANNOTATION_COLORS[ann.category] }}
-          />
-          <span className="font-medium text-gray-700 dark:text-white/60">
-            {ann.label}
-          </span>
-          {ann.description && (
-            <span className="hidden truncate text-gray-400 dark:text-white/30 sm:inline">
-              — {ann.description}
-            </span>
-          )}
-          <span className="ml-auto shrink-0 text-gray-400 dark:text-white/30">
-            {ann.timestamp}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => onRemove(ann.id)}
-            className="touch-target-overlay shrink-0 !h-5 !w-5 !p-0 text-gray-300 opacity-0 transition-all hover:!text-red-400 group-hover:opacity-100 dark:text-white/20"
-            icon={<X className="h-3 w-3" />}
-            aria-label={t('annotation.remove', 'Remove annotation')}
-          />
-        </div>
-      ))}
+            key={ann.id}
+            className="group flex min-w-0 items-start gap-2 rounded-shape-sm border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2"
+          >
+            <div
+              className={`mt-2 h-2 w-2 shrink-0 rounded-full ${neonColorMap[tone].dot}`}
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <Text as="span" variant="label" className="block break-words">
+                {label}
+              </Text>
+              {ann.description && (
+                <Text as="span" variant="bodySm" className="block break-words">
+                  — {ann.description}
+                </Text>
+              )}
+              <Text as="span" variant="caption" className="block break-all">
+                {ann.timestamp}
+              </Text>
+            </div>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => onRemove(ann.id)}
+              className="h-11 w-11 shrink-0 p-0 md:h-9 md:w-9"
+              icon={<Icon icon={X} size="sm" />}
+              aria-label={t('annotation.removeNamed', 'Remove annotation: {{label}}', {
+                label,
+              })}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }

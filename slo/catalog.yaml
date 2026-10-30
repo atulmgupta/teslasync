@@ -14,6 +14,96 @@
 version: 1
 
 slos:
+  - name: guard_config_availability
+    description: "Saved guard policy reads and writes must report persistence and arming failures honestly."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/vehicles/[{]vehicleID[}]/guard(/config)?\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/vehicles/[{]vehicleID[}]/guard(/config)?\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, guard]
+
+  - name: ai_spend_insights_availability
+    description: "Subject-scoped AI spend pacing reads must not return server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/usage/spend-insights\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/usage/spend-insights\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, ai, usage]
+
+  - name: road_anomalies_availability
+    description: "Bounded drive-scoped possible road-anomaly analysis must not return server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/drives/{driveID}/road-anomalies\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/drives/{driveID}/road-anomalies\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, drives, telemetry]
+
+  - name: notification_report_availability
+    description: "Bounded UTC notification report reads must not return server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/notifications/report\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/notifications/report\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: notifications
+    tags: [http, notifications]
+
+  - name: tesla_usage_availability
+    description: "The read-only Tesla usage estimate must not return server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/system/api-usage\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/system/api-usage\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, tesla]
+
+  - name: tesla_usage_history_availability
+    description: "The bounded daily/weekly Tesla usage history query must not return server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/system/api-usage/history\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/system/api-usage/history\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, tesla]
+
+  - name: alert_packs_availability
+    description: "Alert pack catalog, installations, removal and bulk rule deletion endpoints must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/alerts/(packs|pack-installations|rules/bulk/delete).*\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/alerts/(packs|pack-installations|rules/bulk/delete).*\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: notifications
+    tags: [http, alerts]
+
+  - name: alert_pack_ai_availability
+    description: "Opt-in Helix custom pack proposals must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/alerts/packs/draft\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/alerts/packs/draft\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: notifications
+    tags: [http, ai, alerts]
+
+  - name: dashboard_widget_ai_availability
+    description: "Opt-in Helix personal dashboard widget proposals must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/dashboard/widgets/draft\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/ai/dashboard/widgets/draft\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, ai, dashboard]
+
   - name: api_availability
     description: "HTTP request success ratio across /api/v1/. Counts non-5xx responses as good events."
     sli:
@@ -33,6 +123,176 @@ slos:
     window: 30d
     owner: platform
     tags: [http, latency]
+
+  - name: fleet_state_batch_availability
+    description: "Fleet batch current-state reads (GET /api/v1/vehicles/states) must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/vehicles/states\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/vehicles/states\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, fleet, live-state]
+
+  - name: fleet_state_batch_latency_1s
+    description: "The fleet batch current-state read must complete within one second so the SPA posture panel stays responsive at fleet scale."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{route=\"/api/v1/vehicles/states\",le=\"1\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{route=\"/api/v1/vehicles/states\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, fleet, latency]
+
+  - name: signal_transport_agreement_availability
+    description: "Bounded source-time cross-transport agreement audits must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/signals/{vehicleID}/transport-agreement\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/signals/{vehicleID}/transport-agreement\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, telemetry, data-quality]
+
+  - name: signal_transport_agreement_latency_2s
+    description: "Bounded source-time cross-transport agreement audits must complete within two seconds."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{route=\"/api/v1/signals/{vehicleID}/transport-agreement\",le=\"2\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{route=\"/api/v1/signals/{vehicleID}/transport-agreement\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, telemetry, data-quality, latency]
+
+  - name: data_quality_read_availability
+    description: "Bounded admin data-quality scoring reads must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/admin/observability/data-quality\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/admin/observability/data-quality\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, admin, observability, data-quality]
+
+  - name: data_quality_read_latency_2s
+    description: "Bounded admin data-quality scoring reads must complete within two seconds."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{route=\"/api/v1/admin/observability/data-quality\",le=\"2\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{route=\"/api/v1/admin/observability/data-quality\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, admin, observability, data-quality, latency]
+
+  - name: battery_health_latency_1s
+    description: "Battery health analytics requests must complete within one second."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{route=\"/api/v1/analytics/battery-health\",le=\"1\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{route=\"/api/v1/analytics/battery-health\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, battery, latency]
+
+  - name: vehicle_management_availability
+    description: "Tesla Vehicle Management metadata and enterprise operations must complete without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/(tesla/vehicle-pricing|vehicles/\\\\{vehicleID\\\\}/((options|specs|subscriptions|upgrades|warranty|enterprise-roles)(|/refresh)|enterprise-payer))\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/(tesla/vehicle-pricing|vehicles/\\\\{vehicleID\\\\}/((options|specs|subscriptions|upgrades|warranty|enterprise-roles)(|/refresh)|enterprise-payer))\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, vehicle-management, upstream]
+
+  - name: service_intelligence_availability
+    description: "Recall and service-intelligence requests must return without a server or upstream-gateway failure."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/service-intelligence/vehicles/{vehicleID}\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/service-intelligence/vehicles/{vehicleID}\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, upstream, safety]
+
+  - name: service_intelligence_catalog_admin_availability
+    description: "NHTSA communications catalog status and import operations must complete without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/admin/service-intelligence/communications/(status|import)\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/admin/service-intelligence/communications/(status|import)\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, upstream, safety, admin]
+
+  - name: action_center_read_availability
+    description: "Unified Action Center list and history reads must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/action-center(|/\\\\{recommendationID\\\\}/history)\",method=\"GET\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/action-center(|/\\\\{recommendationID\\\\}/history)\",method=\"GET\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, action-center, decision-inbox]
+
+  - name: activity_timeline_read_availability
+    description: "Unified vehicle activity timeline reads must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/activity\",method=\"GET\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/activity\",method=\"GET\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, activity, operations]
+
+  - name: data_repair_read_availability
+    description: "Data-repair inventory, evidence diagnosis, durable case reads, and quarantine-ledger reads must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/data-repair/(stale-sessions|suggestions|quarantine|cases(|/stats|/\\\\{id\\\\}))\",method=\"GET\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/data-repair/(stale-sessions|suggestions|quarantine|cases(|/stats|/\\\\{id\\\\}))\",method=\"GET\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, data-repair, operations]
+
+  - name: data_repair_write_availability
+    description: "Confirmation-gated session repair, case metadata, quarantine, and restore mutations must avoid server errors; expected validation conflicts remain valid outcomes."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/data-repair/((drive|charging)/\\\\{id\\\\}(|/close)|cases/(scan|bulk-transition|\\\\{id\\\\}/(transition|assignment|comments|quarantine))|quarantine/\\\\{id\\\\}/restore)\",method=~\"PUT|POST|DELETE\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/data-repair/((drive|charging)/\\\\{id\\\\}(|/close)|cases/(scan|bulk-transition|\\\\{id\\\\}/(transition|assignment|comments|quarantine))|quarantine/\\\\{id\\\\}/restore)\",method=~\"PUT|POST|DELETE\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, data-repair, writes]
+
+  - name: action_center_write_availability
+    description: "Confirmation-gated Action Center state actions must return without server errors; expected conflicts remain valid outcomes."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/action-center/{recommendationID}/actions\",method=\"POST\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/action-center/{recommendationID}/actions\",method=\"POST\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, action-center, writes]
+
+  - name: advanced_intelligence_read_availability
+    description: "Advanced-intelligence evidence reads must return without server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/advanced-intelligence/(firmware-canary|component-survival|road-hazards|behavioral-sentinel|charging-forensics|federated-learning/model-cards|causal-experiments)\",method=\"GET\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/advanced-intelligence/(firmware-canary|component-survival|road-hazards|behavioral-sentinel|charging-forensics|federated-learning/model-cards|causal-experiments)\",method=\"GET\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, advanced-intelligence, evidence]
+
+  - name: advanced_intelligence_scenario_availability
+    description: "Confirmation-gated advanced-intelligence scenarios and durable experiments must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/advanced-intelligence/(twin-lab/scenarios|journey-assurance/scenarios|charging-site-twin/scenarios|federated-learning/rounds|resilience/plans|causal-experiments|tco-optimizer/scenarios)\",method=\"POST\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/advanced-intelligence/(twin-lab/scenarios|journey-assurance/scenarios|charging-site-twin/scenarios|federated-learning/rounds|resilience/plans|causal-experiments|tco-optimizer/scenarios)\",method=\"POST\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, advanced-intelligence, scenarios, writes]
 
   - name: telemetry_freshness
     description: "Vehicle telemetry must arrive within 60 seconds. Good = vehicles with lag <= 60s."
@@ -54,15 +314,25 @@ slos:
     owner: ingest
     tags: [throughput, pipeline]
 
-  - name: mqtt_no_backlog
-    description: "MQTT consumer backlog must stay below 1000 messages."
+  - name: mqtt_pipeline_subscription
+    description: "The dedicated Fleet Telemetry MQTT consumer must retain a recent broker-confirmed subscription lease."
     sli:
-      good_events: "sum_over_time((teslasync_mqtt_consumer_backlog < 1000)[5m:30s])"
+      good_events: "sum_over_time((teslasync_mqtt_pipeline_subscribed{consumer=\"fleet_telemetry\"} == 1)[5m:30s])"
+      valid_events: "count_over_time(teslasync_mqtt_pipeline_subscribed{consumer=\"fleet_telemetry\"}[5m:30s])"
+    objective: 99.9
+    window: 7d
+    owner: ingest
+    tags: [mqtt, subscription, availability]
+
+  - name: mqtt_handler_backlog
+    description: "MQTT messages admitted to the API must not accumulate in handlers."
+    sli:
+      good_events: "sum_over_time((teslasync_mqtt_consumer_backlog < 100)[5m:30s])"
       valid_events: "count_over_time(teslasync_mqtt_consumer_backlog[5m:30s])"
     objective: 99.0
     window: 7d
     owner: ingest
-    tags: [mqtt, backlog]
+    tags: [mqtt, handlers, saturation]
 
   - name: tesla_api_availability
     description: "Tesla upstream API circuit breaker must remain closed."
@@ -73,6 +343,27 @@ slos:
     window: 30d
     owner: platform
     tags: [upstream, breaker]
+
+  - name: fleet_api_budget_evidence_availability
+    description: "Fleet API polling must retain access to shared budget evidence rather than failing closed."
+    sli:
+      good_events: "sum(rate(teslasync_polls_total{result!=\"budget_unavailable\"}[5m]))"
+      valid_events: "sum(rate(teslasync_polls_total[5m]))"
+    objective: 99.0
+    window: 7d
+    owner: platform
+    tags: [upstream, polling, budget]
+
+  - name: fleet_api_polling_budget_continuity
+    description: "Fleet API polling should retain daily budget headroom so no current-fleet vehicle remains paused."
+    sli:
+      good_events: "sum_over_time((max(teslasync_polling_budget_paused_vehicles) == bool 0)[5m:30s])"
+      valid_events: "count_over_time((max(teslasync_polling_budget_paused_vehicles))[5m:30s])"
+    objective: 99.0
+    window: 7d
+    owner: platform
+    fast_burn_severity: ticket
+    tags: [upstream, polling, budget]
 
   - name: sse_delivery
     description: "Server-sent-events broadcast latency p95 must remain under 2 seconds."
@@ -85,11 +376,199 @@ slos:
     tags: [sse, latency]
 
   - name: frontend_lcp
-    description: "Largest Contentful Paint p75 must stay below 2.5 seconds."
+    description: "Largest Contentful Paint must stay within the 2.5s good threshold for at least 90% of real user samples."
     sli:
       good_events: "sum(rate(teslasync_frontend_web_vitals_lcp_seconds_bucket{le=\"2.5\"}[5m]))"
       valid_events: "sum(rate(teslasync_frontend_web_vitals_lcp_seconds_count[5m]))"
     objective: 90.0
     window: 28d
     owner: frontend
-    tags: [frontend, web-vitals]
+    tags: [frontend, web-vitals, rum]
+
+  - name: frontend_inp
+    description: "Interaction to Next Paint must stay within the 200ms good threshold for at least 90% of real user samples."
+    sli:
+      good_events: "sum(rate(teslasync_frontend_web_vitals_inp_seconds_bucket{le=\"0.2\"}[5m]))"
+      valid_events: "sum(rate(teslasync_frontend_web_vitals_inp_seconds_count[5m]))"
+    objective: 90.0
+    window: 28d
+    owner: frontend
+    tags: [frontend, web-vitals, rum, interactivity]
+
+  - name: frontend_cls
+    description: "Cumulative Layout Shift must stay within the 0.1 good threshold for at least 90% of real user samples."
+    sli:
+      good_events: "sum(rate(teslasync_frontend_web_vitals_cls_ratio_bucket{le=\"0.1\"}[5m]))"
+      valid_events: "sum(rate(teslasync_frontend_web_vitals_cls_ratio_count[5m]))"
+    objective: 90.0
+    window: 28d
+    owner: frontend
+    tags: [frontend, web-vitals, rum, stability]
+
+  - name: frontend_fcp
+    description: "First Contentful Paint must stay within the 1.8s good threshold for at least 90% of real user samples."
+    sli:
+      good_events: "sum(rate(teslasync_frontend_web_vitals_fcp_seconds_bucket{le=\"1.8\"}[5m]))"
+      valid_events: "sum(rate(teslasync_frontend_web_vitals_fcp_seconds_count[5m]))"
+    objective: 90.0
+    window: 28d
+    owner: frontend
+    tags: [frontend, web-vitals, rum, loading]
+
+  - name: frontend_ttfb
+    description: "Time To First Byte must stay within the 800ms good threshold for at least 90% of real user samples."
+    sli:
+      good_events: "sum(rate(teslasync_frontend_web_vitals_ttfb_seconds_bucket{le=\"0.8\"}[5m]))"
+      valid_events: "sum(rate(teslasync_frontend_web_vitals_ttfb_seconds_count[5m]))"
+    objective: 90.0
+    window: 28d
+    owner: frontend
+    tags: [frontend, web-vitals, rum, backend-latency]
+
+  - name: frontend_route_transition
+    description: "SPA route transitions must paint the new route within 500ms for at least 90% of real user navigations."
+    sli:
+      good_events: "sum(rate(teslasync_frontend_route_transition_seconds_bucket{le=\"0.5\"}[5m]))"
+      valid_events: "sum(rate(teslasync_frontend_route_transition_seconds_count[5m]))"
+    objective: 90.0
+    window: 28d
+    owner: frontend
+    tags: [frontend, rum, navigation]
+
+  # NOTE: there is deliberately NO `frontend_time_to_usable_content` SLO.
+  # `teslasync_frontend_time_to_usable_content_seconds` is only populated when a
+  # page explicitly calls `markContentReady(token)` (web/src/lib/webVitalsReporter.ts).
+  # Until pages are wired the histogram has no samples, and an SLO over an empty
+  # denominator reports a permanent 100% success — a dishonest green light.
+  # Add the SLO in the same change that wires the first pages; the readiness
+  # gate and the exact wording are in docs/runbooks/frontend-rum-slos.md.
+
+  - name: frontend_rum_ingest_availability
+    description: "The public RUM ingest endpoint must accept browser batches without server errors; losing it blinds every frontend SLO."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/web-vitals\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=\"/api/v1/web-vitals\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: frontend
+    tags: [frontend, rum, http, ingest]
+
+  - name: fleet_ops_availability
+    description: "Small-fleet operations endpoints must return non-5xx responses."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/fleet-ops/.*\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{route=~\"/api/v1/fleet-ops/.*\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: fleet
+    tags: [http, fleet-ops]
+
+  - name: fleet_ops_forecast_latency
+    description: "Small-fleet utilization forecasts must complete within one second."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{route=\"/api/v1/fleet-ops/utilization-forecast\",le=\"1\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{route=\"/api/v1/fleet-ops/utilization-forecast\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: fleet
+    tags: [http, fleet-ops, latency]
+
+  - name: benchmark_privacy_status_availability
+    description: "Privacy benchmark status reads must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/benchmarks/privacy\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/benchmarks/privacy\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: analytics
+    tags: [http, privacy, benchmarks]
+
+  - name: benchmark_consent_availability
+    description: "Privacy benchmark consent and revocation writes must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=~\"PUT|DELETE\",route=\"/api/v1/benchmarks/privacy/consent\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=~\"PUT|DELETE\",route=\"/api/v1/benchmarks/privacy/consent\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, privacy, benchmarks]
+
+  - name: benchmark_release_read_availability
+    description: "Paginated privacy benchmark release reads must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/benchmarks/releases\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/benchmarks/releases\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: analytics
+    tags: [http, privacy, benchmarks]
+
+  - name: benchmark_release_creation_availability
+    description: "Stable differential-privacy release creation must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"POST\",route=\"/api/v1/benchmarks/releases\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"POST\",route=\"/api/v1/benchmarks/releases\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, privacy, benchmarks]
+
+  - name: geofence_pricing_read_availability
+    description: "Place discovery, name resolution, and charging-place rate/activity reads must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/geofences/(needs-review|visited-candidates|resolve|rates/current|\\\\{geofenceID\\\\}/(rates(|/\\\\{rateID\\\\}/preview)|charging-summary|charging-activity|first-charging-session))\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/geofences/(needs-review|visited-candidates|resolve|rates/current|\\\\{geofenceID\\\\}/(rates(|/\\\\{rateID\\\\}/preview)|charging-summary|charging-activity|first-charging-session))\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: platform
+    tags: [http, geofences, pricing]
+
+  - name: geofence_pricing_write_availability
+    description: "Charging-place rate creation, apply/backfill, and lifecycle writes must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=~\"POST|DELETE\",route=~\"/api/v1/geofences/\\\\{geofenceID\\\\}/(archive|unarchive|reviewed|rates(|/\\\\{rateID\\\\}(|/apply)))\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=~\"POST|DELETE\",route=~\"/api/v1/geofences/\\\\{geofenceID\\\\}/(archive|unarchive|reviewed|rates(|/\\\\{rateID\\\\}(|/apply)))\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: platform
+    tags: [http, geofences, pricing, writes]
+
+  - name: fsd_insights_availability
+    description: "Supervised self-driving insights reads (GET /api/v1/analytics/fsd) must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/analytics/fsd\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=\"/api/v1/analytics/fsd\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: analytics
+    tags: [http, analytics, fsd]
+
+  - name: fsd_insights_latency_1s
+    description: "Server-side FSD Insights aggregation over signal_log must complete within one second."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_request_duration_seconds_bucket{method=\"GET\",route=\"/api/v1/analytics/fsd\",le=\"1\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_request_duration_seconds_count{method=\"GET\",route=\"/api/v1/analytics/fsd\"}[5m]))"
+    objective: 99.0
+    window: 30d
+    owner: analytics
+    tags: [http, analytics, fsd, latency]
+
+  - name: physics_ledger_availability
+    description: "Physics ledger reads (GET /api/v1/physics/{ledger,charging/{id}/ledger,drives/{id}/ledger,park/ledger}) must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/physics/(.*/)?ledger\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/physics/(.*/)?ledger\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: physics
+    tags: [http, physics, ledger]
+
+  - name: science_lab_availability
+    description: "Science lab reads (GET /api/v1/science/*: electrochem, thermal, weather, tires, notebook, charge-IR) must avoid server errors."
+    sli:
+      good_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/science/.*\",status_class!=\"5xx\"}[5m]))"
+      valid_events: "sum(rate(teslasync_red_http_requests_total{method=\"GET\",route=~\"/api/v1/science/.*\"}[5m]))"
+    objective: 99.5
+    window: 30d
+    owner: science
+    tags: [http, science]

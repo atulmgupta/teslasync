@@ -1,100 +1,73 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Battery, Cpu, Activity, TrendingDown, BarChart3, Grid3x3,
-  ArrowDownRight, ArrowUpRight, Minus, Thermometer, Zap,
+  Battery, Activity, BarChart3, Grid3x3,
+  ArrowUpRight, Minus, Thermometer, Zap,
   CheckCircle, AlertTriangle, Shield, Info,
 } from 'lucide-react';
 
-import { PageContainer, Grid } from '@/components/layout';
-import { VehicleSelect } from '@/components/forms';
-import { GlassPanel, Badge, Button, DataTable, type Column, useSortToggle } from '@/components/ui';
-import { MetricCard } from '@/components/data-display';
+import { PageLayout, CardGrid, LayoutCard, ChartCard } from '@/components/layout';
+
 import {
-  ChartContainer, ChartTooltip, ChartGradient,
-  chartGrid, axisTick, axisTickSm, chartMargin, chartMarginLabeled, CHART_COLORS,
+  GlassPanel, Badge, Button, DataTable, Text, Caption,
+  type Column, useSortToggle,
+} from '@/components/ui';
+import {
+  ChartLegend, ChartTooltip, ChartGradient, EmbeddedChart,
+  axisTick, axisTickSm, chartMargin, chartMarginLabeled, CHART_COLORS,
   renderAnnotationLines,
   BarChart, Bar, LineChart, Line, AreaChart, Area,
-  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, ReferenceLine,
+  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine,
   AREA_DEFAULTS,
 } from '@/components/charts';
-import { Skeleton, EmptyState } from '@/components/feedback';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning, DataStateNotice } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { NoVehicleSelected } from '@/features/onboarding/components/NoVehicleSelected';
 
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useUnits } from '@/hooks/useUnits';
-import { formatDateTime } from '@/lib/dateFormat';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useBatteryCells, type CellReading, type CellStatus } from '@/api/hooks/useAnalytics';
+import { useDateFormat } from '@/hooks/useDateFormat';
+
 import { cn } from '@/lib/cn';
-import { request } from '@/api/client';
-import { useQuery } from '@tanstack/react-query';
-
-/* ── Types ─────────────────────────────────────────────────────── */
-
-interface CellReading {
-  cell_id: number;
-  voltage: number;
-  delta_from_avg: number;
-  status: 'normal' | 'low' | 'high' | 'critical';
-}
-
-interface HistoryPoint {
-  timestamp: string;
-  min_voltage: number;
-  max_voltage: number;
-  avg_voltage: number;
-  imbalance_mv: number;
-}
-
-interface BatteryCellData {
-  total_cells: number;
-  avg_voltage: number;
-  min_voltage: number;
-  max_voltage: number;
-  voltage_spread: number;
-  imbalance_mv: number;
-  pack_voltage: number;
-  avg_temperature: number;
-  min_temperature: number;
-  max_temperature: number;
-  temp_spread: number;
-  cells: CellReading[];
-  history: HistoryPoint[];
-}
+import { neonColorMap, typography } from '@/lib/tokens';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { fmtScientificNumber } from '@/lib/numberFormat';
+import { knownNumber } from '@/api/dataState';
+import { useDataState } from '@/hooks/useDataState';
+import { BatteryCellsStats, batteryCellsHealthValue, type BatteryCellsSnapshot } from '../components/battery-cells-modernization/BatteryCellsStats';
 
 /* ── Helpers ───────────────────────────────────────────────────── */
 
 /** Color a cell by how far it deviates from the pack average (mV). */
-function cellColor(voltage: number, avg: number): string {
+export function cellColor(voltage: number, avg: number): string {
   const delta = Math.abs(voltage - avg) * 1000;
-  if (delta < 5) return '#10b981';  // green – nominal
-  if (delta < 15) return '#f59e0b'; // amber – slight deviation
-  return '#ef4444';                 // red   – significant deviation
+  if (delta <= 5) return 'var(--semantic-success)';
+  if (delta <= 15) return 'var(--semantic-warning)';
+  return 'var(--semantic-danger)';
 }
 
-function statusVariant(status: CellReading['status']): 'success' | 'warning' | 'danger' | 'neutral' {
-  switch (status) {
-    case 'normal':   return 'success';
-    case 'low':      return 'warning';
-    case 'high':     return 'warning';
-    case 'critical': return 'danger';
-  }
-}
+/** Badge variant per backend deviation status. Color is paired with an icon
+ *  + text label so status never relies on color alone (a11y). */
+const STATUS_VARIANT: Record<CellStatus, 'success' | 'warning' | 'danger'> = {
+  normal: 'success',
+  slight_deviation: 'warning',
+  significant_deviation: 'danger',
+};
 
-function statusIcon(status: CellReading['status']) {
+function statusIcon(status: CellStatus) {
   switch (status) {
-    case 'low':      return <ArrowDownRight className="h-3 w-3" />;
-    case 'high':     return <ArrowUpRight className="h-3 w-3" />;
-    case 'critical': return <TrendingDown className="h-3 w-3" />;
-    default:         return <Minus className="h-3 w-3" />;
+    case 'significant_deviation': return <AlertTriangle className="h-3 w-3" aria-hidden="true" />;
+    case 'slight_deviation':      return <ArrowUpRight className="h-3 w-3" aria-hidden="true" />;
+    default:                      return <Minus className="h-3 w-3" aria-hidden="true" />;
   }
 }
 
 /** Build a histogram of voltage distribution across buckets. */
-function buildHistogram(cells: CellReading[]): { bucket: string; count: number }[] {
+export function buildHistogram(cells: CellReading[]): { bucket: string; count: number }[] {
   if (cells.length === 0) return [];
-  const voltages = cells.map((c) => c.voltage);
+  const voltages = cells.map((c) => knownNumber(c.voltage)).filter((v): v is number => v != null);
+  if (voltages.length === 0) return [];
   const min = Math.min(...voltages);
   const max = Math.max(...voltages);
   const range = max - min;
@@ -113,776 +86,809 @@ function buildHistogram(cells: CellReading[]): { bucket: string; count: number }
   }
 
   return buckets.map((b) => ({
-    bucket: `${fmtNumber(b.low ?? 0, 3)}–${fmtNumber(b.high ?? 0, 3)}`,
+    bucket: `${fmtScientificNumber(b.low, 3)}–${fmtScientificNumber(b.high, 3)}`,
     count: b.count,
   }));
 }
 
-/* ── Heatmap Grid Component ────────────────────────────────────── */
+const insightIconClass = {
+  good: neonColorMap.green.text,
+  warning: neonColorMap.amber.text,
+  critical: neonColorMap.red.text,
+} as const;
 
-function CellHeatmap({
-  cells,
-  avg,
-  label,
-}: {
+const CELL_TONE = {
+  normal: neonColorMap.green,
+  slight_deviation: neonColorMap.amber,
+  significant_deviation: neonColorMap.red,
+} as const;
+
+/* ── Cell voltage heatmap ──────────────────────────────────────── */
+
+function HeatLegend({ className, label }: { className: string; label: string }) {
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className={cn('inline-block h-2.5 w-2.5 rounded-full', className)} aria-hidden="true" />
+      <Caption>{label}</Caption>
+    </span>
+  );
+}
+
+function CellHeatmap({ cells, label, statusLabel }: {
   cells: CellReading[];
-  avg: number;
   label: string;
+  statusLabel: (status: CellStatus) => string;
 }) {
+  const { fmtScientificNumber, fmtNumber } = useNumberFormatting();
   const { t } = useTranslation();
-  const cols = Math.ceil(Math.sqrt(cells.length));
 
   return (
-    <GlassPanel className="p-4">
-      <style>{`
-        @keyframes cell-fade-in {
-          from { opacity: 0; transform: scale(0.8); }
-          to { opacity: 1; transform: scale(1); }
-        }
-        @keyframes cell-pulse {
-          0%, 100% { box-shadow: 0 0 0 0 transparent; }
-          50% { box-shadow: 0 0 8px currentColor; }
-        }
-      `}</style>
-      <span className="mb-3 block text-sm font-medium text-[var(--text-secondary)]">
-        {label}
-      </span>
-      <div
-        className="grid gap-1"
-        style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
-      >
-        {cells.map((cell, i) => {
-          const deviation = Math.abs(cell.delta_from_avg ?? 0);
-          const isDeviation = deviation > 0.005; // > 5mV
+    <div className="@container">
+      <Caption className="mb-3 block">{label}</Caption>
+      <div className="grid grid-cols-3 gap-1 @xs:grid-cols-4 @md:grid-cols-6 @lg:grid-cols-8">
+        {cells.map((cell) => {
+          const voltage = knownNumber(cell.voltage);
+          const tone = voltage == null ? neonColorMap.neutral : CELL_TONE[cell.status] ?? neonColorMap.neutral;
+          const delta = knownNumber(cell.delta_from_avg); // already mV
+          const description = `${t('battery.cells.cell', 'Cell')} ${cell.cell_number}: ${voltage == null ? '—' : fmtScientificNumber(voltage, 3)} V (${delta == null ? '—' : `${delta >= 0 ? '+' : ''}${fmtNumber(delta)}`} mV), ${voltage == null ? t('battery.cells.status.unknown', 'Unknown') : statusLabel(cell.status)}`;
           return (
             <div
-              key={cell.cell_id}
+              key={cell.cell_number}
               className={cn(
-                'flex flex-col items-center justify-center rounded-md p-1 text-[9px] font-mono',
-                'transition-all hover:scale-110 hover:z-10 hover:shadow-lg',
-                'animate-[cell-fade-in_0.4s_ease-out_both]',
-                isDeviation && 'animate-[cell-fade-in_0.4s_ease-out_both,cell-pulse_3s_ease-in-out_infinite_0.5s]',
+                'flex min-w-0 flex-col items-center justify-center rounded-md border p-1',
+                typography.size.xs,
+                typography.family.mono,
+                tone.bg,
+                tone.border,
+                typography.color.primary,
               )}
-              style={{
-                backgroundColor: `${cellColor(cell.voltage, avg)}20`,
-                color: cellColor(cell.voltage, avg),
-                animationDelay: `${i * 15}ms`,
-              }}
-              title={`${t('Cell')} ${cell.cell_id}: ${fmtNumber(cell.voltage ?? 0, 3)} V (${(cell.delta_from_avg ?? 0) >= 0 ? '+' : ''}${fmtNumber((cell.delta_from_avg ?? 0) * 1000, 1)} mV)`}
+              role="img"
+              aria-label={description}
+              title={description}
             >
-              <span className="font-semibold">{cell.cell_id}</span>
-              <span>{fmtNumber(cell.voltage ?? 0, 3)}</span>
+              <span className="flex items-center gap-1">
+                <span className={tone.text}>{voltage == null ? <Info className="h-3 w-3" aria-hidden="true" /> : statusIcon(cell.status)}</span>
+                <span className={typography.weight.medium}>{cell.cell_number}</span>
+              </span>
+              <span>{voltage == null ? '—' : fmtScientificNumber(voltage, 3)}</span>
             </div>
           );
         })}
       </div>
-      <div className="mt-3 flex items-center justify-center gap-4 text-[10px] text-[var(--text-muted)]">
-        <span className="flex items-center gap-1">
-          <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
-          {t('Nominal')}
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="inline-block h-2.5 w-2.5 rounded-full bg-amber-500" />
-          {t('Slight Deviation')}
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="inline-block h-2.5 w-2.5 rounded-full bg-red-500" />
-          {t('Significant Deviation')}
-        </span>
+      <div className="mt-3 flex flex-wrap items-center justify-center gap-4">
+        <HeatLegend className={neonColorMap.green.dot} label={t('battery.cells.legend.nominal', 'Nominal')} />
+        <HeatLegend className={neonColorMap.amber.dot} label={t('battery.cells.legend.slight', 'Slight deviation')} />
+        <HeatLegend className={neonColorMap.red.dot} label={t('battery.cells.legend.significant', 'Significant deviation')} />
       </div>
-    </GlassPanel>
+    </div>
   );
 }
 
-const insightPanelClass = {
-  good: 'border-neon-green/20 bg-neon-green/5',
-  warning: 'border-neon-amber/20 bg-neon-amber/5',
-  critical: 'border-neon-red/20 bg-neon-red/5',
-} as const;
-
-const insightIconClass = {
-  good: 'text-emerald-300',
-  warning: 'text-amber-300',
-  critical: 'text-rose-300',
-} as const;
-
-/* ── Page Component ────────────────────────────────────────────── */
+/* ── Page ──────────────────────────────────────────────────────── */
 
 export default function BatteryCellsPage() {
+  const { fmtNumber, fmtInt, fmtScientificNumber, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
+  const formatVoltage = (value: unknown) => {
+    const reading = knownNumber(value);
+    return reading == null ? '—' : fmtScientificNumber(reading, 4);
+  };
+  const formatMeasurement = (value: unknown) => {
+    const reading = knownNumber(value);
+    return reading == null ? '—' : fmtNumber(reading);
+  };
+  const formatCount = (value: unknown) => {
+    const reading = knownNumber(value);
+    return reading == null ? '—' : fmtInt(reading);
+  };
+  const { formatDateTime } = useDateFormat();
   const { t } = useTranslation();
-  usePageTitle(t('battery.cells.title', 'Battery Cells'));
-  const { formatTemperature, unitPrefs } = useUnits();
-  const tempUnit = unitPrefs.temperature;
+  usePageTitle(t('battery.cells.title', 'Battery cells'));
 
   const [showHeatmap, setShowHeatmap] = useState(true);
 
-  /* ── Queries ─── */
-
-  // Header picker is the source of truth for vehicle scope.
+  // The header picker is the single source of truth for vehicle scope.
   const { vehicleId } = useSelectedVehicle();
   const activeId = vehicleId != null ? String(vehicleId) : '';
 
-  const { data, isLoading, error } = useQuery<BatteryCellData>({
-    queryKey: ['battery-cells', activeId],
-    queryFn: () => request<BatteryCellData>(`/analytics/battery-cells?vehicle_id=${activeId}`),
-    enabled: activeId !== '',
+  const batteryQuery = useBatteryCells(activeId);
+  const batteryState = useDataState(batteryQuery, {
+    provenance: 'cached',
+    unavailable: batteryQuery.data?.status === 'no_data',
   });
+  // no_data applies to brick/cell voltages only. The same envelope can still
+  // carry real PackVoltage and ModuleTemp signals; never discard those.
+  const data: BatteryCellsSnapshot | undefined = batteryState.data;
+  const isLoading = !batteryState.hasData && batteryQuery.isLoading && !batteryState.isRefreshBlocked;
+  const isError = batteryState.fatalError != null;
+  const error = batteryState.fatalError;
+  const { refetch } = batteryQuery;
+
+  const cells = data?.cells ?? [];
+  const history = data?.history ?? [];
+  const avgVoltage = data?.status === 'no_data' ? null : knownNumber(data?.avg_voltage);
+  const measuredCells = useMemo(() => cells.filter(cell => knownNumber(cell.voltage) != null), [cells]);
 
   /* ── Derived data ─── */
 
-  const histogram = useMemo(() => buildHistogram(data?.cells ?? []), [data?.cells]);
+  const histogram = useMemo(() => buildHistogram(cells), [cells, displayPrecision, displayLocale]);
 
-  const minCell = useMemo(() => {
-    if (!data?.cells?.length) return null;
-    return data.cells.reduce((a, b) => (a.voltage < b.voltage ? a : b));
-  }, [data?.cells]);
+  const minCell = useMemo(
+    () => (measuredCells.length ? measuredCells.reduce((a, b) => (a.voltage < b.voltage ? a : b)) : null),
+    [measuredCells],
+  );
+  const maxCell = useMemo(
+    () => (measuredCells.length ? measuredCells.reduce((a, b) => (a.voltage > b.voltage ? a : b)) : null),
+    [measuredCells],
+  );
 
-  const maxCell = useMemo(() => {
-    if (!data?.cells?.length) return null;
-    return data.cells.reduce((a, b) => (a.voltage > b.voltage ? a : b));
-  }, [data?.cells]);
+  const voltageSpreadTrend = useMemo(
+    () =>
+      history.map((h) => ({
+        timestamp: h.timestamp,
+        time: Date.parse(h.timestamp),
+        spread: knownNumber(h.max_voltage) != null && knownNumber(h.min_voltage) != null
+          ? fmtNumber((h.max_voltage - h.min_voltage) * 1000) : '—',
+        spreadRaw: knownNumber(h.max_voltage) != null && knownNumber(h.min_voltage) != null
+          ? (h.max_voltage - h.min_voltage) * 1000 : null,
+      })),
+    [history, fmtNumber],
+  );
 
-  /* ── Derived: voltage spread trend from history ─── */
-  const voltageSpreadTrend = useMemo(() => {
-    const hist = data?.history ?? [];
-    if (hist.length === 0) return [];
-    return hist.map((h) => ({
-      time: formatDateTime(h.timestamp).split(',')[0],
-      spread: fmtNumber((h.max_voltage - h.min_voltage) * 1000, 1),
-      spreadRaw: (h.max_voltage - h.min_voltage) * 1000,
-    }));
-  }, [data?.history]);
-
-  /* ── Derived: health insights ─── */
   const insights = useMemo(() => {
-    if (!data) return [];
-    const items: { icon: React.ReactNode; title: string; description: string; status: 'good' | 'warning' | 'critical' }[] = [];
-    const imb = data.imbalance_mv ?? 0;
+    if (!data) return [] as { icon: ReactNode; title: string; description: string; status: 'good' | 'warning' | 'critical' }[];
+    const items: { icon: ReactNode; title: string; description: string; status: 'good' | 'warning' | 'critical' }[] = [];
+    const imb = batteryCellsHealthValue(data, 'imbalance_mv');
 
-    if (imb > 15) {
+    if (imb != null && imb > 15) {
       items.push({
-        icon: <Zap className="h-4 w-4" />,
-        title: t('battery.cells.insight.highSpread', 'High Voltage Spread'),
+        icon: <Zap className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.highSpread', 'High voltage spread'),
         description: t('battery.cells.insight.highSpreadDesc', 'Cell imbalance is significant. Consider a full charge to 100% to allow BMS balancing, then discharge to 90%.'),
         status: 'critical',
       });
-    } else if (imb > 5) {
+    } else if (imb != null && imb > 5) {
       items.push({
-        icon: <Zap className="h-4 w-4" />,
-        title: t('battery.cells.insight.watchSpread', 'Voltage Spread Increasing'),
+        icon: <Zap className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.watchSpread', 'Voltage spread increasing'),
         description: t('battery.cells.insight.watchSpreadDesc', 'Cell balance is slightly off. Periodic full charges can help the BMS equalize cells.'),
         status: 'warning',
       });
-    } else {
+    } else if (imb != null) {
       items.push({
-        icon: <CheckCircle className="h-4 w-4" />,
-        title: t('battery.cells.insight.balanced', 'Cells Well Balanced'),
+        icon: <CheckCircle className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.balanced', 'Cells well balanced'),
         description: t('battery.cells.insight.balancedDesc', 'Voltage spread is within healthy range. Battery cells are operating normally.'),
         status: 'good',
       });
     }
 
-    if (data.temp_spread > 5) {
+    const tempSpread = batteryCellsHealthValue(data, 'temp_spread');
+    if (tempSpread != null && tempSpread > 5) {
       items.push({
-        icon: <Thermometer className="h-4 w-4" />,
-        title: t('battery.cells.insight.highTemp', 'High Temperature Spread'),
+        icon: <Thermometer className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.highTemp', 'High temperature spread'),
         description: t('battery.cells.insight.highTempDesc', 'Avoid fast charging in extreme temperatures. Allow the battery to precondition before supercharging.'),
         status: 'critical',
       });
-    } else if (data.temp_spread > 3) {
+    } else if (tempSpread != null && tempSpread > 3) {
       items.push({
-        icon: <Thermometer className="h-4 w-4" />,
-        title: t('battery.cells.insight.watchTemp', 'Module Temperature Variation'),
+        icon: <Thermometer className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.watchTemp', 'Module temperature variation'),
         description: t('battery.cells.insight.watchTempDesc', 'Some temperature variation is normal. Monitor during fast charging sessions.'),
         status: 'warning',
       });
-    } else {
+    } else if (tempSpread != null) {
       items.push({
-        icon: <Thermometer className="h-4 w-4" />,
-        title: t('battery.cells.insight.goodTemp', 'Thermal Balance Good'),
+        icon: <Thermometer className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.goodTemp', 'Thermal balance good'),
         description: t('battery.cells.insight.goodTempDesc', 'Module temperatures are consistent. Thermal management system is performing well.'),
         status: 'good',
       });
     }
 
-    const criticalCells = data.cells.filter((c) => c.status === 'critical').length;
-    if (criticalCells > 0) {
+    const criticalCells = cells.filter((c) => c.status === 'significant_deviation').length;
+    if (imb != null && criticalCells > 0) {
       items.push({
-        icon: <AlertTriangle className="h-4 w-4" />,
-        title: t('battery.cells.insight.criticalCells', 'Critical Cells Detected'),
+        icon: <AlertTriangle className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.criticalCells', 'Critical cells detected'),
         description: t('battery.cells.insight.criticalCellsDesc', { count: criticalCells, defaultValue: '{{count}} cell(s) show significant deviation. Consider scheduling a service appointment.' }),
         status: 'critical',
       });
-    } else {
+    } else if (imb != null && cells.length > 0 && cells.every(cell => knownNumber(cell.voltage) != null && ['normal', 'slight_deviation', 'significant_deviation'].includes(cell.status))) {
       items.push({
-        icon: <Shield className="h-4 w-4" />,
-        title: t('battery.cells.insight.healthy', 'All Cells Healthy'),
+        icon: <Shield className="h-4 w-4" aria-hidden="true" />,
+        title: t('battery.cells.insight.healthy', 'All cells healthy'),
         description: t('battery.cells.insight.healthyDesc', 'No critical cells detected. Continue current charging habits for long-term health.'),
         status: 'good',
       });
     }
 
     return items;
-  }, [data, t]);
+  }, [data, cells, t]);
 
   /* ── Table ─── */
 
-  const { sortKey, sortDir, onSort, sortFn } = useSortToggle('cell_id', 'asc');
+  const statusLabel = useCallback((s: CellStatus) => {
+    switch (s) {
+      case 'normal':               return t('battery.cells.status.normal', 'Normal');
+      case 'slight_deviation':     return t('battery.cells.status.slight', 'Slight deviation');
+      case 'significant_deviation':return t('battery.cells.status.significant', 'Significant deviation');
+      default:                     return t('battery.cells.status.unknown', 'Unknown');
+    }
+  }, [t]);
+
+  const { sortKey, sortDir, onSort, sortFn } = useSortToggle('cell_number', 'asc');
 
   const sortedCells = useMemo(() => {
-    if (!data?.cells) return [];
-    return sortFn(data.cells, (row, key) => {
+    if (cells.length === 0) return [];
+    return sortFn(cells, (row, key) => {
       const val = row[key as keyof CellReading];
       return typeof val === 'number' ? val : String(val);
     });
-  }, [data?.cells, sortFn]);
+  }, [cells, sortFn]);
 
   const columns: Column<CellReading>[] = useMemo(() => [
     {
-      key: 'cell_id',
-      header: t('Cell #'),
+      key: 'cell_number',
+      align: 'right',
+      filterValue: (r) => r.cell_number ?? null,
+      header: t('battery.cells.table.cell', 'Cell #'),
       sortable: true,
-      render: (r) => (
-        <span className="font-mono font-semibold">{r.cell_id}</span>
-      ),
+      render: (r) => <span className={cn(typography.family.mono, typography.weight.semibold)}>{r.cell_number}</span>,
     },
     {
       key: 'voltage',
-      header: t('Voltage (V)'),
+      align: 'right',
+      filterValue: (r) => r.voltage ?? null,
+      filterValueLabel: (value, r) => value == null ? '—' : fmtScientificNumber(r.voltage, 4),
+      header: t('battery.cells.table.voltage', 'Voltage (V)'),
       sortable: true,
       render: (r) => (
-        <span className="font-mono" style={{ color: cellColor(r.voltage, data?.avg_voltage ?? 0) }}>
-          {fmtNumber(r.voltage, 4)}
+        <span className={typography.family.mono}>
+          {knownNumber(r.voltage) == null ? '—' : fmtScientificNumber(r.voltage, 4)}
         </span>
       ),
     },
     {
       key: 'delta_from_avg',
-      header: t('Delta (mV)'),
+      align: 'right',
+      filterValue: (r) => r.delta_from_avg ?? null,
+      filterValueLabel: (value, r) => value == null ? '—' : `${(r.delta_from_avg ?? 0) >= 0 ? '+' : ''}${fmtNumber(r.delta_from_avg ?? 0)}`,
+      header: t('battery.cells.table.delta', 'Delta (mV)'),
       sortable: true,
       render: (r) => {
-        const mv = r.delta_from_avg * 1000;
+        const mv = knownNumber(r.delta_from_avg);
+        if (mv == null) return <span className={typography.family.mono}>—</span>;
         return (
-          <span className={cn('font-mono', mv > 0 ? 'text-emerald-300' : mv < 0 ? 'text-rose-300' : '')}>
-            {mv >= 0 ? '+' : ''}{fmtNumber(mv, 1)}
+          <span className={typography.family.mono}>
+            {mv >= 0 ? '+' : ''}{fmtNumber(mv)}
           </span>
         );
       },
     },
     {
       key: 'status',
-      header: t('Status'),
+      filterValue: (r) => r.status ?? null,
+      filterValueLabel: (_, r) => statusLabel(r.status),
+      header: t('battery.cells.table.status', 'Status'),
       sortable: true,
       render: (r) => (
-        <Badge variant={statusVariant(r.status)} size="sm" dot>
+        <Badge variant={STATUS_VARIANT[r.status] ?? 'neutral'} size="sm" dot>
           {statusIcon(r.status)}
-          {t((r.status ?? '').charAt(0).toUpperCase() + (r.status ?? '').slice(1))}
+          {statusLabel(r.status)}
         </Badge>
       ),
     },
-  ], [t, data?.avg_voltage]);
+  ], [t, statusLabel, fmtNumber, fmtScientificNumber]);
+
+  /* ── Guards ─── */
+
+  if (vehicleId == null) {
+    return <NoVehicleSelected pageTitle={t('battery.cells.title', 'Battery cells')} />;
+  }
 
   /* ── Render ─── */
 
   return (
-    <PageContainer
-      title={t('Battery Cells')}
-      subtitle={t('Individual cell voltage monitoring and analysis')}
-      loading={isLoading}
-      error={error instanceof Error ? error : null}
-      actions={<VehicleSelect />}
+    <PageLayout
+      title={t('battery.cells.title', 'Battery cells')}
+      subtitle={t('battery.cells.subtitle', 'Individual cell voltage monitoring and analysis')}
+      query={batteryQuery}
+      busy={batteryState.isRefreshing}
     >
-      {/* ── Summary Metrics ─── */}
+      {!batteryState.hasData && batteryState.isRefreshBlocked && (
+        <DataStateNotice state="unavailable" />
+      )}
+      <StaleRefreshWarning
+        state={batteryState} label={t('battery.cells.title', 'Battery cells')}
+        title={batteryState.status === 'unavailable' ? t('battery.cells.heatmap.empty', 'No cell readings available.') : undefined}
+        message={batteryState.status === 'unavailable'
+          ? t('battery.cells.modernization.noCellSnapshot', 'Cell voltage data is unavailable. Any pack and temperature values reported by the backend remain visible.')
+          : undefined}
+      />
+      {/* 1 — KPI band */}
       <FadeIn>
-        <div className={cn('grid gap-4 grid-cols-2 lg:grid-cols-3 xl:grid-cols-6')}>
-          <MetricCard
-            label={t('Total Cells')}
-            value={fmtNumber(data?.total_cells ?? 0, 0)}
-            icon={<Grid3x3 className="h-4 w-4" />}
-            color="cyan"
-          />
-          <MetricCard
-            label={t('Avg Voltage')}
-            value={`${fmtNumber(data?.avg_voltage ?? 0, 4)} V`}
-            icon={<Battery className="h-4 w-4" />}
-            color="green"
-          />
-          <MetricCard
-            label={t('Min Cell')}
-            value={minCell ? `#${minCell.cell_id} ${fmtNumber(minCell.voltage, 4)} V` : '—'}
-            icon={<ArrowDownRight className="h-4 w-4" />}
-            color="amber"
-          />
-          <MetricCard
-            label={t('Max Cell')}
-            value={maxCell ? `#${maxCell.cell_id} ${fmtNumber(maxCell.voltage, 4)} V` : '—'}
-            icon={<ArrowUpRight className="h-4 w-4" />}
-            color="purple"
-          />
-          <MetricCard
-            label={t('Imbalance')}
-            value={`${fmtNumber(data?.imbalance_mv ?? 0, 1)} mV`}
-            icon={<Activity className="h-4 w-4" />}
-            color={(data?.imbalance_mv ?? 0) > 15 ? 'red' : (data?.imbalance_mv ?? 0) > 5 ? 'amber' : 'green'}
-          />
-          <MetricCard
-            label={t('Pack Voltage')}
-            value={`${fmtNumber(data?.pack_voltage ?? 0, 1)} V`}
-            icon={<Cpu className="h-4 w-4" />}
-            color="cyan"
-          />
-        </div>
+        <BatteryCellsStats
+          variant="overview" data={data} cells={cells} minCell={minCell} maxCell={maxCell}
+          loading={isLoading} retained={batteryState.status === 'stale'}
+          updatedAt={batteryState.updatedAt}
+        />
+        {isError && <QueryError error={error} onRetry={refetch} />}
       </FadeIn>
+      <Caption as="p">
+        {t('battery.cells.modernization.snapshotSource', 'Vehicle-scoped backend snapshot; cells are synthesized from brick extrema. Request time is not measurement time.')}
+      </Caption>
 
-      {/* ── Cell Voltage Heatmap ─── */}
+      {/* 2 — Hero bento: heatmap/bar toggle (span 2) + voltage distribution */}
       <FadeIn delay={0.05}>
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-sm font-medium text-[var(--text-secondary)]">
-            {t('Cell Voltage Heatmap')}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={showHeatmap ? <BarChart3 className="h-3.5 w-3.5" /> : <Grid3x3 className="h-3.5 w-3.5" />}
-            onClick={() => setShowHeatmap((v) => !v)}
-          >
-            {showHeatmap ? t('Bar View') : t('Grid View')}
-          </Button>
-        </div>
-        {data?.cells && data.cells.length > 0 ? (
-          showHeatmap ? (
-            <CellHeatmap
-              cells={data.cells}
-              avg={data.avg_voltage}
-              label={t('Cells colored by deviation from average')}
-            />
-          ) : null
-        ) : (
-          <GlassPanel className="p-6">
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Grid3x3 className="h-8 w-8" />}
-              message={t('No cell readings available.')}
-            />
-          </GlassPanel>
-        )}
+        <CardGrid label={t('battery.cells.heatmap.title', 'Cell voltage heatmap')} items={[
+          { id: 'cell-heatmap', size: 'half', content: (
+          <LayoutCard title={t('battery.cells.heatmap.title', 'Cell voltage heatmap')} actions={
+              <Button
+                variant="ghost"
+                size="sm"
+                className="min-h-11 min-w-11"
+                icon={showHeatmap ? <BarChart3 className="h-3.5 w-3.5" /> : <Grid3x3 className="h-3.5 w-3.5" />}
+                onClick={() => setShowHeatmap((v) => !v)}
+                aria-pressed={!showHeatmap}
+                aria-label={showHeatmap ? t('battery.cells.view.bar', 'Switch to bar view') : t('battery.cells.view.grid', 'Switch to grid view')}
+              >
+                {showHeatmap ? t('battery.cells.view.barLabel', 'Bar view') : t('battery.cells.view.gridLabel', 'Grid view')}
+              </Button>
+            }>
+            {isLoading ? (
+              <Skeleton height={320} />
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : cells.length === 0 ? (
+              <EmptyState
+                /* no-action: transient — per-cell voltage telemetry populates once the BMS
+                   reports it for this vehicle; there is no manual trigger to speed it up. */
+                icon={<Grid3x3 className="h-8 w-8" />}
+                message={t('battery.cells.heatmap.empty', 'No cell readings available.')}
+              />
+            ) : showHeatmap ? (
+              <CellHeatmap
+                cells={cells}
+                statusLabel={statusLabel}
+                label={t('battery.cells.heatmap.subtitle', 'Cells colored by deviation from average')}
+              />
+            ) : (
+              <EmbeddedChart
+                title={t('battery.cells.heatmap.title', 'Cell voltage heatmap')}
+                ariaLabel={t(
+                  'battery.cells.barView.aria',
+                  'Voltage reading for each battery cell',
+                )}
+                data={cells.map(({ cell_number, voltage }) => ({ cell_number, voltage }))}
+                dataColumns={[
+                  { key: 'cell_number', label: t('battery.cells.table.cell', 'Cell #'), format: formatCount },
+                  { key: 'voltage', label: t('battery.cells.table.voltage', 'Voltage (V)'), format: formatVoltage },
+                ]}
+                fluid={false}
+                mobileHeight={288}
+                height={288}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={cells} margin={chartMargin}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                    <XAxis dataKey="cell_number" tick={axisTickSm} interval="preserveStartEnd" />
+                    <YAxis
+                      tick={axisTickSm}
+                      domain={['dataMin - 0.005', 'dataMax + 0.005']}
+                      tickFormatter={(v: number) => fmtScientificNumber(v, 3)}
+                      width={48}
+                    />
+                    <Tooltip content={<ChartTooltip />} />
+                    <Bar dataKey="voltage" name={t('battery.cells.voltage', 'Voltage')} radius={[2, 2, 0, 0]} fill={CHART_COLORS[0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+            )}
+          </LayoutCard>
+          ) },
+          { id: 'cell-distribution', size: 'third', content: (
+          <LayoutCard title={t('battery.cells.distribution.title', 'Voltage distribution')}>
+            {isLoading ? (
+              <Skeleton height={240} />
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : histogram.length === 0 ? (
+              <EmptyState
+                /* no-action: transient — the histogram is derived from the same per-cell
+                   readings as the heatmap above; it fills in once cells report. */
+                icon={<BarChart3 className="h-8 w-8" />}
+                message={t('battery.cells.distribution.empty', 'No distribution data available.')}
+              />
+            ) : (
+              <EmbeddedChart
+                title={t('battery.cells.distribution.title', 'Voltage distribution')}
+                ariaLabel={t(
+                  'battery.cells.distribution.aria',
+                  'Distribution of battery cells by voltage range',
+                )}
+                data={histogram}
+                dataColumns={[
+                  { key: 'bucket', label: t('battery.cells.distribution.range', 'Voltage range') },
+                  { key: 'count', label: t('battery.cells.distribution.count', 'Cell count'), format: formatCount },
+                ]}
+                fluid={false}
+                mobileHeight={224}
+                height={256}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={histogram} margin={chartMarginLabeled}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                    <XAxis dataKey="bucket" tick={axisTickSm} angle={-35} textAnchor="end" height={60} />
+                    <YAxis tick={axisTickSm} allowDecimals={false} width={32} />
+                    <Tooltip content={<ChartTooltip />} />
+                    <Bar dataKey="count" name={t('battery.cells.distribution.count', 'Cell count')} fill={CHART_COLORS[2]} radius={[3, 3, 0, 0]} maxBarSize={40} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+            )}
+          </LayoutCard>
+          ) },
+        ]} />
       </FadeIn>
 
-      {/* ── Cell Voltage Bar Chart ─── */}
+      {/* 3 — Cell voltage bar chart (labeled, with reference lines) */}
       <FadeIn delay={0.1}>
-        <GlassPanel className="p-4">
-          <span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">
-            {t('Cell Voltage Bar Chart')}
-          </span>
-          {data?.cells && data.cells.length > 0 ? (
-            <ResponsiveContainer width="100%" height={280}>
-              <BarChart data={data.cells} margin={chartMarginLabeled}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                <XAxis
-                  dataKey="cell_id"
-                  tick={axisTick}
-                  label={{ value: t('Cell #'), position: 'insideBottom', offset: -2, style: { fill: 'var(--text-muted)', fontSize: 11 } }}
-                />
-                <YAxis
-                  tick={axisTick}
-                  domain={['dataMin - 0.005', 'dataMax + 0.005']}
-                  tickFormatter={(v: number) => fmtNumber(v, 3)}
-                  width={55}
-                  label={{ value: t('Voltage (V)'), angle: -90, position: 'insideLeft', style: { fill: 'var(--text-muted)', fontSize: 11 } }}
-                />
-                <Tooltip content={<ChartTooltip />} />
-                <ReferenceLine
-                  y={data.avg_voltage}
-                  stroke={CHART_COLORS[0]}
-                  strokeDasharray="4 4"
-                  label={{ value: t('Avg'), position: 'right', fill: CHART_COLORS[0], fontSize: 10 }}
-                />
-                <ReferenceLine
-                  y={data.min_voltage}
-                  stroke={CHART_COLORS[5]}
-                  strokeDasharray="2 2"
-                  label={{ value: t('Min'), position: 'right', fill: CHART_COLORS[5], fontSize: 10 }}
-                />
-                <ReferenceLine
-                  y={data.max_voltage}
-                  stroke={CHART_COLORS[1]}
-                  strokeDasharray="2 2"
-                  label={{ value: t('Max'), position: 'right', fill: CHART_COLORS[1], fontSize: 10 }}
-                />
-                <Bar
-                  dataKey="voltage"
-                  name={t('Voltage')}
-                  radius={[3, 3, 0, 0]}
-                  fill={CHART_COLORS[0]}
-                  maxBarSize={24}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
+        <LayoutCard title={t('battery.cells.bar.title', 'Cell voltage bar chart')}>
+          {isLoading ? (
             <Skeleton height={280} />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Voltage Distribution & Imbalance Trend ─── */}
-      <FadeIn delay={0.15}>
-        <div className={cn('grid gap-4 grid-cols-1 md:grid-cols-2')}>
-          {/* Voltage Distribution Histogram */}
-          <GlassPanel className="p-4">
-            <span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">
-              {t('Voltage Distribution')}
-            </span>
-            {histogram.length > 0 ? (
-              <ResponsiveContainer width="100%" height={240}>
-                <BarChart data={histogram} margin={chartMarginLabeled}>
+          ) : isError ? (
+            <QueryError error={error} onRetry={refetch} />
+          ) : cells.length === 0 ? (
+            <EmptyState
+              /* no-action: transient — mirrors the same per-cell voltage telemetry gap as the
+                 heatmap section above; nothing to trigger manually. */
+              icon={<BarChart3 className="h-8 w-8" />}
+              message={t('battery.cells.bar.empty', 'No cell voltages available.')}
+            />
+          ) : (
+            <EmbeddedChart
+              title={t('battery.cells.bar.title', 'Cell voltage bar chart')}
+              ariaLabel={t(
+                'battery.cells.bar.aria',
+                'Battery cell voltage readings with pack minimum, average, and maximum references',
+              )}
+              data={cells.map(({ cell_number, voltage }) => ({ cell_number, voltage }))}
+              dataColumns={[
+                { key: 'cell_number', label: t('battery.cells.table.cell', 'Cell #'), format: formatCount },
+                { key: 'voltage', label: t('battery.cells.table.voltage', 'Voltage (V)'), format: formatVoltage },
+              ]}
+              fluid={false}
+              mobileHeight={256}
+              height={288}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={cells} margin={chartMarginLabeled}>
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
                   <XAxis
-                    dataKey="bucket"
+                    dataKey="cell_number"
                     tick={axisTick}
-                    angle={-35}
-                    textAnchor="end"
-                    height={60}
+                    interval="preserveStartEnd"
+                    label={{ value: t('battery.cells.table.cell', 'Cell #'), position: 'insideBottom', offset: -2, style: { fill: 'var(--text-muted)', fontSize: 11 } }}
                   />
                   <YAxis
                     tick={axisTick}
-                    allowDecimals={false}
-                    label={{ value: t('Cells'), angle: -90, position: 'insideLeft', style: { fill: 'var(--text-muted)', fontSize: 11 } }}
+                    domain={['dataMin - 0.005', 'dataMax + 0.005']}
+                    tickFormatter={(v: number) => fmtScientificNumber(v, 3)}
+                    width={55}
+                    label={{ value: t('battery.cells.table.voltage', 'Voltage (V)'), angle: -90, position: 'insideLeft', style: { fill: 'var(--text-muted)', fontSize: 11 } }}
                   />
                   <Tooltip content={<ChartTooltip />} />
-                  <Bar
-                    dataKey="count"
-                    name={t('Cell Count')}
-                    fill={CHART_COLORS[2]}
-                    radius={[3, 3, 0, 0]}
-                    maxBarSize={40}
-                  />
+                  {avgVoltage != null && <ReferenceLine y={avgVoltage} stroke={CHART_COLORS[0]} strokeDasharray="4 4" label={{ value: t('battery.cells.ref.avg', 'Avg'), position: 'right', fill: CHART_COLORS[0], fontSize: 10 }} />}
+                  {knownNumber(data?.min_voltage) != null && <ReferenceLine y={data?.min_voltage} stroke={CHART_COLORS[5]} strokeDasharray="2 2" label={{ value: t('battery.cells.ref.min', 'Min'), position: 'right', fill: CHART_COLORS[5], fontSize: 10 }} />}
+                  {knownNumber(data?.max_voltage) != null && <ReferenceLine y={data?.max_voltage} stroke={CHART_COLORS[1]} strokeDasharray="2 2" label={{ value: t('battery.cells.ref.max', 'Max'), position: 'right', fill: CHART_COLORS[1], fontSize: 10 }} />}
+                  <Bar dataKey="voltage" name={t('battery.cells.voltage', 'Voltage')} radius={[3, 3, 0, 0]} fill={CHART_COLORS[0]} maxBarSize={24} />
                 </BarChart>
               </ResponsiveContainer>
-            ) : (
-              <Skeleton height={240} />
-            )}
-          </GlassPanel>
-
-          {/* Imbalance Trend */}
-          <GlassPanel className="p-4">
-            <span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">
-              {t('Imbalance Trend')}
-            </span>
-            {data?.history && data.history.length > 0 ? (
-              <ResponsiveContainer width="100%" height={240}>
-                <LineChart data={data.history} margin={chartMargin}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                  <XAxis
-                    dataKey="timestamp"
-                    tick={axisTick}
-                    tickFormatter={(v: string) => formatDateTime(v).split(',')[0]}
-                  />
-                  <YAxis
-                    tick={axisTick}
-                    unit=" mV"
-                    width={55}
-                  />
-                  <Tooltip
-                    content={<ChartTooltip />}
-                    labelFormatter={(v: string) => formatDateTime(v)}
-                  />
-                  <Legend />
-                  <Line
-                    {...AREA_DEFAULTS}
-                    dataKey="imbalance_mv"
-                    name={t('Imbalance (mV)')}
-                    stroke={CHART_COLORS[3]}
-                    activeDot={{ r: 4 }}
-                  />
-                  <ReferenceLine
-                    y={5}
-                    stroke={CHART_COLORS[1]}
-                    strokeDasharray="4 4"
-                    label={{ value: t('Nominal'), position: 'right', fill: CHART_COLORS[1], fontSize: 10 }}
-                  />
-                  <ReferenceLine
-                    y={15}
-                    stroke={CHART_COLORS[5]}
-                    strokeDasharray="4 4"
-                    label={{ value: t('Warning'), position: 'right', fill: CHART_COLORS[5], fontSize: 10 }}
-                  />
-                </LineChart>
-              </ResponsiveContainer>
-            ) : (
-              <Skeleton height={240} />
-            )}
-          </GlassPanel>
-        </div>
+            </EmbeddedChart>
+          )}
+        </LayoutCard>
       </FadeIn>
 
-      {/* ── Cell Voltage Over Time ─── */}
+      {/* 4 — Time-series bento: voltage over time + imbalance trend */}
+      <FadeIn delay={0.15}>
+        <CardGrid label={t('battery.cells.overTime.title', 'Cell voltage over time')} items={[
+          { id: 'cell-voltage-history', size: 'half', content: (
+          <LayoutCard title={t('battery.cells.overTime.title', 'Cell voltage over time')}>
+            {isLoading ? (
+              <Skeleton height={280} />
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : history.length === 0 ? (
+              <EmptyState
+                /* no-action: transient — needs multiple historical cell snapshots to plot a
+                   trend; accumulates automatically as telemetry arrives, no trigger to speed it up. */
+                icon={<Activity className="h-8 w-8" />}
+                message={t('battery.cells.overTime.empty', 'Not enough history yet.')}
+              />
+            ) : (
+              <EmbeddedChart
+                title={t('battery.cells.overTime.title', 'Cell voltage over time')}
+                ariaLabel={t(
+                  'battery.cells.overTime.aria',
+                  'Minimum, average, and maximum battery cell voltage over time',
+                )}
+                data={history.map(({ timestamp, min_voltage, avg_voltage, max_voltage }) => ({
+                  timestamp,
+                  min_voltage,
+                  avg_voltage,
+                  max_voltage,
+                }))}
+                dataColumns={[
+                  { key: 'timestamp', label: t('battery.cells.time', 'Time') },
+                  { key: 'min_voltage', label: t('battery.cells.overTime.min', 'Min voltage'), format: formatVoltage },
+                  { key: 'avg_voltage', label: t('battery.cells.overTime.avg', 'Avg voltage'), format: formatVoltage },
+                  { key: 'max_voltage', label: t('battery.cells.overTime.max', 'Max voltage'), format: formatVoltage },
+                ]}
+                chartKey="battery-cells-voltage-history"
+                fluid={false}
+                mobileHeight={256}
+                height={288}
+              >
+                {({ hiddenSeries }) => (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={history} margin={chartMarginLabeled}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                    <XAxis dataKey="timestamp" tick={axisTick} tickFormatter={(value: string) => formatDateTime(value)} />
+                    <YAxis
+                      tick={axisTick}
+                      domain={['dataMin - 0.002', 'dataMax + 0.002']}
+                      tickFormatter={(v: number) => fmtScientificNumber(v, 3)}
+                      width={55}
+                    />
+                    <Tooltip content={<ChartTooltip />} labelFormatter={(v: string) => formatDateTime(v)} />
+                      <ChartLegend />
+                      <Line {...AREA_DEFAULTS} dataKey="min_voltage" name={t('battery.cells.overTime.min', 'Min voltage')} stroke={CHART_COLORS[5]} strokeDasharray="4 2" hide={hiddenSeries?.isHidden('min_voltage')} />
+                      <Line {...AREA_DEFAULTS} dataKey="avg_voltage" name={t('battery.cells.overTime.avg', 'Avg voltage')} stroke={CHART_COLORS[0]} hide={hiddenSeries?.isHidden('avg_voltage')} />
+                      <Line {...AREA_DEFAULTS} dataKey="max_voltage" name={t('battery.cells.overTime.max', 'Max voltage')} stroke={CHART_COLORS[1]} strokeDasharray="4 2" hide={hiddenSeries?.isHidden('max_voltage')} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                )}
+              </EmbeddedChart>
+            )}
+          </LayoutCard>
+          ) },
+          { id: 'cell-imbalance-history', size: 'half', content: (
+          <LayoutCard title={t('battery.cells.imbalance.title', 'Imbalance trend')}>
+            {isLoading ? (
+              <Skeleton height={280} />
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : history.length === 0 ? (
+              <EmptyState
+                /* no-action: transient — shares the same historical-snapshot requirement as the
+                   voltage-over-time chart to the left; fills in as more samples arrive. */
+                icon={<Zap className="h-8 w-8" />}
+                message={t('battery.cells.imbalance.empty', 'Not enough history yet.')}
+              />
+            ) : (
+              <EmbeddedChart
+                title={t('battery.cells.imbalance.title', 'Imbalance trend')}
+                ariaLabel={t(
+                  'battery.cells.imbalance.aria',
+                  'Battery cell voltage imbalance over time with nominal and warning thresholds',
+                )}
+                data={history.map(({ timestamp, imbalance_mv }) => ({ timestamp, imbalance_mv }))}
+                dataColumns={[
+                  { key: 'timestamp', label: t('battery.cells.time', 'Time') },
+                  { key: 'imbalance_mv', label: t('battery.cells.imbalance.series', 'Imbalance (mV)'), format: formatMeasurement },
+                ]}
+                fluid={false}
+                mobileHeight={256}
+                height={288}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={history} margin={chartMargin}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                    <XAxis dataKey="timestamp" tick={axisTick} tickFormatter={(value: string) => formatDateTime(value)} />
+                    <YAxis tick={axisTick} unit=" mV" width={55} />
+                    <Tooltip content={<ChartTooltip />} labelFormatter={(v: string) => formatDateTime(v)} />
+                    <Line {...AREA_DEFAULTS} dataKey="imbalance_mv" name={t('battery.cells.imbalance.series', 'Imbalance (mV)')} stroke={CHART_COLORS[3]} activeDot={{ r: 4 }} />
+                    <ReferenceLine y={5} stroke={CHART_COLORS[1]} strokeDasharray="4 4" label={{ value: t('battery.cells.legend.nominal', 'Nominal'), position: 'right', fill: CHART_COLORS[1], fontSize: 10 }} />
+                    <ReferenceLine y={15} stroke={CHART_COLORS[5]} strokeDasharray="4 4" label={{ value: t('battery.cells.ref.warning', 'Warning'), position: 'right', fill: CHART_COLORS[5], fontSize: 10 }} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+            )}
+          </LayoutCard>
+          ) },
+        ]} />
+      </FadeIn>
+
+      {/* 5 — Voltage spread trend (annotated area chart) */}
       <FadeIn delay={0.2}>
-        <GlassPanel className="p-4">
-          <span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">
-            {t('Cell Voltage Over Time')}
-          </span>
-          {data?.history && data.history.length > 0 ? (
-            <ResponsiveContainer width="100%" height={280}>
-              <LineChart data={data.history} margin={chartMarginLabeled}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                <XAxis
-                  dataKey="timestamp"
-                  tick={axisTick}
-                  tickFormatter={(v: string) => formatDateTime(v).split(',')[0]}
-                />
-                <YAxis
-                  tick={axisTick}
-                  domain={['dataMin - 0.002', 'dataMax + 0.002']}
-                  tickFormatter={(v: number) => fmtNumber(v, 3)}
-                  width={55}
-                  label={{ value: t('Voltage (V)'), angle: -90, position: 'insideLeft', style: { fill: 'var(--text-muted)', fontSize: 11 } }}
-                />
-                <Tooltip
-                  content={<ChartTooltip />}
-                  labelFormatter={(v: string) => formatDateTime(v)}
-                />
-                <Legend />
-                <Line
-                  {...AREA_DEFAULTS}
-                  dataKey="min_voltage"
-                  name={t('Min Voltage')}
-                  stroke={CHART_COLORS[5]}
-                  strokeDasharray="4 2"
-                />
-                <Line
-                  {...AREA_DEFAULTS}
-                  dataKey="avg_voltage"
-                  name={t('Avg Voltage')}
-                  stroke={CHART_COLORS[0]}
-                />
-                <Line
-                  {...AREA_DEFAULTS}
-                  dataKey="max_voltage"
-                  name={t('Max Voltage')}
-                  stroke={CHART_COLORS[1]}
-                  strokeDasharray="4 2"
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          ) : (
-            <Skeleton height={280} />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Cell Details Table ─── */}
-      <FadeIn delay={0.25}>
-        <GlassPanel className="p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <span className="text-sm font-medium text-[var(--text-secondary)]">
-              {t('Cell Details')}
-            </span>
-            {data?.cells && (
-              <Badge variant="neutral" size="sm">
-                {data.cells.length} {t('cells')}
-              </Badge>
-            )}
-          </div>
-          {sortedCells.length > 0 ? (
-            <DataTable
-              tableId="battery:cells"
-              columns={columns}
-              data={sortedCells}
-              keyExtractor={(r) => r.cell_id}
-              sortKey={sortKey}
-              sortDir={sortDir}
-              onSort={onSort}
-              compact
-              pagination
-            />
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Battery className="h-8 w-8" />}
-              message={t('No cell details available.')}
-            />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Voltage Spread Trend ─── */}
-      <FadeIn delay={0.3}>
-        {/* chart-a11y:no-table dense per-sample voltage trace; SR users get the latest spread via the cell summary above */}
-        <ChartContainer
-          title={t('battery.cells.chart.spreadTrend', 'Voltage Spread Trend')}
-          ariaLabel={t('battery.cells.chart.spreadTrend.aria', 'Battery cell voltage spread trend area chart over time')}
+        <ChartCard
+          toolbar exportable size="standard"
+          title={t('battery.cells.chart.spreadTrend', 'Voltage spread trend')}
+          ariaLabel={t('battery.cells.chart.spreadTrendAria', 'Battery cell voltage spread trend area chart over time')}
+          data={voltageSpreadTrend}
+          dataColumns={[
+            { key: 'timestamp', label: t('battery.cells.time', 'Time'), format: value => formatDateTime(String(value)) },
+            { key: 'spreadRaw', label: t('battery.cells.chart.voltageSpread', 'Voltage spread (mV)'), format: formatMeasurement },
+          ]}
           annotations={{ vehicleId, scope: 'battery', chartId: 'battery-cells-spread-trend' }}
+          loading={isLoading}
+          empty={!isLoading && !isError && voltageSpreadTrend.length === 0}
+          emptyMessage={t('battery.cells.chart.noSpreadTrend', 'Not enough history for spread trend')}
+          error={error}
+          onRetry={() => { void refetch(); }}
         >
-          {({ annotations: chartAnnotations }) =>
-            voltageSpreadTrend.length > 0 ? (
+          {({ annotations: chartAnnotations, hidden }) =>
+            isLoading ? (
+              <Skeleton height={200} />
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : voltageSpreadTrend.length > 0 ? (
               <div className="h-48 sm:h-60">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={voltageSpreadTrend}>
                     <defs>
-                      <ChartGradient id="spreadGrad" color="#a855f7" opacity={0.3} />
+                      <ChartGradient id="spreadGrad" color={CHART_COLORS[4]} opacity={0.08} />
                     </defs>
-                    {chartGrid}
-                    <XAxis dataKey="time" tick={axisTickSm} tickLine={false} axisLine={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                    <XAxis dataKey="time" type="number" domain={['dataMin', 'dataMax']} tick={axisTickSm} tickLine={false} axisLine={false} tickFormatter={(value: number) => formatDateTime(new Date(value))} />
                     <YAxis tick={axisTickSm} tickLine={false} axisLine={false} unit=" mV" />
-                    <Tooltip content={<ChartTooltip />} />
+                    <Tooltip content={<ChartTooltip />} labelFormatter={(value: number) => formatDateTime(new Date(value))} />
                     <ReferenceLine y={5} stroke={CHART_COLORS[1]} strokeDasharray="4 4" />
                     <ReferenceLine y={15} stroke={CHART_COLORS[5]} strokeDasharray="4 4" />
-                    {renderAnnotationLines(chartAnnotations, (ts) => ts)}
+                    {!hidden && renderAnnotationLines(chartAnnotations, Date.parse)}
                     <Area
                       {...AREA_DEFAULTS}
                       dataKey="spreadRaw"
-                      name={t('battery.cells.chart.voltageSpread', 'Voltage Spread (mV)')}
-                      stroke="#a855f7"
+                      name={t('battery.cells.chart.voltageSpread', 'Voltage spread (mV)')}
+                      stroke={CHART_COLORS[4]}
                       fill="url(#spreadGrad)"
                     />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
             ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+              <EmptyState
+                /* no-action: transient — the spread trend needs its own accumulated history
+                   window (independent of the raw voltage-over-time series above); fills in over time. */
                 icon={<Activity className="h-8 w-8" />}
                 message={t('battery.cells.chart.noSpreadTrend', 'Not enough history for spread trend')}
                 className="py-8"
               />
             )
           }
-        </ChartContainer>
+        </ChartCard>
       </FadeIn>
 
-      {/* ── Temperature Summary ─── */}
-      <FadeIn delay={0.35}>
-        <GlassPanel className="p-6">
-          <h3 className="section-title mb-4 flex items-center gap-2">
-            <Thermometer className="h-4 w-4 text-neon-amber" />
-            {t('battery.cells.temp.title', 'Temperature Summary')}
-          </h3>
-          {data ? (
-            <Grid cols={{ default: 2, md: 4 }} gap={4}>
-              <MetricCard
-                label={t('battery.cells.temp.avg', 'Avg Temperature')}
-                value={formatTemperature(data.avg_temperature, { precision: 1 })}
-                icon={<Thermometer className="h-5 w-5" />}
-                color="green"
-              />
-              <MetricCard
-                label={t('battery.cells.temp.min', 'Min Temperature')}
-                value={formatTemperature(data.min_temperature, { precision: 1 })}
-                icon={<ArrowDownRight className="h-5 w-5" />}
-                color="cyan"
-              />
-              <MetricCard
-                label={t('battery.cells.temp.max', 'Max Temperature')}
-                value={formatTemperature(data.max_temperature, { precision: 1 })}
-                icon={<ArrowUpRight className="h-5 w-5" />}
-                color="amber"
-              />
-              <MetricCard
-                label={t('battery.cells.temp.spread', 'Temp Spread')}
-                value={`${fmtNumber(tempUnit === '°F' ? data.temp_spread * 1.8 : data.temp_spread, 1)}${tempUnit}`}
-                icon={<Activity className="h-5 w-5" />}
-                color={data.temp_spread > 5 ? 'red' : data.temp_spread > 3 ? 'amber' : 'green'}
-              />
-            </Grid>
+      {/* 6 — Cell details table */}
+      <FadeIn delay={0.25}>
+        <LayoutCard title={t('battery.cells.details.title', 'Cell details')} actions={
+            cells.length > 0 ? (
+              <Badge variant="neutral" size="sm">
+                {t('battery.cells.details.count', '{{count}} cells', { count: cells.length })}
+              </Badge>
+            ) : null
+          }>
+          {isLoading ? (
+            <Skeleton height={240} />
+          ) : isError ? (
+            <QueryError error={error} onRetry={refetch} />
+          ) : sortedCells.length === 0 ? (
+            <EmptyState
+              /* no-action: transient — this table lists the same per-cell readings shown in the
+                 heatmap/bar sections above; it populates once the BMS reports cell data. */
+              icon={<Battery className="h-8 w-8" />}
+              message={t('battery.cells.details.empty', 'No cell details available.')}
+            />
           ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Thermometer className="h-8 w-8" />}
-              message={t('battery.cells.temp.empty', 'No temperature data available')}
-              className="py-8"
+            <DataTable
+              enableValueFilters
+              tableId="battery:cells"
+              variant="embedded"
+              columns={columns}
+              mobileColumns={['cell_number', 'voltage', 'delta_from_avg', 'status']}
+              mobilePresentation={{
+                variant: 'keyValue',
+                roles: { cell_number: 'title', voltage: 'primary', delta_from_avg: 'meta', status: 'badge' },
+                displayValue: (row, key) => {
+                  switch (key) {
+                    case 'cell_number': return `${t('battery.cells.cell', 'Cell')} ${row.cell_number}`;
+                    case 'voltage': return knownNumber(row.voltage) == null ? '—' : `${fmtScientificNumber(row.voltage, 4)} V`;
+                    case 'delta_from_avg': {
+                      const delta = knownNumber(row.delta_from_avg);
+                      return delta == null ? '—' : `${delta >= 0 ? '+' : ''}${fmtNumber(delta)} mV`;
+                    }
+                    case 'status': return statusLabel(row.status);
+                    default: return null;
+                  }
+                },
+                // DataTable's native detail modal renders ALL columns. Delta
+                // also remains visible in the retained 640–767px table branch.
+              }}
+              data={sortedCells}
+              keyExtractor={(r) => r.cell_number}
+              rowLabel={(r) => `${t('battery.cells.cell', 'Cell')} ${r.cell_number}`}
+              sortKey={sortKey}
+              sortDir={sortDir}
+              onSort={onSort}
+              compact
+              pagination
             />
           )}
-        </GlassPanel>
+        </LayoutCard>
       </FadeIn>
 
-      {/* ── Health Recommendations ─── */}
-      <FadeIn delay={0.4}>
-        <GlassPanel className="p-6">
-          <h3 className="section-title mb-4 flex items-center gap-2">
-            <Shield className="h-4 w-4 text-neon-green" />
-            {t('battery.cells.recommendations', 'Health Recommendations')}
-          </h3>
-          {insights.length > 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {insights.map((ins, i) => (
-                <GlassPanel
-                  key={i}
-                  className={cn('border p-4 transition-all duration-normal', insightPanelClass[ins.status])}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className={cn('mt-0.5', insightIconClass[ins.status])}>{ins.icon}</div>
-                    <div>
-                      <p className="text-sm font-medium text-[var(--text-primary)]">{ins.title}</p>
-                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{ins.description}</p>
+      {/* 7 — Temperature summary + health recommendations bento */}
+      <FadeIn delay={0.3}>
+        <CardGrid label={t('battery.cells.recommendations', 'Health recommendations')} items={[
+          { id: 'cell-temperature', size: 'half', content: (
+          <LayoutCard title={t('battery.cells.temp.title', 'Temperature summary')}>
+            <BatteryCellsStats
+              variant="temperature" data={data} cells={cells} minCell={minCell} maxCell={maxCell}
+              loading={isLoading} retained={batteryState.status === 'stale'}
+              updatedAt={batteryState.updatedAt}
+            />
+            {isError ? <QueryError error={error} onRetry={refetch} /> : !isLoading && !data ? (
+              <EmptyState
+                /* no-action: transient — waits on the vehicle's next temperature-sensor
+                   telemetry packet; no user action shortens that cadence. */
+                icon={<Thermometer className="h-8 w-8" />}
+                message={t('battery.cells.temp.empty', 'No temperature data available')}
+                className="py-8"
+              />
+            ) : null}
+          </LayoutCard>
+          ) },
+          { id: 'cell-recommendations', size: 'half', content: (
+          <LayoutCard title={t('battery.cells.recommendations', 'Health recommendations')}>
+            <Caption as="p" className="mb-3">
+              {t('battery.cells.modernization.snapshotSource', 'Vehicle-scoped backend snapshot; cells are synthesized from brick extrema. Request time is not measurement time.')}
+            </Caption>
+            {data?.signal_availability == null && <Caption as="p" className="mb-3">
+              {t('battery.cells.modernization.signalAvailability', 'Pack and temperature signal availability is not supplied by this endpoint; reported values alone do not establish health.')}
+            </Caption>}
+            {isLoading ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} height={72} />)}
+              </div>
+            ) : isError ? (
+              <QueryError error={error} onRetry={refetch} />
+            ) : insights.length > 0 ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {insights.map((ins, i) => (
+                  <GlassPanel variant="embedded" key={i} className="p-4 shadow-none">
+                    <div className="flex items-start gap-3">
+                      <div className={cn('mt-0.5', insightIconClass[ins.status])}>{ins.icon}</div>
+                      <div className="min-w-0">
+                        <Text as="p" variant="body" className={typography.weight.medium}>{ins.title}</Text>
+                        <Text as="p" variant="bodySm" className="mt-0.5">{ins.description}</Text>
+                      </div>
                     </div>
-                  </div>
-                </GlassPanel>
-              ))}
-            </div>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Info className="h-8 w-8" />}
-              message={t('battery.cells.noInsights', 'Not enough data for recommendations')}
-              className="py-8"
-            />
-          )}
-        </GlassPanel>
+                  </GlassPanel>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                /* no-action: transient — recommendations are derived from the accumulated cell
+                   history above; there's nothing to trigger until enough samples exist. */
+                icon={<Info className="h-8 w-8" />}
+                message={t('battery.cells.noInsights', 'Not enough data for recommendations')}
+                className="py-8"
+              />
+            )}
+          </LayoutCard>
+          ) },
+        ]} />
       </FadeIn>
 
-      {/* ── Summary Stats ─── */}
-      <FadeIn delay={0.45}>
-        <Grid cols={{ default: 2, sm: 3, lg: 6 }} gap={3}>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.totalCells', 'Total Cells')}
-            </p>
-            <p className="text-2xl font-bold text-cyan-300">{data?.total_cells ?? 0}</p>
-          </GlassPanel>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.packVoltage', 'Pack Voltage')}
-            </p>
-            <p className="text-2xl font-bold text-emerald-300">
-              {fmtNumber(data?.pack_voltage ?? 0, 1)}<span className="text-sm">V</span>
-            </p>
-          </GlassPanel>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.avgVoltage', 'Avg Cell V')}
-            </p>
-            <p className="text-2xl font-bold text-[var(--text-primary)]">
-              {fmtNumber(data?.avg_voltage ?? 0, 4)}<span className="text-sm">V</span>
-            </p>
-          </GlassPanel>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.voltageSpread', 'V Spread')}
-            </p>
-            <p className={cn('text-2xl font-bold',
-              (data?.imbalance_mv ?? 0) > 15 ? 'text-rose-300' :
-              (data?.imbalance_mv ?? 0) > 5 ? 'text-amber-300' : 'text-emerald-300'
-            )}>
-              {fmtNumber(data?.imbalance_mv ?? 0, 1)}<span className="text-sm">mV</span>
-            </p>
-          </GlassPanel>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.tempSpread', 'Temp Spread')}
-            </p>
-            <p className={cn('text-2xl font-bold',
-              (data?.temp_spread ?? 0) > 5 ? 'text-rose-300' :
-              (data?.temp_spread ?? 0) > 3 ? 'text-amber-300' : 'text-emerald-300'
-            )}>
-              {fmtNumber(tempUnit === '°F' ? (data?.temp_spread ?? 0) * 1.8 : (data?.temp_spread ?? 0), 1)}<span className="text-sm">{tempUnit}</span>
-            </p>
-          </GlassPanel>
-          <GlassPanel className="p-4 text-center">
-            <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('battery.cells.stat.normalCells', 'Normal Cells')}
-            </p>
-            <p className="text-2xl font-bold text-emerald-300">
-              {data?.cells.filter((c) => c.status === 'normal').length ?? 0}
-              <span className="text-sm">/{data?.total_cells ?? 0}</span>
-            </p>
-          </GlassPanel>
-        </Grid>
+      {/* 8 — Summary stats band */}
+      <FadeIn delay={0.35}>
+        <BatteryCellsStats
+          variant="summary" data={data} cells={cells} minCell={minCell} maxCell={maxCell}
+          loading={isLoading} retained={batteryState.status === 'stale'}
+          updatedAt={batteryState.updatedAt}
+        />
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

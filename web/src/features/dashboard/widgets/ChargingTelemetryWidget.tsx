@@ -1,143 +1,106 @@
-import { useMemo, useRef } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Gauge, Zap, BatteryCharging, Plug } from 'lucide-react';
-import { Sparkline } from '@/components/charts';
-import { Badge } from '@/components/ui';
+import { Plug } from 'lucide-react';
 import { EmptyState } from '@/components/feedback';
+import { deriveDataState, knownNumber } from '@/api/dataState';
 import { useChargingTelemetryLatest, useVehicles } from '@/api/hooks/useVehicles';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
-import type { WidgetProps } from './types';
 
-const MAX_POWER_HISTORY = 30;
+import { convertPowerFromSI } from '@/lib/unitConversion';
+import { useUnits } from '@/hooks/useUnits';
+import { WidgetShell } from './WidgetShell';
+import { WidgetStatGrid } from './shared';
+import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 export default function ChargingTelemetryWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
+  const { unitPrefs } = useUnits();
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
+  const query = useChargingTelemetryLatest(id, 5_000);
   const {
     data, isLoading, error,
     isFetching, isStale, isError, dataUpdatedAt, refetch,
-  } = useChargingTelemetryLatest(id, 5_000);
+  } = query;
 
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 4;
 
   const isCharging = data?.charging_state === 'Charging';
 
-  // Accumulate a rolling power history for the sparkline
-  const powerHistoryRef = useRef<number[]>([]);
-  const lastTsRef = useRef<string | null>(null);
+  const voltage = knownNumber(data?.charger_voltage);
+  const current = knownNumber(data?.charger_actual_current);
+  const power = knownNumber(data?.charger_power_w);
+  const dataState = deriveDataState(query, { provenance: 'live' });
 
-  if (data && data.ts !== lastTsRef.current) {
-    lastTsRef.current = data.ts;
-    const pw = data.charger_power_w ?? 0;
-    powerHistoryRef.current = [
-      ...powerHistoryRef.current.slice(-(MAX_POWER_HISTORY - 1)),
-      pw,
-    ];
-  }
-
-  const voltage = data?.charger_voltage ?? 0;
-  const current = data?.charger_actual_current ?? 0;
-  const power = data?.charger_power_w ?? 0;
-  const phases = data?.charger_phases ?? 0;
+  // `charger_power_w` is SI watts. Convert to the user's power unit (kW) at the
+  // render boundary — rendering the raw watt magnitude with a "kW" suffix was a
+  // 1000× overstatement (an 11 kW charger showed as "11,000.0 kW").
+  const handleRefresh = useCallback(() => {
+    refetch();
+  }, [refetch]);
 
   // Derive charger type from voltage/phases heuristic
   const chargerType = useMemo(() => {
-    if (!data || !isCharging) return null;
+    if (!data || !isCharging || voltage == null) return null;
     if (voltage > 300) return 'DC';
     return 'AC';
   }, [data, isCharging, voltage]);
 
-  // Derive efficiency: actual power vs pilot capacity
-  const efficiency = useMemo(() => {
-    if (!data || !isCharging) return null;
-    const pilot = data.charger_pilot_current ?? 0;
-    if (pilot <= 0 || voltage <= 0) return null;
-    const theoreticalPower = (pilot * voltage * (phases > 0 ? phases : 1)) / 1000;
-    if (theoreticalPower <= 0) return null;
-    return Math.min(100, (power / theoreticalPower) * 100);
-  }, [data, isCharging, voltage, phases, power]);
-
-  const coreStats = useMemo((): StatGridItem[] => {
-    if (!isCharging) return [];
-    return [
-      {
-        label: t('widget.chargingTelemetry.voltage', 'Voltage'),
-        value: fmtNumber(voltage, 0),
-        unit: 'V',
-        icon: <Zap className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.chargingTelemetry.current', 'Current'),
-        value: fmtNumber(current, 0),
-        unit: 'A',
-        icon: <Gauge className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.chargingTelemetry.power', 'Power'),
-        value: fmtNumber(power, 1),
-        unit: 'kW',
-        icon: <BatteryCharging className="h-3.5 w-3.5" />,
-        valueColor: 'text-emerald-300',
-      },
-      {
-        label: t('widget.chargingTelemetry.phases', 'Phases'),
-        value: phases > 0 ? fmtInt(phases) : '—',
-        icon: <Gauge className="h-3.5 w-3.5" />,
-      },
-    ];
-  }, [isCharging, voltage, current, power, phases, t]);
-
-  // Wide-only extra stats
-  const wideStats = useMemo((): StatGridItem[] => {
-    if (!isCharging || !isWide) return [];
-    const items: StatGridItem[] = [];
-    if (efficiency != null) {
-      items.push({
-        label: t('widget.chargingTelemetry.efficiency', 'Efficiency'),
-        value: fmtNumber(efficiency, 0),
-        unit: '%',
-        icon: <Gauge className="h-3.5 w-3.5" />,
-      });
-    }
-    return items;
-  }, [isCharging, isWide, efficiency, t]);
-
-  const allStats = useMemo(
-    () => (isWide ? [...coreStats, ...wideStats] : coreStats),
-    [isWide, coreStats, wideStats],
-  );
+  const pilot = knownNumber(data?.charger_pilot_current);
+  const phases = knownNumber(data?.charger_phases);
+  const stats = useMemo(() => [
+    {
+      label: t('widget.chargingTelemetry.voltage', 'Voltage'),
+      value: voltage == null ? null : fmtNumber(voltage, 0),
+      unit: 'V',
+    },
+    {
+      label: t('widget.chargingTelemetry.current', 'Current'),
+      value: current == null ? null : fmtNumber(current, 0),
+      unit: 'A',
+    },
+    {
+      label: t('widget.chargingTelemetry.power', 'Power'),
+      value: power == null ? null : fmtNumber(convertPowerFromSI(power, unitPrefs.power), unitPrefs.power === 'kW' ? 1 : 0),
+      unit: unitPrefs.power,
+    },
+    {
+      label: t('widget.chargingTelemetry.phases', 'Phases'),
+      value: phases == null ? null : fmtInt(phases),
+    },
+    {
+      label: t('widget.chargingTelemetry.chargerLabel', 'Charger'),
+      value: chargerType,
+    },
+    {
+      label: t('widget.chargingTelemetry.pilot', 'Pilot'),
+      value: pilot == null ? null : fmtNumber(pilot, 0),
+      unit: 'A',
+    },
+  ], [chargerType, current, fmtInt, fmtNumber, phases, pilot, power, t, unitPrefs.power, voltage]);
 
   // ── Compact layout ──
   if (isCompact) {
     return (
       <WidgetShell
-        loading={isLoading}
-        error={error ? String(error) : null}
+        title={t('widget.chargingTelemetry.title', 'Charging telemetry')}
+        loading={isLoading && !data}
+        dataState={data != null || isLoading || isError || error ? dataState : undefined}
+        error={dataState.fatalError ? String(dataState.fatalError) : null}
         updatedAt={dataUpdatedAt}
         isFetching={isFetching}
         isStale={isStale}
         isError={isError}
-        onRefresh={() => refetch()}
+        onRefresh={handleRefresh}
       >
         {isCharging ? (
-          <div className="h-full flex flex-col items-center justify-center gap-1 min-h-[44px]">
-            <BatteryCharging className="h-5 w-5 text-neon-green animate-pulse" />
-            <span className="text-lg font-bold text-emerald-300">
-              {fmtNumber(power, 1)} kW
-            </span>
-            <span className="text-[10px] text-[var(--text-muted)]">
-              {fmtNumber(voltage, 0)}V · {fmtNumber(current, 0)}A
-            </span>
-          </div>
+          <WidgetStatGrid compact cols={2} stats={stats.slice(0, 4)} />
         ) : (
           <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
             icon={<Plug className="h-5 w-5" />}
-            message={t('widget.chargingTelemetry.notCharging', 'Not currently charging')}
+            message={data?.charging_state == null ? t('widget.noChargeData', 'No charge data') : t('widget.chargingTelemetry.notCharging', 'Not currently charging')}
             className="py-4"
           />
         )}
@@ -148,44 +111,28 @@ export default function ChargingTelemetryWidget({ vehicleId, size }: WidgetProps
   // ── Standard / Wide layout ──
   return (
     <WidgetShell
-      title={t('widget.chargingTelemetry.title', 'Charging Telemetry')}
-      icon={<Gauge className="h-3.5 w-3.5 text-neon-green" />}
-      loading={isLoading}
-      error={error ? String(error) : null}
+      title={t('widget.chargingTelemetry.title', 'Charging telemetry')}
+      loading={isLoading && !data}
+      dataState={data != null || isLoading || isError || error ? dataState : undefined}
+      error={dataState.fatalError ? String(dataState.fatalError) : null}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => refetch()}
+      onRefresh={handleRefresh}
     >
       {isCharging ? (
         <div className="flex flex-col gap-3 h-full">
-          <WidgetStatGrid stats={allStats} cols={isWide ? 4 : 2} />
-
-          {/* Wide extras: charger type badge + sparkline */}
-          {isWide && (
-            <div className="flex items-center gap-4 pt-2 border-t border-white/[0.06]">
-              {chargerType && (
-                <Badge variant={chargerType === 'DC' ? 'warning' : 'neutral'} size="sm">
-                  {chargerType} {t('widget.chargingTelemetry.charger', 'Charger')}
-                </Badge>
-              )}
-              {powerHistoryRef.current.length > 1 && (
-                <div className="flex-1 min-w-0">
-                  <Sparkline
-                    data={powerHistoryRef.current}
-                    color="#22c55e"
-                    height={28}
-                  />
-                </div>
-              )}
-            </div>
-          )}
+          <WidgetStatGrid
+            cols={3}
+            maxPerRow={3}
+            stats={stats}
+          />
         </div>
       ) : (
         <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
           icon={<Plug className="h-5 w-5" />}
-          message={t('widget.chargingTelemetry.notCharging', 'Not currently charging')}
+          message={data?.charging_state == null ? t('widget.noChargeData', 'No charge data') : t('widget.chargingTelemetry.notCharging', 'Not currently charging')}
           className="py-4"
         />
       )}

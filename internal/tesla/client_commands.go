@@ -215,6 +215,9 @@ func (c *Client) SendCommand(ctx context.Context, vin string, command string, pa
 
 // doProxyRequest sends a command through the Vehicle Command Proxy for signing.
 func (c *Client) doProxyRequest(ctx context.Context, path string, body io.Reader) (err error) {
+	if err := c.checkEndpointControls(ctx, http.MethodPost, path); err != nil {
+		return err
+	}
 	ctx, span := startSpan(ctx, "tesla.proxy POST "+path,
 		attribute.String("http.request.method", http.MethodPost),
 		attribute.String("tesla.proxy.path", path),
@@ -223,6 +226,9 @@ func (c *Client) doProxyRequest(ctx context.Context, path string, body io.Reader
 
 	if waitErr := c.limiter.Wait(ctx); waitErr != nil {
 		return fmt.Errorf("rate limiter: %w", waitErr)
+	}
+	if budgetErr := c.reserveBudget(ctx, http.MethodPost, path); budgetErr != nil {
+		return budgetErr
 	}
 
 	reqURL := c.commandProxyURL + path
@@ -287,6 +293,9 @@ func (c *Client) doProxyRequest(ctx context.Context, path string, body io.Reader
 // doProxyRequestWithResponse sends a request through the Vehicle Command Proxy
 // and returns the raw response body and status code (for endpoints like fleet_telemetry_config).
 func (c *Client) doProxyRequestWithResponse(ctx context.Context, method, path string, body io.Reader) (respBody []byte, statusCode int, err error) {
+	if err := c.checkEndpointControls(ctx, method, path); err != nil {
+		return nil, http.StatusForbidden, err
+	}
 	ctx, span := startSpan(ctx, "tesla.proxy "+method+" "+path,
 		attribute.String("http.request.method", method),
 		attribute.String("tesla.proxy.path", path),
@@ -298,6 +307,9 @@ func (c *Client) doProxyRequestWithResponse(ctx context.Context, method, path st
 
 	if waitErr := c.limiter.Wait(ctx); waitErr != nil {
 		return nil, 0, fmt.Errorf("rate limiter: %w", waitErr)
+	}
+	if budgetErr := c.reserveBudget(ctx, method, path); budgetErr != nil {
+		return nil, budgetHTTPStatus(budgetErr), budgetErr
 	}
 
 	reqURL := c.commandProxyURL + path

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { HelpCircle } from 'lucide-react';
 
 import { cn } from '@/lib/cn';
+import { useProductPreferences } from '@/hooks/useProductPreferences';
 import { Tooltip } from './Tooltip';
 
 /**
@@ -39,10 +40,9 @@ export interface HelpIconProps {
   /** Default fallback when key is missing or for one-offs. */
   content?: string;
   /**
-   * Used to attach the helper to a labelled control: id of the field.
-   * Surfaces in the trigger's aria-label as "Help for {{for}}", and (when
-   * provided) the tooltip body is exposed under the id `${for}-help` so
-   * the field can reference it via `aria-describedby` if needed.
+   * Field identifier used in the default "Help for {{for}}" trigger name
+   * and data-help-for audit attribute. Tooltip owns the generated body ID
+   * and the trigger's aria-describedby association.
    */
   for?: string;
   /** Tooltip placement relative to the icon. */
@@ -62,11 +62,12 @@ export function HelpIcon({
   className,
 }: HelpIconProps) {
   const { t } = useTranslation();
+  const { preferences } = useProductPreferences();
   const text = i18nKey ? t(i18nKey, { defaultValue: content ?? '' }) : (content ?? '');
 
   // Render nothing when no help content is supplied — keeps callers from
   // having to gate the icon themselves when a help string is missing.
-  if (!text) return null;
+  if (!preferences.contextualHelp || !text) return null;
 
   const label =
     ariaLabel ??
@@ -87,7 +88,6 @@ export function HelpIcon({
       <button
         type="button"
         aria-label={label}
-        aria-describedby={forId ? `${forId}-help` : undefined}
         data-help-for={forId}
         onKeyDown={handleKeyDown}
         className={cn(

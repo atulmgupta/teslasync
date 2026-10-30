@@ -14,6 +14,43 @@ spec:
   entryPoints:
 {{ toYaml .Values.ingressRoute.entryPoints | indent 4 }}
   routes:
+  {{- if .Values.ingressRoute.nativeAppAuth.enabled }}
+  {{- $native := .Values.ingressRoute.nativeAppAuth }}
+  {{- $host := required "ingressRoute.nativeAppAuth.host is required when nativeAppAuth is enabled" $native.host }}
+  {{- $header := required "config.forwardAuthHeader is required when nativeAppAuth is enabled" .Values.config.forwardAuthHeader }}
+    - match: {{ printf "Host(`%s`) && PathPrefix(`/api/v1/`) && Method(`OPTIONS`)" $host | quote }}
+      kind: Rule
+      {{- if or .Values.ingressRoute.securityHeaders.enabled $native.middlewares }}
+      middlewares:
+      {{- if .Values.ingressRoute.securityHeaders.enabled }}
+        - name: {{ include "teslasync.fullname" $ }}-security-headers
+          namespace: {{ $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
+      {{- range $native.middlewares }}
+        - name: {{ .name }}
+          namespace: {{ .namespace | default $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
+      {{- end }}
+      services:
+        - name: {{ include "teslasync.fullname" . }}-web
+          port: 80
+    - match: {{ printf "Host(`%s`) && PathPrefix(`/api/v1/`) && HeaderRegexp(`Authorization`, `^Bearer [^ ]+`)" $host | quote }}
+      kind: Rule
+      middlewares:
+      {{- if .Values.ingressRoute.securityHeaders.enabled }}
+        - name: {{ include "teslasync.fullname" $ }}-security-headers
+          namespace: {{ $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
+      {{- range $native.middlewares }}
+        - name: {{ .name }}
+          namespace: {{ .namespace | default $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
+        - name: {{ include "teslasync.fullname" . }}-native-app-identity-strip
+          namespace: {{ $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      services:
+        - name: {{ include "teslasync.fullname" . }}-web
+          port: 80
+  {{- end }}
   {{- /* SSE bypass route — when authentik is configured, the SSE endpoint
          skips ForwardAuth and validates JWT in the Go backend instead.
          This fixes CORS issues with EventSource cross-origin redirects.
@@ -21,8 +58,12 @@ spec:
   {{- if and .Values.config.authentikURL .Values.ingressRoute.sseBypass }}
     - match: {{ .Values.ingressRoute.sseBypass.match }}
       kind: Rule
-      {{- if .Values.ingressRoute.sseBypass.middlewares }}
+      {{- if or .Values.ingressRoute.securityHeaders.enabled .Values.ingressRoute.sseBypass.middlewares }}
       middlewares:
+      {{- if .Values.ingressRoute.securityHeaders.enabled }}
+        - name: {{ include "teslasync.fullname" $ }}-security-headers
+          namespace: {{ $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
       {{- range .Values.ingressRoute.sseBypass.middlewares }}
         - name: {{ .name }}
           namespace: {{ .namespace | default $.Values.ingressRoute.namespace }}
@@ -38,8 +79,12 @@ spec:
   {{- range .Values.ingressRoute.routes }}
     - match: {{ .match }}
       kind: {{ .kind | default "Rule" }}
-      {{- if .middlewares }}
+      {{- if or $.Values.ingressRoute.securityHeaders.enabled .middlewares }}
       middlewares:
+      {{- if $.Values.ingressRoute.securityHeaders.enabled }}
+        - name: {{ include "teslasync.fullname" $ }}-security-headers
+          namespace: {{ $.Values.ingressRoute.namespace | default $.Release.Namespace }}
+      {{- end }}
       {{- range .middlewares }}
         - name: {{ .name }}
           namespace: {{ .namespace | default $.Values.ingressRoute.namespace }}

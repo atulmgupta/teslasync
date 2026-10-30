@@ -35,6 +35,9 @@
  *
  * For async option fetching, every new keystroke cancels the previous
  * in-flight request.
+ *
+ * `selectOnly` reuses the listbox with a read-only trigger: typeahead
+ * navigates instead of filtering, Space selects, and Tab cancels.
  */
 
 import {
@@ -136,6 +139,10 @@ export interface ComboboxProps<T> {
   noChevron?: boolean;
   /** When true, the input's clear (×) button is hidden. */
   noClearButton?: boolean;
+  /** Select-only picker: typing navigates options without editing the label. */
+  selectOnly?: boolean;
+  listboxClassName?: string;
+  optionClassName?: string;
 }
 
 /* ── Static-array filter (default behaviour) ──────────────────── */
@@ -187,6 +194,9 @@ export function Combobox<T>(props: ComboboxProps<T>) {
     icon,
     noChevron = false,
     noClearButton = false,
+    selectOnly = false,
+    listboxClassName,
+    optionClassName,
   } = props;
 
   const { t } = useTranslation();
@@ -208,6 +218,7 @@ export function Combobox<T>(props: ComboboxProps<T>) {
   const [asyncOptions, setAsyncOptions] = useState<readonly T[] | null>(null);
   const [asyncLoading, setAsyncLoading] = useState(false);
   const lastAnnouncedRef = useRef<string>('');
+  const typeaheadRef = useRef({ text: '', time: 0 });
 
   /* Controlled vs uncontrolled input text. */
   const isInputControlled = inputValueProp !== undefined;
@@ -272,8 +283,9 @@ export function Combobox<T>(props: ComboboxProps<T>) {
    * whatever the loader returned (loaders own their own filtering). */
   const filteredOptions = useMemo<readonly T[]>(() => {
     if (isAsync) return asyncOptions ?? [];
+    if (selectOnly) return options as readonly T[];
     return defaultFilter(options as readonly T[], inputValue, getOptionLabel);
-  }, [isAsync, asyncOptions, options, inputValue, getOptionLabel]);
+  }, [isAsync, asyncOptions, options, inputValue, getOptionLabel, selectOnly]);
 
   const visibleOptions = useMemo<readonly T[]>(
     () => filteredOptions.slice(0, maxVisibleOptions),
@@ -316,9 +328,20 @@ export function Combobox<T>(props: ComboboxProps<T>) {
     }
     setActiveIndex((prev) => {
       if (prev >= 0 && prev < visibleOptions.length) return prev;
-      return 0;
+      const selectedIndex = selectOnly && value !== null
+        ? visibleOptions.findIndex((option) => eq(option, value))
+        : -1;
+      return selectedIndex >= 0 ? selectedIndex : 0;
     });
-  }, [open, visibleOptions]);
+  }, [open, visibleOptions, selectOnly, value, eq]);
+
+  useEffect(() => {
+    if (selectOnly && open && activeIndex >= 0 && activeIndex < visibleOptions.length) {
+      document.getElementById(
+        `${listboxId}-opt-${getOptionKey(visibleOptions[activeIndex])}`,
+      )?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [selectOnly, open, activeIndex, listboxId, visibleOptions, getOptionKey]);
 
   /* ── Imperative helpers ────────────────────────────────────── */
 
@@ -332,8 +355,11 @@ export function Combobox<T>(props: ComboboxProps<T>) {
 
   const commitOption = useCallback(
     (opt: T) => {
-      onChange(opt);
+      // Text sync first: parents that clear stale selections on text change
+      // (e.g. trip-planner address fields) must see the commit text before
+      // the selection callback, or the trailing text sync wipes the pick.
       updateInputText(getOptionLabel(opt));
+      onChange(opt);
       setOpen(false);
       setActiveIndex(-1);
     },
@@ -399,6 +425,13 @@ export function Combobox<T>(props: ComboboxProps<T>) {
     (e: ReactKeyboardEvent<HTMLInputElement>) => {
       if (disabled) return;
       switch (e.key) {
+        case ' ': {
+          if (!selectOnly) return;
+          e.preventDefault();
+          if (!open) setOpen(true);
+          else if (activeIndex >= 0) commitOption(visibleOptions[activeIndex]);
+          return;
+        }
         case 'ArrowDown': {
           e.preventDefault();
           if (!open) {
@@ -436,6 +469,11 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           return;
         }
         case 'Enter': {
+          if (selectOnly && !open) {
+            e.preventDefault();
+            setOpen(true);
+            return;
+          }
           if (open && activeIndex >= 0 && activeIndex < visibleOptions.length) {
             e.preventDefault();
             commitOption(visibleOptions[activeIndex]);
@@ -454,7 +492,7 @@ export function Combobox<T>(props: ComboboxProps<T>) {
         case 'Tab': {
           // Commit a highlighted option on Tab so the user can keep
           // moving through the form without losing their pick.
-          if (open && activeIndex >= 0 && activeIndex < visibleOptions.length) {
+          if (!selectOnly && open && activeIndex >= 0 && activeIndex < visibleOptions.length) {
             commitOption(visibleOptions[activeIndex]);
           } else {
             closeWithoutCommit();
@@ -462,6 +500,23 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           return;
         }
         default:
+          if (selectOnly && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            const now = Date.now();
+            const previous = typeaheadRef.current;
+            const text = (now - previous.time < 700 ? previous.text : '') + e.key.toLocaleLowerCase();
+            typeaheadRef.current = { text, time: now };
+            const query = [...text].every((char) => char === text[0]) ? text[0] : text;
+            const start = query.length === 1 ? activeIndex + 1 : activeIndex;
+            for (let offset = 0; offset < visibleOptions.length; offset++) {
+              const index = (Math.max(0, start) + offset) % visibleOptions.length;
+              if (getOptionLabel(visibleOptions[index]).replace(/^📌\s*/, '').toLocaleLowerCase().startsWith(query)) {
+                setActiveIndex(index);
+                setOpen(true);
+                break;
+              }
+            }
+          }
           return;
       }
     },
@@ -475,6 +530,8 @@ export function Combobox<T>(props: ComboboxProps<T>) {
       inputValue,
       commitFreeText,
       closeWithoutCommit,
+      selectOnly,
+      getOptionLabel,
     ],
   );
 
@@ -524,7 +581,7 @@ export function Combobox<T>(props: ComboboxProps<T>) {
         {icon && (
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+            className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
           >
             {icon}
           </span>
@@ -534,7 +591,8 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           id={inputId}
           type="text"
           role="combobox"
-          aria-autocomplete="list"
+          aria-autocomplete={selectOnly ? 'none' : 'list'}
+          readOnly={selectOnly}
           aria-haspopup="listbox"
           aria-expanded={open}
           aria-controls={open ? listboxId : undefined}
@@ -547,6 +605,13 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           disabled={disabled}
           placeholder={placeholder}
           value={inputValue}
+          // Exposes the full selected value on hover via the native tooltip
+          // when the trigger is closed — otherwise a long option label (e.g.
+          // a vehicle VIN or a long signal name) is silently clipped at the
+          // input's right edge with no way to read the rest without opening
+          // the dropdown. Suppressed while open/typing so it doesn't shadow
+          // the in-progress filter text.
+          title={!open && inputValue ? inputValue : undefined}
           onChange={handleInputChange}
           onFocus={handleInputFocus}
           onKeyDown={handleKeyDown}
@@ -555,12 +620,13 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           }}
           className={cn(
             INPUT_BASE,
-            icon && 'pl-10',
-            (showClear || !noChevron || loading) && 'pr-16',
+            'text-ellipsis',
+            icon && 'ps-10',
+            (showClear || !noChevron || loading) && (selectOnly ? 'pe-9' : 'pe-16'),
             inputClassName,
           )}
         />
-        <div className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
+        <div className="absolute end-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
           {loading && (
             <span
               className="h-3 w-3 animate-spin rounded-full border-2 border-[var(--text-muted)] border-t-transparent"
@@ -600,11 +666,11 @@ export function Combobox<T>(props: ComboboxProps<T>) {
                   ? t('combobox.closeListAria', 'Hide options')
                   : t('combobox.openListAria', 'Show options')
               }
-              className="rounded p-0.5 text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded p-0.5 text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ChevronDown
                 className={cn(
-                  'h-4 w-4 transition-transform',
+                  'h-4 w-4 transition-transform motion-reduce:transition-none',
                   open && 'rotate-180',
                 )}
                 aria-hidden="true"
@@ -625,7 +691,7 @@ export function Combobox<T>(props: ComboboxProps<T>) {
           id={listboxId}
           role="listbox"
           aria-label={label}
-          className="absolute left-0 right-0 top-full z-30 mt-1 max-h-64 overflow-auto rounded-md border border-[var(--glass-border)] bg-[var(--surface-1)] py-1 shadow-lg"
+          className={cn('absolute start-0 end-0 top-full z-30 mt-1 max-h-64 overflow-auto rounded-md border border-[var(--glass-border)] bg-[var(--surface-1)] py-1 shadow-lg', listboxClassName)}
         >
           {visibleOptions.length === 0 && !loading && (
             <li
@@ -657,13 +723,26 @@ export function Combobox<T>(props: ComboboxProps<T>) {
                 id={optionId}
                 role="option"
                 aria-selected={isSelected}
+                // A plain `title` is inert markup — it adds a native hover
+                // tooltip without touching ARIA semantics or introducing
+                // nested interactive elements, so it's safe to surface the
+                // full label even when `renderOption` owns the visible
+                // content (e.g. a custom row that itself truncates/clamps).
+                title={getOptionLabel(opt)}
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setActiveIndex(i)}
                 onClick={() => commitOption(opt)}
                 className={cn(
                   'cursor-pointer px-3 py-1.5 text-sm text-[var(--text-primary)] transition-colors',
+                  // `truncate` (incl. `white-space: nowrap`) only applies to
+                  // the default plain-label branch. A custom `renderOption`
+                  // owns its own layout — e.g. AddressInput's
+                  // `line-clamp-2` needs normal wrapping, which an inherited
+                  // `nowrap` from this `<li>` would silently defeat.
+                  !renderOption && 'truncate',
                   isActive && 'bg-[var(--surface-2)]',
                   isSelected && 'font-semibold',
+                  optionClassName,
                 )}
               >
                 {renderOption
@@ -677,7 +756,7 @@ export function Combobox<T>(props: ComboboxProps<T>) {
               role="option"
               aria-selected={false}
               aria-disabled="true"
-              className="border-t border-[var(--glass-border)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]"
+              className="border-t border-[var(--glass-border)] px-3 py-1.5 text-2xs text-[var(--text-muted)]"
             >
               {t('combobox.moreHidden', '{{count}} more — refine search', {
                 count: filteredOptions.length - visibleOptions.length,

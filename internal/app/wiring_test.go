@@ -131,15 +131,65 @@ func TestCutover_SideEffectsObserverWired(t *testing.T) {
 	}
 }
 
+func TestEventAlertProductionWiring(t *testing.T) {
+	src := readAppSources(t)
+	for _, required := range []string{
+		"a.eventAlerts = a.newEventAlertObserver()",
+		"normalize.New(unitRepo, pipelineRouter, pipelineLogger, sideEffects, swUpdateObserver, a.eventAlerts)",
+		"a.eventAlerts.fire(tickCtx, alertmodel.AlertRuleKindSystemComponent",
+	} {
+		if !strings.Contains(src, required) {
+			t.Errorf("missing production event alert observer wiring: %s", required)
+		}
+	}
+}
+
 // TestCutover_ProductionMQTTHelperWired pins the helper that
 // constructs a paho client with auto-ack disabled and a DLQ publisher.
 // The PipelineSubscriber's manual-ack +
 // DLQ contract assumes the underlying client honours
 // SetAutoAckDisabled(true); using a different constructor would
-// silently break the redelivery semantics.
+// silently break process-or-quarantine ordering before PUBACK.
 func TestCutover_ProductionMQTTHelperWired(t *testing.T) {
 	src := readAppSources(t)
 	if !strings.Contains(src, "mqtt.NewProductionPipelineMQTT(") {
 		t.Fatal("phase-42a/0050 cutover incomplete: mqtt.NewProductionPipelineMQTT( missing from internal/app; the PipelineSubscriber requires the auto-ack-disabled paho client + DLQ produced by this helper (added in phase-42a/0040)")
+	}
+	if !strings.Contains(src, "mqtt.ConnectProductionPipelineMQTT(") {
+		t.Fatal("phase-42a cutover incomplete: mqtt.ConnectProductionPipelineMQTT( missing; Connect must happen after PipelineSubscriber is stored so queued QoS 1 messages have a handler")
+	}
+	if !strings.Contains(src, "HandlePublish") {
+		t.Fatal("phase-42a cutover incomplete: HandlePublish missing; DefaultPublishHandler must route CONNACK-time deliveries")
+	}
+	storeAt := strings.Index(src, "subRef.Store(pipelineSubscriber)")
+	connectAt := strings.Index(src, "mqtt.ConnectProductionPipelineMQTT(")
+	startAt := strings.Index(src, "pipelineSubscriber.Start()")
+	if storeAt < 0 || connectAt < storeAt || startAt < connectAt {
+		t.Fatalf("MQTT order must be Store → Connect → Start: store=%d connect=%d start=%d", storeAt, connectAt, startAt)
+	}
+}
+
+func TestChargingPlaceHistoryBackfillRunsWithoutFleetTelemetry(t *testing.T) {
+	src := readAppSources(t)
+	for _, required := range []string{
+		"a.initChargingPlaceHistoryBackfill(ctx)",
+		"sessionTracker = apitelem.NewTelemetrySessionTracker(a.DB, a.EventBus, nil, nil)",
+		"sessionTracker.StartChargingPlaceHistoryBackfill(ctx)",
+	} {
+		if !strings.Contains(src, required) {
+			t.Errorf("charging-place history backfill wiring missing %q", required)
+		}
+	}
+
+	initTelemetryAt := strings.Index(src, "if err := a.initTelemetryHandler(ctx); err != nil")
+	backfillAt := strings.Index(src, "a.initChargingPlaceHistoryBackfill(ctx)")
+	initWorkerAt := strings.Index(src, "a.initWorker(ctx)")
+	if initTelemetryAt < 0 || backfillAt < initTelemetryAt || initWorkerAt < backfillAt {
+		t.Fatalf(
+			"charging-place backfill must start after telemetry initialization and before workers: telemetry=%d backfill=%d worker=%d",
+			initTelemetryAt,
+			backfillAt,
+			initWorkerAt,
+		)
 	}
 }

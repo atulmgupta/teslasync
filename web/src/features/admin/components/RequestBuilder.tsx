@@ -1,11 +1,12 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Send, AlertTriangle } from 'lucide-react';
-import { GlassPanel, Button as UiButton, Input as UiInput, Textarea as UiTextarea } from '@/components/ui';
-import { MethodBadge, type ParsedEndpoint } from './EndpointSidebar';
+import { GlassPanel, Button as UiButton, Input as UiInput, Textarea as UiTextarea, Text, HelperText } from '@/components/ui';
+import { MethodBadge } from './EndpointSidebar';
+import { parameterMismatch, schemaMismatch, type PlaygroundEndpoint } from './continuation-admin-1/playgroundSpec';
 
 interface RequestBuilderProps {
-  endpoint: ParsedEndpoint;
+  endpoint: PlaygroundEndpoint;
   onSend: (url: string, method: string, body?: string, headers?: Record<string, string>) => void;
   loading: boolean;
 }
@@ -16,17 +17,18 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
   const [body, setBody] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const bodyId = useId();
 
   // Reset state when endpoint changes
   useEffect(() => {
     const defaults: Record<string, string> = {};
-    endpoint.parameters.forEach(p => {
+    (endpoint.parameters ?? []).forEach(p => {
       if (p.default != null) defaults[p.name] = String(p.default);
     });
     setParams(defaults);
     setConfirmOpen(false);
 
-    if (endpoint.requestBody?.example) {
+    if (endpoint.requestBody?.example !== undefined) {
       setBody(JSON.stringify(endpoint.requestBody.example, null, 2));
     } else if (endpoint.requestBody) {
       setBody('{\n  \n}');
@@ -37,14 +39,15 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
 
   // Build final URL with path and query params
   const buildUrl = useCallback(() => {
-    let url = endpoint.path;
-    endpoint.parameters
-      .filter(p => p.in === 'path')
-      .forEach(p => {
-        url = url.replace(`{${p.name}}`, params[p.name] || `{${p.name}}`);
-      });
+    const parameters = endpoint.parameters ?? [];
+    // Replace templates once, never rescan inserted values. `$` and `&` are
+    // legal path-segment characters; retain the existing literal-dollar preview.
+    const url = endpoint.path.replace(/\{([^{}]+)\}/g, (placeholder, name: string) => {
+      const value = parameters.some(p => p.in === 'path' && p.name === name) ? params[name] : undefined;
+      return value ? encodeURIComponent(value).replace(/%24/g, '$').replace(/%26/g, '&') : placeholder;
+    });
 
-    const queryParts = endpoint.parameters
+    const queryParts = parameters
       .filter(p => p.in === 'query' && params[p.name])
       .map(p => `${p.name}=${encodeURIComponent(params[p.name])}`);
 
@@ -54,6 +57,7 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
   const isDestructive = endpoint.method !== 'GET';
 
   const handleSend = () => {
+    if (loading) return;
     if (isDestructive && !confirmOpen) {
       setConfirmOpen(true);
       return;
@@ -68,8 +72,32 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
 
   const handleCancel = () => setConfirmOpen(false);
 
-  const pathParams = endpoint.parameters.filter(p => p.in === 'path');
-  const queryParams = endpoint.parameters.filter(p => p.in === 'query');
+  const pathParams = useMemo(
+    () => (endpoint.parameters ?? []).filter(p => p.in === 'path'),
+    [endpoint.parameters],
+  );
+  const queryParams = useMemo(
+    () => (endpoint.parameters ?? []).filter(p => p.in === 'query'),
+    [endpoint.parameters],
+  );
+  const mismatchText = (constraint: string | undefined) => constraint === undefined ? undefined
+    : constraint === 'required' ? t('playground.validation.required', 'Required by the API specification.')
+    : t('playground.validation.schemaMismatch', 'Does not match the API specification ({{constraint}}).', { constraint });
+  const schemaHint = (schema: Record<string, unknown> | undefined) => schema && Object.keys(schema).length > 0
+    ? t('playground.validation.schemaHint', 'API specification: {{schema}}', { schema: JSON.stringify(schema) }) : undefined;
+  let bodyError: string | undefined;
+  if (endpoint.requestBody) {
+    if (!body.trim()) {
+      bodyError = endpoint.requestBody.required ? mismatchText('required') : undefined;
+    } else if (endpoint.requestBody.contentType === 'application/json' || endpoint.requestBody.contentType.endsWith('+json')) {
+      try {
+        const value: unknown = JSON.parse(body);
+        bodyError = mismatchText(schemaMismatch(value, endpoint.requestBody.schema ?? {}));
+      } catch {
+        bodyError = t('playground.validation.invalidJson', 'Invalid JSON. The original text can still be sent for diagnostic inspection.');
+      }
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -85,18 +113,18 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
           disabled={loading}
           className="shrink-0"
         >
-          <Send className="h-3.5 w-3.5 mr-1.5" />
+          <Send className="h-3.5 w-3.5 mr-1.5" aria-hidden="true" />
           {loading ? t('playground.sending', 'Sending...') : t('playground.send', 'Send')}
         </UiButton>
       </div>
 
       {/* Destructive action confirmation */}
       {confirmOpen && (
-        <div className="flex items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5">
-          <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-          <span className="text-xs text-amber-300 flex-1">
+        <div role="alert" className="flex items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5">
+          <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" aria-hidden="true" />
+          <Text size="xs" className="flex-1 text-amber-300">
             {t('playground.confirmDestructive', 'This is a {{method}} request. Are you sure you want to send it?', { method: endpoint.method })}
-          </span>
+          </Text>
           <UiButton type="button" onClick={handleSend} className="!text-xs !px-3 !py-1">
             {t('playground.confirmYes', 'Yes, send')}
           </UiButton>
@@ -113,24 +141,28 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
 
       {/* Summary & description */}
       {endpoint.summary && (
-        <p className="text-sm text-[var(--text-secondary)]">{endpoint.summary}</p>
+        <Text as="p" size="sm" color="secondary">{endpoint.summary}</Text>
       )}
       {endpoint.description && endpoint.description !== endpoint.summary && (
-        <p className="text-xs text-[var(--text-muted)]">{endpoint.description}</p>
+        <Text as="p" variant="caption">{endpoint.description}</Text>
       )}
 
       {/* Path parameters */}
       {pathParams.length > 0 && (
         <GlassPanel className="p-4 space-y-3">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          <Text as="h4" size="xs" weight="semibold" color="muted" className="tracking-wider">
             {t('playground.pathParams', 'Path Parameters')}
-          </h4>
+          </Text>
           {pathParams.map(p => (
             <div key={p.name} className="flex items-center gap-3">
-              <label className="w-28 shrink-0 font-mono text-xs text-[var(--text-muted)]">
+              <label htmlFor={`req-path-${p.name}`} className="w-28 shrink-0 font-mono text-xs text-[var(--text-muted)]">
                 {p.name} <span className="text-red-400">*</span>
               </label>
               <UiInput
+                id={`req-path-${p.name}`}
+                required
+                error={mismatchText(parameterMismatch(params[p.name] ?? '', p))}
+                hint={schemaHint(p.schema)}
                 value={params[p.name] ?? ''}
                 onChange={e => setParams(prev => ({ ...prev, [p.name]: e.target.value }))}
                 placeholder={p.description || p.type}
@@ -144,16 +176,20 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
       {/* Query parameters */}
       {queryParams.length > 0 && (
         <GlassPanel className="p-4 space-y-3">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          <Text as="h4" size="xs" weight="semibold" color="muted" className="tracking-wider">
             {t('playground.queryParams', 'Query Parameters')}
-          </h4>
+          </Text>
           {queryParams.map(p => (
             <div key={p.name} className="flex items-center gap-3">
-              <label className="w-28 shrink-0 font-mono text-xs text-[var(--text-muted)]">
+              <label htmlFor={`req-query-${p.name}`} className="w-28 shrink-0 font-mono text-xs text-[var(--text-muted)]">
                 {p.name}
                 {p.required && <span className="text-red-400 ml-0.5">*</span>}
               </label>
               <UiInput
+                id={`req-query-${p.name}`}
+                required={p.required}
+                error={mismatchText(parameterMismatch(params[p.name] ?? '', p))}
+                hint={schemaHint(p.schema)}
                 value={params[p.name] ?? ''}
                 onChange={e => setParams(prev => ({ ...prev, [p.name]: e.target.value }))}
                 placeholder={p.description || `${p.type}${p.default != null ? ` (default: ${p.default})` : ''}`}
@@ -167,27 +203,32 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
       {/* Request body */}
       {endpoint.requestBody && (
         <GlassPanel className="p-4">
-          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            {t('playground.requestBody', 'Request Body')}
-            <span className="ml-2 font-normal text-[var(--text-muted)]">
-              {endpoint.requestBody.contentType}
-            </span>
-          </h4>
+          <Text as="p" variant="caption" className="mb-2">
+            {endpoint.requestBody.contentType}
+          </Text>
           <UiTextarea
+            id={bodyId}
+            label={t('playground.requestBody', 'Request body')}
+            required={endpoint.requestBody.required}
+            error={bodyError}
+            hint={schemaHint(endpoint.requestBody.schema)}
             value={body}
             onChange={e => setBody(e.target.value)}
             rows={8}
             className="!font-mono !text-xs"
             placeholder='{ "key": "value" }'
           />
+          <HelperText className="mt-2">
+            {t('playground.validation.advisory', 'Validation feedback is advisory. Send remains available to inspect raw HTTP errors; non-GET requests still require confirmation.')}
+          </HelperText>
         </GlassPanel>
       )}
 
       {/* API Key header (optional) */}
       <GlassPanel className="p-4">
-        <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {t('playground.authHeader', 'Authentication (Optional)')}
-        </h4>
+        <Text as="h4" size="xs" weight="semibold" color="muted" className="mb-2 tracking-wider">
+          {t('playground.authHeader', 'Authentication (optional)')}
+        </Text>
         <div className="flex items-center gap-3">
           <label htmlFor="api-key-input" className="w-28 shrink-0 font-mono text-xs text-[var(--text-muted)]">X-API-Key</label>
           <UiInput
@@ -199,9 +240,9 @@ export default function RequestBuilder({ endpoint, onSend, loading }: RequestBui
             type="password"
           />
         </div>
-        <p className="mt-2 text-[10px] text-[var(--text-muted)]">
+        <HelperText className="mt-2">
           {t('playground.authHint', 'Requests use your browser session by default. Enter an API key to test key-based auth.')}
-        </p>
+        </HelperText>
       </GlassPanel>
     </div>
   );

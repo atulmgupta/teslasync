@@ -13,16 +13,18 @@
  *   GET    /admin/observability/vehicle-cost     → VehicleCostResponse
  *   GET    /admin/observability/disk-forecast    → DiskForecastResponse
  *   GET    /admin/observability/secret-rotation  → SecretRotationResponse
+ *   GET    /admin/observability/data-quality     → DataQualitySnapshot
  *   GET    /admin/audit-log                      → AuditLogListResponse
  *   GET    /admin/audit-log/categories           → AuditCategoriesResponse
  *   GET    /admin/audit-log/actions              → AuditActionsResponse
  *   GET    /admin/audit-log/verify               → AuditChainVerifyResponse
  *   GET    /admin/gdpr/exports/{id}              → GDPRExportArtifact
  *
- * Every route is read-only (no mutations). Each route returns HTTP 503
+ * Every route is read-only (no mutations). Observability/audit routes return HTTP 503
  * with `code: 'SUBSYSTEM_NOT_CONFIGURED'` when its backing repo is nil
  * — callers should branch on `error.status === 503` to render an
- * explanatory empty-state rather than an error banner.
+ * explanatory empty-state rather than an error banner. GDPR metadata uses
+ * `GDPR_NOT_CONFIGURED` for its missing subsystem.
  *
  * The shared `request()` client auto-prepends `/api/v1`, so hook URLs
  * MUST NOT include that prefix (DRY anti-pattern guard #7).
@@ -62,6 +64,7 @@ import type {
   AuditChainVerifyResponse,
   AuditLogListResponse,
   AuditLogQueryParams,
+  DataQualitySnapshot,
   DiskForecastResponse,
   GDPRExportArtifact,
   SchemaDriftResponse,
@@ -75,10 +78,12 @@ export const operatorConfidenceKeys = {
   schemaDrift: ['admin', 'observability', 'schema-drift'] as const,
   slowQueries: (orderBy: SlowQueryOrderBy, limit: number) =>
     ['admin', 'observability', 'slow-queries', orderBy, limit] as const,
-  vehicleCost: (sinceISO: string | null, limit: number) =>
-    ['admin', 'observability', 'vehicle-cost', sinceISO, limit] as const,
+  vehicleCost: (sinceISO: string | null, limit: number, untilISO: string | null = null) =>
+    untilISO ? ['admin', 'observability', 'vehicle-cost', sinceISO, limit, untilISO] as const
+      : ['admin', 'observability', 'vehicle-cost', sinceISO, limit] as const,
   diskForecast: ['admin', 'observability', 'disk-forecast'] as const,
   secretRotation: ['admin', 'observability', 'secret-rotation'] as const,
+  dataQuality: ['admin', 'observability', 'data-quality'] as const,
   auditLogList: (params: AuditLogQueryParams) =>
     ['admin', 'audit-log', 'list', params] as const,
   auditCategories: ['admin', 'audit-log', 'categories'] as const,
@@ -143,18 +148,21 @@ export function useSlowQueries(orderBy: SlowQueryOrderBy = 'mean_time', limit = 
  * the last 30 days when `since` is null. Polled at SLOW (60 s) —
  * costs evolve over minutes, not seconds.
  */
-export function useVehicleCost(since: Date | null = null, limit = 100) {
-  const sinceISO = since ? since.toISOString() : null;
+export function useVehicleCost(since: Date | null = null, limit = 100, until: Date | null = null, enabled = true) {
+  const sinceISO = toISOStringOrNull(since);
+  const untilISO = toISOStringOrNull(until);
+  const untilParam = untilISO ? `&until=${encodeURIComponent(untilISO)}` : "";
   const sinceParam = sinceISO ? `&since=${encodeURIComponent(sinceISO)}` : '';
   return useQuery({
-    queryKey: operatorConfidenceKeys.vehicleCost(sinceISO, limit),
+    queryKey: operatorConfidenceKeys.vehicleCost(sinceISO, limit, untilISO),
     queryFn: ({ signal }) =>
       fetchEnvelope<VehicleCostResponse>(
         request(
-          `/admin/observability/vehicle-cost?limit=${limit}${sinceParam}`,
+          `/admin/observability/vehicle-cost?limit=${limit}${sinceParam}${untilParam}`,
           { signal },
         ),
       ),
+    enabled,
     staleTime: STALE_TIMES.STANDARD,
     refetchInterval: INTERVALS.SLOW,
     refetchIntervalInBackground: false,
@@ -195,6 +203,36 @@ export function useSecretRotation() {
       fetchEnvelope<SecretRotationResponse>(
         request('/admin/observability/secret-rotation', { signal }),
       ),
+    staleTime: STALE_TIMES.STANDARD,
+    refetchInterval: INTERVALS.SLOW,
+    refetchIntervalInBackground: false,
+    retry: 1,
+  });
+}
+
+// ---------- Data quality ---------------------------------------------------
+
+/**
+ * Bounded per-field signal_log quality scores (freshness / gaps / duplicates)
+ * plus the normalization-version coverage aggregate for the same window.
+ *
+ * Route: GET /admin/observability/data-quality (internal/api/router.go),
+ * served by internal/api/dataquality.Handler.Score. That handler writes a
+ * FLAT body through internal/api/httpx.WriteJSON — there is no `{data: …}`
+ * envelope — so this hook intentionally does NOT use `fetchEnvelope`.
+ *
+ * Polled at SLOW (60 s): the scorer aggregates a bounded window server-side,
+ * so a tighter interval would just re-run the same TimescaleDB scan. The query
+ * carries no parameters — the window is a server-side deployment concern.
+ *
+ * Returns 503 + `code: 'SUBSYSTEM_NOT_CONFIGURED'` when the signal_log pool
+ * was not wired; callers branch on `error.status === 503`.
+ */
+export function useDataQuality() {
+  return useQuery({
+    queryKey: operatorConfidenceKeys.dataQuality,
+    queryFn: ({ signal }) =>
+      request<DataQualitySnapshot>('/admin/observability/data-quality', { signal }),
     staleTime: STALE_TIMES.STANDARD,
     refetchInterval: INTERVALS.SLOW,
     refetchIntervalInBackground: false,
@@ -274,7 +312,7 @@ export function useAuditChainVerify(
   limit = 1000,
   enabled = false,
 ) {
-  const sinceISO = since ? since.toISOString() : null;
+  const sinceISO = toISOStringOrNull(since);
   const sinceParam = sinceISO ? `&since=${encodeURIComponent(sinceISO)}` : '';
   return useQuery({
     queryKey: operatorConfidenceKeys.auditVerify(sinceISO, limit),
@@ -295,30 +333,49 @@ export function useAuditChainVerify(
 // ---------- GDPR export ----------------------------------------------------
 
 /**
- * Fetch the metadata for a single GDPR export artifact by ID. The
- * actual file download happens via `/admin/gdpr/exports/{id}/download`
- * which is a browser-redirect stream — the page builds that URL
- * client-side rather than fetching binary data through this hook.
+ * Fetch a persisted GDPR bundle manifest by ID. The separate download GET
+ * streams bundle bytes; it is not fetched through this metadata hook.
  *
- * Polled at FAST (10 s) while status is queued/running, switched off
- * by the page once complete (via `enabled=false`).
+ * The worker inserts manifests after bundle creation. This GET has no pending
+ * job/status capability, so there is no automatic lifecycle polling. A 404
+ * does not prove a queued job, nor does a manifest prove that a file still
+ * exists or that its storage backend supports downloads. Explicit refetch
+ * remains available for recovery and updated download metadata.
  */
 export function useGDPRExport(id: string | null) {
   return useQuery({
     queryKey: operatorConfidenceKeys.gdprExport(id ?? '__none__'),
-    queryFn: ({ signal }) =>
-      fetchEnvelope<GDPRExportArtifact>(
-        request(`/admin/gdpr/exports/${id}`, { signal }),
-      ),
-    enabled: Boolean(id),
+    queryFn: ({ signal }) => {
+      // enabled alone does not guard an explicit refetch of a disabled query.
+      if (!id?.trim()) throw new Error('GDPR export artifact id is required');
+      return fetchEnvelope<GDPRExportArtifact>(
+        request(`/admin/gdpr/exports/${encodeURIComponent(id)}`, { signal }),
+      );
+    },
+    enabled: Boolean(id?.trim()),
     staleTime: STALE_TIMES.QUICK,
-    refetchInterval: INTERVALS.FAST,
+    refetchInterval: false,
     refetchIntervalInBackground: false,
     retry: 1,
   });
 }
 
 // ---------- helpers --------------------------------------------------------
+
+/**
+ * Converts a Date to an ISO-8601 string, returning null for a null input
+ * OR an invalid Date. Guards the render path: a caller that builds `since`
+ * from user input (e.g. `new Date(userValue)`) can hand us an invalid Date
+ * whose `.toISOString()` throws `RangeError: Invalid time value`. Because
+ * this runs in the hook body (not the deferred queryFn), an unguarded call
+ * would crash the component synchronously. Falling back to null degrades to
+ * the "no since filter" default instead.
+ */
+function toISOStringOrNull(d: Date | null): string | null {
+  if (d == null) return null;
+  const ms = d.getTime();
+  return Number.isNaN(ms) ? null : d.toISOString();
+}
 
 function buildAuditLogQuery(params: AuditLogQueryParams): string {
   const u = new URLSearchParams();

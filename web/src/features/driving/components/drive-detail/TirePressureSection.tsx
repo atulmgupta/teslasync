@@ -1,77 +1,134 @@
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity } from 'lucide-react';
 import {
-  ChartContainer, ChartTooltip, AREA_DEFAULTS,
+  ChartTooltip, AREA_DEFAULTS,
   LineChart, Line, Legend,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
 } from '@/components/charts';
+import { ChartCard, ChartSummary } from '@/components/layout';
+import { chartTokens } from '@/lib/tokens';
 import { FadeIn } from '@/components/motion';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
+
 import { LEGEND_STYLE } from './helpers';
 import type { ChartDataPoint, DriveStats } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+
+type TireKey = 'tireFl' | 'tireFr' | 'tireRl' | 'tireRr';
+
+/**
+ * The four corner tire-pressure series, in render order. `key` matches the
+ * camelCased {@link ChartDataPoint} field; `color` is shared by the per-wheel
+ * summary tile and its chart line so the two read as one series; `abbr` is the
+ * compact legend name.
+ */
+const TIRE_WHEELS = [
+  { key: 'tireFl', color: chartTokens.series[0], abbr: 'FL', labelKey: 'driveDetail.frontLeft', labelDefault: 'Front left' },
+  { key: 'tireFr', color: chartTokens.series[1], abbr: 'FR', labelKey: 'driveDetail.frontRight', labelDefault: 'Front right' },
+  { key: 'tireRl', color: chartTokens.series[2], abbr: 'RL', labelKey: 'driveDetail.rearLeft', labelDefault: 'Rear left' },
+  { key: 'tireRr', color: chartTokens.series[4], abbr: 'RR', labelKey: 'driveDetail.rearRight', labelDefault: 'Rear right' },
+] as const satisfies ReadonlyArray<{
+  key: TireKey; color: string; abbr: string; labelKey: string; labelDefault: string;
+}>;
 
 interface TirePressureSectionProps {
   chartData: ChartDataPoint[];
   stats: DriveStats;
 }
 
+interface WheelSummary {
+  key: TireKey;
+  color: string;
+  abbr: string;
+  label: string;
+  /** Lowest positive reading in the user's pressure unit, or null when none. */
+  min: number | null;
+  /** Highest positive reading in the user's pressure unit, or null when none. */
+  max: number | null;
+  /** True when the wheel has at least one non-null sample → it gets a line. */
+  present: boolean;
+}
+
 export function TirePressureSection({ chartData, stats }: TirePressureSectionProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation();
   const { unitPrefs } = useUnits();
   const pressureUnit = unitPrefs.pressure;
 
-  const tpVals = (key: 'tireFl' | 'tireFr' | 'tireRl' | 'tireRr') => {
-    const vals = chartData.map((d) => d[key]).filter((v): v is number => v != null && v > 0);
-    return { min: vals.length > 0 ? Math.min(...vals) : null, max: vals.length > 0 ? Math.max(...vals) : null };
-  };
-  const fl = tpVals('tireFl'), fr = tpVals('tireFr'), rl = tpVals('tireRl'), rr = tpVals('tireRr');
-  const tpStats = [
-    { label: t('driveDetail.frontLeft', 'Front Left'), color: '#3b82f6', ...fl },
-    { label: t('driveDetail.frontRight', 'Front Right'), color: '#10b981', ...fr },
-    { label: t('driveDetail.rearLeft', 'Rear Left'), color: '#f59e0b', ...rl },
-    { label: t('driveDetail.rearRight', 'Rear Right'), color: '#ef4444', ...rr },
-  ];
+  // The page always passes an array, but a defensive `?? []` keeps a future
+  // caller — or a partially-hydrated error-boundary retry — from crashing the
+  // panel on a `.map` / `for…of` over an undefined `chartData`.
+  const data = chartData ?? [];
+
+  // Summarise every wheel in a single pass. Folding min/max into the loop —
+  // rather than `Math.min(...vals)` — stops a multi-thousand-sample drive from
+  // overflowing the argument stack with a RangeError (the same hardening the
+  // sibling DriveOverviewChart carries). Non-finite / non-positive readings are
+  // skipped so a spurious 0 or NaN never drags the range to a bogus value.
+  const wheels = useMemo<WheelSummary[]>(
+    () =>
+      TIRE_WHEELS.map((w) => {
+        let min: number | null = null;
+        let max: number | null = null;
+        let present = false;
+        for (const d of data) {
+          const v = d[w.key];
+          if (v == null) continue;
+          present = true;
+          if (!Number.isFinite(v) || v <= 0) continue;
+          if (min === null || v < min) min = v;
+          if (max === null || v > max) max = v;
+        }
+        return { key: w.key, color: w.color, abbr: w.abbr, label: t(w.labelKey, w.labelDefault), min, max, present };
+      }),
+    [data, t],
+  );
 
   return (
     <FadeIn>
-      {/* chart-a11y:no-table dense per-sample tire pressure trace; min/max stats appear above the chart in the per-wheel tiles */}
-      <ChartContainer
-        title={t('driveDetail.tirePressure', 'Tire Pressure During Drive')}
-        ariaLabel={t('driveDetail.tirePressure.aria', 'Front and rear tire pressure lines over the drive timeline')}
+      {/* chart-a11y:no-table dense per-sample tire pressure trace; per-wheel min-max ranges appear in the card summary */}
+      <ChartCard
+        summary={(
+          <ChartSummary
+            label={t('driveDetail.tirePressure', 'Tire pressure during drive')}
+            items={wheels.map(wheel => ({
+              id: wheel.key,
+              label: t('driveDetail.tirePressureRange', '{{wheel}} pressure range', { wheel: wheel.label }),
+              unit: pressureUnit,
+              value: wheel.min != null && wheel.max != null ? `${fmtNumber(wheel.min)}–${fmtNumber(wheel.max)}` : '—',
+            }))}
+          />
+        )}
+        title={t('driveDetail.tirePressure', 'Tire pressure during drive')}
+        ariaLabel={t('driveDetail.tirePressureAria', 'Front and rear tire pressure lines over the drive timeline')}
         height={310}
+        size="standard"
+        toolbar
+        exportable
+        empty={!stats.hasTirePressure}
+        emptyMessage={t('driveDetail.noChartData', 'No telemetry data available')}
       >
         {stats.hasTirePressure ? (
           <>
-            <div className="grid grid-cols-4 gap-3 mb-3">
-              {tpStats.map((tp) => (
-                <div key={tp.label} className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{tp.label}</p>
-                  <p className="text-sm font-bold" style={{ color: tp.color }}>
-                    {tp.min != null ? `${fmtNumber(tp.min)}–${fmtNumber(tp.max!)} ${pressureUnit}` : '—'}
-                  </p>
-                </div>
-              ))}
-            </div>
-            <ResponsiveContainer width="100%" height={220}>
-              <LineChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                <XAxis dataKey="time" tick={{ fill: 'var(--text-muted)', fontSize: 10 }} interval="preserveStartEnd" />
-                <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} />
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={data}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTokens.gridStroke} strokeOpacity={0.4} />
+                <XAxis dataKey="time" tick={{ fill: chartTokens.axisStroke, fontSize: 10 }} interval="preserveStartEnd" />
+                <YAxis tick={{ fill: chartTokens.axisStroke, fontSize: 10 }} />
                 <Tooltip content={<ChartTooltip />} />
                 <Legend wrapperStyle={LEGEND_STYLE} />
-                {chartData.some((d) => d.tireFl !== null) && (
-                  <Line {...AREA_DEFAULTS} dataKey="tireFl" stroke="#3b82f6" name={`FL (${pressureUnit})`} />
-                )}
-                {chartData.some((d) => d.tireFr !== null) && (
-                  <Line {...AREA_DEFAULTS} dataKey="tireFr" stroke="#10b981" name={`FR (${pressureUnit})`} />
-                )}
-                {chartData.some((d) => d.tireRl !== null) && (
-                  <Line {...AREA_DEFAULTS} dataKey="tireRl" stroke="#f59e0b" name={`RL (${pressureUnit})`} />
-                )}
-                {chartData.some((d) => d.tireRr !== null) && (
-                  <Line {...AREA_DEFAULTS} dataKey="tireRr" stroke="#ef4444" name={`RR (${pressureUnit})`} />
-                )}
+                {wheels
+                  .filter((w) => w.present)
+                  .map((w) => (
+                    <Line
+                      key={w.key}
+                      {...AREA_DEFAULTS}
+                      dataKey={w.key}
+                      stroke={w.color}
+                      name={`${w.abbr} (${pressureUnit})`}
+                    />
+                  ))}
               </LineChart>
             </ResponsiveContainer>
           </>
@@ -81,7 +138,7 @@ export function TirePressureSection({ chartData, stats }: TirePressureSectionPro
             <p className="text-xs">{t('driveDetail.noChartData', 'No telemetry data available')}</p>
           </div>
         )}
-      </ChartContainer>
+      </ChartCard>
     </FadeIn>
   );
 }

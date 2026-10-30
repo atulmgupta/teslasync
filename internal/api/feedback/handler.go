@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,8 +11,10 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/ev-dev-labs/teslasync/internal/api/httpx"
+	"github.com/ev-dev-labs/teslasync/internal/api/webvitals"
 	"github.com/ev-dev-labs/teslasync/internal/config"
 	dbuser "github.com/ev-dev-labs/teslasync/internal/database/user"
+	"github.com/ev-dev-labs/teslasync/internal/platform/httputil"
 )
 
 // Public in-app feedback ingest handler.
@@ -102,8 +103,8 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subject := actorFromRequest(r, h.authHdr)
-	ip := clientIP(r)
+	subject := httputil.ActorIdentity(r, h.authHdr)
+	ip := httputil.ClientIP(r, httputil.ClientIPOptions{TrustXForwardedFor: true})
 
 	// Per-submitter throttle. We reach into the DB so the limit
 	// survives pod restarts and is shared across replicas — the
@@ -120,10 +121,20 @@ func (h *Handler) Submit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	insert := dbuser.FeedbackInsert{
-		Category:         req.Category,
-		Title:            req.Title,
-		Body:             req.Body,
-		PageRoute:        req.PageRoute,
+		Category: req.Category,
+		Title:    req.Title,
+		Body:     req.Body,
+		// Route TEMPLATE, never the raw pathname the browser reported.
+		//
+		// A feedback row is durable, is read by every admin with queue access,
+		// and can be forwarded verbatim to a GitHub issue. A raw pathname puts
+		// `/s/<share-token>`, `/vehicles/<vin>` and `/drives/<id>` into all
+		// three of those places. Normalising here — rather than trusting the
+		// SPA — means an older client, a scripted POST, or a future caller
+		// cannot bypass it. `NormalizeRoute` is the same function the RUM and
+		// web-error ingest paths use, so the label is byte-identical across
+		// every diagnostic surface.
+		PageRoute:        normalizePageRoute(req.PageRoute),
 		UserAgent:        firstNonEmpty(req.UserAgent, r.UserAgent()),
 		AppVersion:       req.AppVersion,
 		UserEmail:        req.UserEmail,
@@ -168,32 +179,18 @@ func (h *Handler) callNow() time.Time {
 	return time.Now()
 }
 
-func actorFromRequest(r *http.Request, headerName string) string {
-	if r == nil || headerName == "" {
+// normalizePageRoute converts a browser-reported pathname into a bounded,
+// privacy-safe route template.
+//
+// An empty value stays empty: `NormalizeRoute("")` would return "/", which
+// would claim the report came from the dashboard when in fact the client did
+// not say where it came from. "Unknown" and "the dashboard" are different
+// facts, and a triager acts on them differently.
+func normalizePageRoute(raw string) string {
+	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	return strings.TrimSpace(r.Header.Get(headerName))
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			xff = xff[:i]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
-		}
-	}
-	if r.RemoteAddr == "" {
-		return ""
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return webvitals.NormalizeRoute(raw)
 }
 
 func firstNonEmpty(values ...string) string {

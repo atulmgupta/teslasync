@@ -1,3 +1,4 @@
+import * as palette from '@/lib/colors';
 /**
  * Operator-facing view of the background worker fleet.
  *
@@ -23,13 +24,15 @@ import { RefreshCw, AlertTriangle, ChevronRight } from 'lucide-react'
 import { GlassPanel, Button } from '@/components/ui'
 import { Heading, Text, Caption } from '@/components/ui/Typography'
 import { MetricBar } from '@/components/data-display'
-import { Spinner } from '@/components/feedback'
-import { fmtNumber } from '@/lib/numberFormat'
-import { formatRelative, formatDurationMsLong } from '@/lib/dateFormat'
+import { Skeleton } from '@/components/feedback'
+
+import { formatRelative } from '@/lib/dateFormat'
 import { useQueueStatus } from '@/api/hooks/useSystemQueues'
 import type { QueueHeartbeatSeverity, QueueStat } from '@/api/types'
 
 import { QueueJobDrawer } from './QueueJobDrawer'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { IconButton } from '@/components/ui/IconButton';
 
 // Severity → hex colour passed into MetricBar (which expects a raw
 // string for its dynamic gradient + glow). Hex rather than CSS
@@ -37,10 +40,10 @@ import { QueueJobDrawer } from './QueueJobDrawer'
 // without a runtime lookup; the audit:inline-style guard tolerates
 // dynamic per-row colour values per the chart-colour exception.
 const SEVERITY_COLOR: Record<QueueHeartbeatSeverity, string> = {
-  ok: '#10b981', // emerald-500
-  warn: '#f59e0b', // amber-500
-  critical: '#ef4444', // red-500
-  down: '#94a3b8', // slate-400
+  ok: palette.COLOR.GOOD, // emerald-500
+  warn: palette.COLOR.WARN, // amber-500
+  critical: palette.COLOR.BAD, // red-500
+  down: palette.CHART_NEUTRAL, // slate-400
 }
 
 const SEVERITY_TONE_CLASS: Record<QueueHeartbeatSeverity, string> = {
@@ -56,6 +59,8 @@ interface WorkerCardProps {
 }
 
 function WorkerCard({ stat, onOpen }: WorkerCardProps) {
+  const { formatDurationMsLong } = useNumberFormatting();
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation()
   const tone = SEVERITY_TONE_CLASS[stat.heartbeat_severity]
   const color = SEVERITY_COLOR[stat.heartbeat_severity]
@@ -80,15 +85,17 @@ function WorkerCard({ stat, onOpen }: WorkerCardProps) {
     return t('queueStatus.oldestPending', 'Oldest pending: {{duration}}', {
       duration: formatDurationMsLong(stat.oldest_pending_age_seconds * 1000),
     })
-  }, [stat.oldest_pending_age_seconds, t])
+  }, [stat.oldest_pending_age_seconds, t, formatDurationMsLong])
 
   const handleOpen = () => onOpen(stat.worker)
 
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
+      size="auto"
       onClick={handleOpen}
-      className="text-left w-full rounded-xl border border-white/[0.06] bg-[var(--surface-1)]/40 p-4 transition-colors hover:bg-[var(--surface-1)]/70 focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]"
+      className="h-auto w-full flex-col items-stretch justify-start rounded-xl border border-white/[0.06] bg-[var(--surface-1)]/40 p-4 text-left hover:bg-[var(--surface-1)]/70"
       data-testid={`queue-worker-card-${stat.worker}`}
       aria-label={t('queueStatus.openDrawer', 'Show recent {{worker}} jobs', {
         worker: stat.display_name,
@@ -175,7 +182,7 @@ function WorkerCard({ stat, onOpen }: WorkerCardProps) {
           <Caption className="text-amber-300/80">{oldestLabel}</Caption>
         ) : null}
       </div>
-    </button>
+    </Button>
   )
 }
 
@@ -224,29 +231,36 @@ export function QueueStatusPanel({ testHookOverride }: QueueStatusPanelProps = {
             <Caption className="mt-2 block">{updatedLabel}</Caption>
           ) : null}
         </div>
-        <Button
-          variant="ghost"
-          onClick={() => {
+        <IconButton icon={<RefreshCw className="h-4 w-4" aria-hidden />} label={t('queueStatus.refresh', 'Refresh')} onClick={() => {
             void refetch()
-          }}
-          loading={isFetching && !isLoading}
-          disabled={isFetching}
-          icon={<RefreshCw className="h-4 w-4" aria-hidden />}
-          data-testid="queue-refresh-button"
-        >
-          {t('queueStatus.refresh', 'Refresh')}
-        </Button>
+          }} busy={isFetching && !isLoading} disabled={isFetching} data-testid="queue-refresh-button" />
       </div>
 
       {isLoading ? (
         <div
-          className="flex items-center gap-3 py-6 text-[var(--text-secondary)]"
+          className="grid grid-cols-1 gap-4 md:grid-cols-3"
           data-testid="queue-loading"
+          role="status"
+          aria-busy="true"
+          aria-label={t('queueStatus.loading', 'Loading worker status…')}
         >
-          <Spinner size="sm" />
-          <Text variant="bodySm">
-            {t('queueStatus.loading', 'Loading worker status…')}
-          </Text>
+          {[0, 1, 2].map((item) => (
+            <div
+              key={item}
+              aria-hidden="true"
+              className="space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <Skeleton className="h-4 w-28" />
+                <Skeleton className="h-4 w-14" />
+              </div>
+              <Skeleton className="h-10 w-full" />
+              <div className="grid grid-cols-2 gap-3">
+                <Skeleton className="h-9 w-full" />
+                <Skeleton className="h-9 w-full" />
+              </div>
+            </div>
+          ))}
         </div>
       ) : error ? (
         <div
@@ -254,7 +268,7 @@ export function QueueStatusPanel({ testHookOverride }: QueueStatusPanelProps = {
           data-testid="queue-error"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" aria-hidden />
-          <Text variant="bodySm" className="text-rose-200">
+          <Text variant="error">
             {t(
               'queueStatus.error',
               'Could not load worker status. Check API logs and try again.',

@@ -94,7 +94,9 @@ export interface CreateExportPayload {
   type: 'drives' | 'charging' | 'trips' | 'analytics' | 'backup' | 'account';
   format?: 'csv' | 'json' | 'zip';
   vehicle_id?: number;
+  /** Inclusive RFC3339 instant (legacy date-only UTC midnight also accepted). */
   start?: string;
+  /** Exclusive RFC3339 instant; legacy date-only clients retain inclusive UTC midnight. */
   end?: string;
   /** Caller-supplied column allowlist. When omitted, the backend writes every
    *  catalog column. When present, the backend validates each entry against
@@ -129,7 +131,9 @@ export function useCreateExport() {
  *  table plus a manifest.json. */
 export interface CreateAccountExportPayload {
   vehicle_id?: number;
+  /** Inclusive RFC3339 instant; omitted bounds remain unbounded. */
   start?: string;
+  /** Exclusive RFC3339 instant; legacy date-only clients retain inclusive UTC midnight. */
   end?: string;
 }
 
@@ -167,22 +171,27 @@ export interface ExportBulkResult {
 }
 
 /**
- * Delete a batch of export-job UUIDs, refresh the jobs list and legacy
+ * Delete a batch of export-job UUIDs in live mode, refresh the jobs list and legacy
  * /exports cache, and return the server report for partial-success UI.
  */
 export function useBulkExportsDelete() {
   const qc = useQueryClient();
-  const { success, error } = useMutationToast();
+  const { success, warning, error } = useMutationToast();
   return useMutation({
     mutationFn: (ids: string[]) =>
       request<ExportBulkResult>('/export/jobs/bulk', {
         method: 'POST',
         body: JSON.stringify({ ids, op: 'delete' }),
+        requiresLiveMode: true,
       }),
-    onSuccess: () => {
+    onSuccess: (result) => {
       invalidateAndBroadcast(qc, { queryKey: exportKeys.jobs });
       invalidateAndBroadcast(qc, { queryKey: exportKeys.all });
-      success('toast.export.bulkDelete.success', 'Exports deleted');
+      if (result.failed.length > 0) {
+        warning('toast.export.bulkDelete.error', 'Failed to delete exports');
+      } else {
+        success('toast.export.bulkDelete.success', 'Exports deleted');
+      }
     },
     onError: (err) =>
       error(err, 'toast.export.bulkDelete.error', 'Failed to delete exports'),
@@ -367,4 +376,3 @@ export function useRunScheduledExportNow() {
       error(err, 'toast.export.scheduled.run.error', 'Failed to queue schedule'),
   });
 }
-

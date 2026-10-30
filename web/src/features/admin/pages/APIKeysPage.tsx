@@ -1,242 +1,281 @@
 /**
- * ApiKeysPage — manage API keys for programmatic access to TeslaSync.
+ * APIKeysPage — manage API keys for programmatic access to TeslaSync.
  *
- * Create, revoke, and delete API keys with permission levels.
+ * Source-isolated full-width layout: a KPI band, a key grid, and a supporting
+ * access-levels + guidance column form a responsive bento that reflows to more
+ * columns on wide screens. Create / revoke / delete are preserved in full; each
+ * data section owns its own loading / error / empty state.
  */
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/cn';
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel } from '@/components/ui/GlassPanel';
-import { Badge } from '@/components/ui/Badge';
-import { Button } from '@/components/ui/Button';
-import { CopyButton } from '@/components/ui/CopyButton';
-import { MaskedValue } from '@/components/ui/MaskedValue';
-import { Input } from '@/components/ui/Input';
-import { Select } from '@/components/ui/Select';
-import { Modal } from '@/components/ui/Modal';
-import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
-import { EmptyState } from '@/components/feedback/EmptyState';
-import { Skeleton } from '@/components/feedback/Skeleton';
-import { StaggerContainer } from '@/components/motion/StaggerContainer';
-import { StaggerItem } from '@/components/motion/StaggerItem';
-import { usePageTitle } from '@/hooks/usePageTitle';
-import { formatDate } from '@/lib/dateFormat';
-import { useApiKeys, useCreateApiKey, useDeleteApiKey, useRevokeApiKey } from '@/api/hooks/useAdmin';
-import type { APIKey } from '@/types/admin';
 import {
-  Key, Plus, Trash2, Shield, ShieldAlert, Crown, Clock, XCircle,
+  Plus, Key, KeyRound, ShieldCheck, Info,
 } from 'lucide-react';
 
-// ─── Permission badge ────────────────────────────────────────────────────────
-
-function PermissionBadge({ perm, t }: { perm: string; t: (k: string) => string }) {
-  const cfg: Record<string, { icon: React.ReactNode; color: string; label: string }> = {
-    read:         { icon: <Shield className="h-3 w-3" />,      color: '#10b981', label: t('Read') },
-    'read-write': { icon: <ShieldAlert className="h-3 w-3" />, color: '#f59e0b', label: t('Read-Write') },
-    admin:        { icon: <Crown className="h-3 w-3" />,       color: '#a855f7', label: t('Admin') },
-  };
-  const c = cfg[perm] ?? cfg.read;
-  return (
-    <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
-      style={{ backgroundColor: `${c.color}15`, color: c.color }}
-    >
-      {c.icon} {c.label}
-    </span>
-  );
-}
-
-// ─── Page component ──────────────────────────────────────────────────────────
+import { PageLayout, LayoutCard, SourceContent } from '@/components/layout';
+import { Button, ConfirmDialog, Text, Caption, Icon } from '@/components/ui';
+import { MetricBar, type StatMetric } from '@/components/data-display';
+import { AdminSummary } from '../components/operationalbrief-a-g/AdminSummary';
+import {
+  EmptyState,
+  Skeleton,
+  QueryError,
+  OperationalWriteNotice,
+  SectionErrorBoundary,
+} from '@/components/feedback';
+import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
+import { usePageTitle } from '@/hooks/usePageTitle';
+import { useDataState } from '@/hooks/useDataState';
+import { useOperationalMode } from '@/hooks/useOperationalMode';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { gaugeTone, typography } from '@/lib/tokens';
+import { useApiKeys, useDeleteApiKey, useRevokeApiKey } from '@/api/hooks/useAdmin';
+import type { APIKey } from '@/types/admin';
+import {
+  ApiKeyCard,
+  CreateApiKeyModal,
+  summarizeKeys,
+  permissionMeta,
+  PERMISSION_ORDER,
+} from '../components/api-keys';
 
 export default function APIKeysPage() {
   const { t } = useTranslation();
-  usePageTitle(t('API Keys'));
+  const { fmtInt } = useNumberFormatting();
+  usePageTitle(t('apiKeys.title', 'API keys'));
 
-  const { data: keys, isLoading } = useApiKeys();
-  const createMut = useCreateApiKey();
+  const keysQuery = useApiKeys();
+  const { data, isLoading, refetch } = keysQuery;
+  const keysState = useDataState(keysQuery);
+  const keys = data ?? [];
+
   const deleteMut = useDeleteApiKey();
   const revokeMut = useRevokeApiKey();
+  const operationalMode = useOperationalMode();
 
   const [showCreate, setShowCreate] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newPerm, setNewPerm] = useState('read');
-  const [generatedKey, setGeneratedKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<APIKey | null>(null);
 
-  const isExpired = (k: APIKey) => k.expiresAt && new Date(k.expiresAt) < new Date();
+  useEffect(() => {
+    if (operationalMode.canWrite) return;
+    setShowCreate(false);
+    setDeleteTarget(null);
+  }, [operationalMode.canWrite]);
+
+  const summary = useMemo(() => summarizeKeys(keys), [keys]);
+  const sourceState = !keysState.hasData
+    ? 'loading' : keysState.status === 'stale' ? 'retained' : keys.length === 0 ? 'empty' : 'ready';
+  const emptyInventory = (
+    // no-action: the page header owns Create key and its read-only guard; do not duplicate an unguarded write CTA here.
+    <EmptyState
+      icon={<Icon icon={Key} size="xl" className={typography.color.muted} />}
+      title={t('apiKeys.empty.title', 'No API keys')}
+      message={t('apiKeys.empty.message', 'Create an API key to enable programmatic access to TeslaSync data and controls.')}
+    />
+  );
+  const emptyPermissions = (
+    // no-action: this is derived usage detail; the page header already offers guarded key creation.
+    <EmptyState
+      icon={<Icon icon={KeyRound} size="xl" className={typography.color.muted} />}
+      message={t('apiKeys.accessLevelsEmpty', 'Permission usage appears once you create a key.')}
+    />
+  );
+
+  const kpis: StatMetric[] = [
+    { metricId: 'count', occurrenceId: 'total', label: t('apiKeys.kpi.total', 'Total keys'), rawValue: keysState.hasData ? summary.total : undefined },
+    { metricId: 'count', occurrenceId: 'active', label: t('apiKeys.kpi.active', 'Active'), rawValue: keysState.hasData ? summary.active : undefined },
+    { metricId: 'count', occurrenceId: 'expired', label: t('apiKeys.kpi.expired', 'Expired'), rawValue: keysState.hasData ? summary.expired : undefined },
+    { metricId: 'count', occurrenceId: 'admin', label: t('apiKeys.kpi.admin', 'Admin access'), rawValue: keysState.hasData ? summary.admin : undefined },
+  ];
+
+  const guidancePoints = [
+    t('apiKeys.guidance.secret', 'Treat keys like passwords — never commit them to source control.'),
+    t('apiKeys.guidance.leastPrivilege', 'Grant the lowest permission level each integration actually needs.'),
+    t('apiKeys.guidance.rotate', 'Revoke keys you no longer use and rotate them periodically.'),
+  ];
 
   return (
-    <PageContainer
-      title={t('API Keys')}
-      subtitle={t('Manage programmatic access to TeslaSync')}
-      loading={isLoading}
-      actions={
+    <PageLayout
+      title={t('apiKeys.title', 'API keys')}
+      subtitle={t('apiKeys.subtitle', 'Manage programmatic access to TeslaSync')}
+      query={keysQuery}
+      primaryAction={
         <Button
           variant="primary"
           size="sm"
-          icon={<Plus className="h-4 w-4" />}
-          onClick={() => { setShowCreate(true); setGeneratedKey(null); }}
+          icon={<Icon icon={Plus} />}
+          wrapLabel
+          className="min-h-11 max-w-full md:min-h-9"
+          onClick={() => { if (operationalMode.canWrite) setShowCreate(true); }}
+          disabled={!operationalMode.canWrite}
+          title={operationalMode.writeBlockReason ?? undefined}
         >
-          {t('Create Key')}
+          {t('apiKeys.createKey', 'Create key')}
         </Button>
       }
     >
-      {/* ── Create Modal ─────────────────────────────────────────── */}
-      <Modal
-        open={showCreate}
-        onClose={() => { setShowCreate(false); setGeneratedKey(null); }}
-        title={generatedKey ? t('API Key Created') : t('New API Key')}
-      >
-        {generatedKey ? (
-          <div className="space-y-4">
-            <span className="text-xs text-[var(--text-muted)] block">
-              {t("Copy this key now — it won't be shown again.")}
-            </span>
-            <div className="flex items-center gap-2">
-              <GlassPanel className="flex-1 p-3">
-                <MaskedValue
-                  value={generatedKey}
-                  variant="token"
-                  ariaLabel={t('API key, click to reveal')}
-                  copyable
-                  auditOnReveal
-                />
-              </GlassPanel>
-              <CopyButton
-                text={generatedKey}
-                variant="secondary"
-                size="md"
-                withToast
-                ariaLabel={t('Copy API key')}
-                title={t('Copy')}
-                iconOnly
-                className="shrink-0"
-              />
-            </div>
-            <Button variant="secondary" size="sm" onClick={() => { setShowCreate(false); setGeneratedKey(null); }}>
-              {t('Done')}
-            </Button>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            <Input
-              label={t('Name')}
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-              placeholder={t('My Application')}
-            />
-            <Select
-              label={t('Permissions')}
-              value={newPerm}
-              onChange={e => setNewPerm(e.target.value)}
-              options={[
-                { value: 'read', label: t('Read') },
-                { value: 'read-write', label: t('Read-Write') },
-                { value: 'admin', label: t('Admin') },
-              ]}
-            />
-            <div className="flex gap-2">
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Plus className="h-3.5 w-3.5" />}
-                onClick={() => createMut.mutate(
-                  { name: newName, permissions: newPerm },
-                  { onSuccess: (data) => { setGeneratedKey(data.key); setNewName(''); } },
-                )}
-                disabled={!newName.trim()}
-                loading={createMut.isPending}
-              >
-                {t('Generate Key')}
-              </Button>
-              <Button variant="secondary" size="sm" onClick={() => setShowCreate(false)}>
-                {t('Cancel')}
-              </Button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      <OperationalWriteNotice
+        title={t('apiKeys.readOnly.title', 'API key management is read-only')}
+      />
 
-      {/* ── Keys list ────────────────────────────────────────────── */}
-      {isLoading ? (
-        <div className="space-y-3">
-          {[1, 2, 3].map(i => <Skeleton key={i} className="h-20" />)}
-        </div>
-      ) : keys && keys.length > 0 ? (
-        <StaggerContainer className="space-y-3">
-          {keys.map(k => (
-            <StaggerItem key={k.id}>
-              <GlassPanel className={cn('p-4', isExpired(k) && 'opacity-50')}>
-                <div className="flex items-center gap-4">
-                  <div className="p-2.5 rounded-xl bg-neon-cyan/5 shrink-0">
-                    <Key className="h-5 w-5 text-neon-cyan" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 mb-1 flex-wrap">
-                      <span className="text-sm font-semibold text-[var(--text-primary)]">{k.name}</span>
-                      <PermissionBadge perm={k.permissions} t={t} />
-                      {isExpired(k) && (
-                        <Badge variant="danger" size="sm">
-                          <XCircle className="h-3 w-3 inline mr-0.5" /> {t('Expired')}
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-4 text-[10px] text-[var(--text-muted)] flex-wrap">
-                      <span className="font-mono">{k.keyPrefix}</span>
-                      <span className="flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        {t('Created')} {formatDate(k.createdAt)}
-                      </span>
-                      {k.lastUsedAt && (
-                        <span>{t('Last used')} {formatDate(k.lastUsedAt)}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {!isExpired(k) && (
-                      <Button
-                        variant="ghost"
-                        onClick={() => revokeMut.mutate(k.id)}
-                        title={t('Revoke')}
-                        className="!p-2 hover:bg-neon-amber/10 hover:text-neon-amber"
-                      >
-                        <XCircle className="h-4 w-4" />
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      onClick={() => setDeleteTarget(k)}
-                      title={t('Delete')}
-                      className="!p-2 hover:bg-neon-red/10 hover:text-neon-red"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
+      {/* 1 — KPI band: full-width responsive metric grid */}
+      <FadeIn>
+        <SectionErrorBoundary name="APIKeysSummary">
+        <AdminSummary metrics={kpis} testId="api-keys-summary"
+          eyebrow={t('apiKeys.title', 'API keys')} title={t('apiKeys.kpi.aria', 'API key summary')}
+          description={t('apiKeys.summary.source', 'Counts are derived from the loaded API key inventory, including active, expired and administrator-access keys.')}
+          scope={t('apiKeys.summary.scope', 'Loaded inventory snapshot; the response does not report an observation time.')}
+          sourceStatus={keysState.status === 'stale' ? 'stale' : keysState.isRefreshing ? 'refreshing' : keysState.status}
+          loading={isLoading && !keysState.hasData} />
+        </SectionErrorBoundary>
+      </FadeIn>
+
+      {/* 2 — Bento: hero key grid (col-span-2) + access-levels/guidance column */}
+      <FadeIn delay={0.1}>
+        <section className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-3">
+          {/* Hero — the key inventory */}
+          <div className="min-w-0 xl:col-span-2">
+            <LayoutCard
+              title={t('apiKeys.keysPanel', 'Your API keys')}
+              actions={
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Icon icon={Key} className={typography.color.muted} />
+                  {keysState.hasData && summary.total > 0 && (
+                    <Caption>{t('apiKeys.count', '{{count}} total', { count: summary.total })}</Caption>
+                  )}
                 </div>
-              </GlassPanel>
-            </StaggerItem>
-          ))}
-        </StaggerContainer>
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Key className="h-10 w-10" />}
-          title={t('No API keys')}
-          message={t('Create an API key to enable programmatic access to TeslaSync data and controls.')}
-        />
-      )}
+              }
+            >
+              <SectionErrorBoundary name="APIKeysInventory">
+              {keysState.fatalError ? (
+                <QueryError
+                  error={keysState.fatalError}
+                  onRetry={() => refetch()}
+                  resourceName={t('apiKeys.resource', 'API key')}
+                />
+              ) : (
+                <SourceContent
+                  state={sourceState}
+                  label={t('apiKeys.keysPanel', 'Your API keys')}
+                  emptyMessage={t('apiKeys.empty.message', 'Create an API key to enable programmatic access to TeslaSync data and controls.')}
+                  errorMessage={t('error.loadFailed', 'Failed to load data')}
+                  errorRecovery={{ onRetry: () => { void refetch(); } }}
+                  emptyContent={emptyInventory}
+                  loadingContent={
+                    <div className="grid grid-cols-1 gap-3 2xl:grid-cols-2">
+                      {[0, 1, 2, 3].map((i) => <Skeleton key={i} height={128} className="rounded-xl" />)}
+                    </div>
+                  }
+                >
+                  {keys.length === 0 ? emptyInventory : (
+                    <StaggerContainer className="grid grid-cols-1 gap-3 2xl:grid-cols-2">
+                      {keys.map((k) => (
+                        <StaggerItem key={k.id}>
+                          <SectionErrorBoundary name="APIKeyInventoryItem">
+                          <ApiKeyCard
+                            apiKey={k}
+                            onRevoke={(id) => { if (operationalMode.canWrite) revokeMut.mutate(id); }}
+                            onDelete={(key) => { if (operationalMode.canWrite) setDeleteTarget(key); }}
+                            revoking={revokeMut.isPending && revokeMut.variables === k.id}
+                            actionsDisabled={!operationalMode.canWrite}
+                            actionsDisabledReason={operationalMode.writeBlockReason ?? undefined}
+                          />
+                          </SectionErrorBoundary>
+                        </StaggerItem>
+                      ))}
+                    </StaggerContainer>
+                  )}
+                </SourceContent>
+              )}
+              </SectionErrorBoundary>
+            </LayoutCard>
+          </div>
 
-      {/* ── Delete confirmation ──────────────────────────────────── */}
+          {/* Supporting column — access levels + guidance */}
+          <div className="min-w-0 space-y-4">
+            <LayoutCard
+              title={t('apiKeys.accessLevels', 'Access levels')}
+              actions={<Icon icon={KeyRound} className={typography.color.muted} />}
+            >
+              <SectionErrorBoundary name="APIKeysPermissions">
+              {keysState.fatalError ? (
+                <QueryError error={keysState.fatalError} onRetry={() => refetch()} />
+              ) : (
+                <SourceContent
+                  state={sourceState}
+                  label={t('apiKeys.accessLevels', 'Access levels')}
+                  emptyMessage={t('apiKeys.accessLevelsEmpty', 'Permission usage appears once you create a key.')}
+                  errorMessage={t('error.loadFailed', 'Failed to load data')}
+                  errorRecovery={{ onRetry: () => { void refetch(); } }}
+                  loadingContent={<Skeleton height={160} />}
+                  emptyContent={emptyPermissions}
+                >
+                  {summary.total === 0 ? emptyPermissions : (
+                    <div className="space-y-4">
+                      {PERMISSION_ORDER.map((perm) => {
+                        const meta = permissionMeta(perm);
+                        const count = summary.byPermission[perm] ?? 0;
+                        return (
+                          <div key={perm} className="space-y-1">
+                            <MetricBar
+                              label={t(meta.labelKey, meta.labelFallback)}
+                              value={count}
+                              max={summary.total || 1}
+                              // Permissions are categories, not success/warning/danger states.
+                              color={gaugeTone.neutral}
+                              fill="solid"
+                              sublabel={fmtInt(count)}
+                            />
+                            <Caption>{t(meta.descKey, meta.descFallback)}</Caption>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </SourceContent>
+              )}
+              </SectionErrorBoundary>
+            </LayoutCard>
+
+            <LayoutCard
+              title={t('apiKeys.guidance.title', 'About API keys')}
+              actions={<Icon icon={Info} className={typography.color.muted} />}
+            >
+              <SectionErrorBoundary name="APIKeysGuidance">
+              <ul className="space-y-2">
+                {guidancePoints.map((point, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <Icon icon={ShieldCheck} size="sm" className={`mt-0.5 ${typography.color.muted}`} />
+                    <Text as="span" variant="bodySm" className="min-w-0 break-words">{point}</Text>
+                  </li>
+                ))}
+              </ul>
+              </SectionErrorBoundary>
+            </LayoutCard>
+          </div>
+        </section>
+      </FadeIn>
+
+      {/* Create dialog — owns its own form + generated-key state */}
+      <CreateApiKeyModal open={showCreate} onClose={() => setShowCreate(false)} />
+
+      {/* Delete confirmation */}
       <ConfirmDialog
         open={deleteTarget !== null}
-        title={t('Delete API Key')}
-        message={t('Are you sure you want to permanently delete the key "{{name}}"?', { name: deleteTarget?.name })}
-        confirmLabel={t('Delete')}
+        title={t('apiKeys.deleteTitle', 'Delete API key')}
+        message={t('apiKeys.deleteConfirm', 'Are you sure you want to permanently delete the key "{{name}}"?', {
+          name: deleteTarget?.name,
+        })}
+        confirmLabel={t('apiKeys.delete', 'Delete')}
+        cancelLabel={t('apiKeys.cancel', 'Cancel')}
         variant="danger"
-        onConfirm={() => deleteTarget && deleteMut.mutate(deleteTarget.id, { onSuccess: () => setDeleteTarget(null) })}
+        loading={deleteMut.isPending}
+        onConfirm={() =>
+          operationalMode.canWrite && deleteTarget && deleteMut.mutate(deleteTarget.id, { onSuccess: () => setDeleteTarget(null) })
+        }
         onCancel={() => setDeleteTarget(null)}
       />
-    </PageContainer>
+    </PageLayout>
   );
 }

@@ -1,202 +1,187 @@
 /**
- * Vehicle Cost page.
+ * Vehicle Ingest Cost page.
  *
- * Per-vehicle ingest cost report: signal_log row count, estimated
- * byte cost, ingest rate over the last 24 h, and DLQ failures. Shows
- * a fleet-total summary card row up top and a sortable per-vehicle
- * table below. Operators use this to spot vehicles whose telemetry
- * volume is disproportionate to their value (e.g. a misconfigured
- * Fleet Telemetry agent firehosing every signal at 1 Hz).
+ * Per-vehicle telemetry ingest cost report over a trailing window: signal_log
+ * row count, estimated byte cost, 24 h ingest rate, and DLQ failures. The page
+ * is a full-width modern-ui bento:
+ *
+ *   1. Fleet-total KPI band (rows, bytes, rate, DLQ failures + derived
+ *      vehicles-tracked and avg rows/vehicle) that reflows 2 → 3 → 6 columns.
+ *   2. Hero "ingest cost by vehicle" bar chart (heaviest consumer highlighted)
+ *      beside a "top talkers" share-of-rows side panel on wide screens.
+ *   3. Full-width per-vehicle breakdown table.
+ *
+ * Operators use this to spot vehicles whose telemetry volume is
+ * disproportionate to their value (e.g. a misconfigured Fleet Telemetry agent
+ * firehosing every signal at 1 Hz).
  *
  * Backed by GET /api/v1/admin/observability/vehicle-cost
- * (internal/handler/v1/admin_observability_handler.go).
+ * (internal/handler/v1/admin_observability_handler.go). The counters are
+ * operational (counts / bytes / rates) — no physical measurement units, so no
+ * unit conversion is required; bytes are formatted at the display boundary.
  */
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Wallet } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Select, DataTable, type Column } from '@/components/ui';
-import { PanelTitle, Caption } from '@/components/ui/Typography';
-import { StatCard } from '@/components/data-display';
+import { RefreshCw } from 'lucide-react';
+import { Button } from '@/components/ui';
+import { PageLayout } from '@/components/layout';
 import { FadeIn } from '@/components/motion';
-import { EmptyState, AlertBanner, SectionErrorBoundary } from '@/components/feedback';
+import { AlertBanner, DataStateNotice, SectionErrorBoundary } from '@/components/feedback';
+import { useRangeState } from '@/hooks/useRangeState';
+import { useDateFormat } from '@/hooks/useDateFormat';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { fmtNumber, formatBytes } from '@/lib/numberFormat';
-import { formatRelative } from '@/lib/dateFormat';
 import { useVehicleCost } from '@/api/hooks/useOperatorConfidence';
 import { isApiError } from '@/lib/resilience';
+import {
+  CostByVehicleChart,
+  VehicleCostTable,
+  rankVehicles,
+  vehicleName,
+  TOP_N,
+} from '../components/vehicle-cost';
 import type { VehicleCostRow } from '@/types/admin-operator-confidence';
+import { deriveDataState } from '@/api/dataState';
+import { VehicleCostStatStrip } from '../components/statstrip-audit-vehicle-cost/VehicleCostStatStrip';
+import { VehicleCostTalkers } from '../components/continuation-admin-1/VehicleCostTalkers';
 
-const WINDOW_OPTIONS: ReadonlyArray<{ days: number; labelKey: string; fallback: string }> = [
-  { days: 1, labelKey: 'admin.vehicleCost.window1d', fallback: 'Last 1 day' },
-  { days: 7, labelKey: 'admin.vehicleCost.window7d', fallback: 'Last 7 days' },
-  { days: 30, labelKey: 'admin.vehicleCost.window30d', fallback: 'Last 30 days' },
-  { days: 90, labelKey: 'admin.vehicleCost.window90d', fallback: 'Last 90 days' },
-];
+// Stable empty-array reference for the no-data state. Feeding a fresh `[]`
+// into the `costBars` / `topTalkers` `useMemo` dependency lists on every
+// render would invalidate them needlessly before the first successful fetch
+// lands; a shared constant keeps the derives stable.
+const EMPTY_VEHICLES: VehicleCostRow[] = [];
 
 export default function VehicleCostPage() {
   const { t } = useTranslation();
-  usePageTitle(t('admin.vehicleCost.pageTitle', 'Vehicle Ingest Cost'));
+  usePageTitle(t('admin.vehicleCost.pageTitle', 'Vehicle ingest cost'));
 
-  const [windowDays, setWindowDays] = useState<number>(30);
-  const since = useMemo(
-    () => new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000),
-    [windowDays],
-  );
+  const { tz: timezone } = useDateFormat();
+  const { startInstant, endInstantExclusive } = useRangeState({ timezone });
+  const since = useMemo(() => new Date(startInstant), [startInstant]);
+  const until = useMemo(() => new Date(endInstantExclusive), [endInstantExclusive]);
+  const windowDays = Math.ceil((until.getTime() - since.getTime()) / 86_400_000);
+  const rangeSupported = windowDays > 0 && windowDays <= 90;
+  const query = useVehicleCost(since, 100, until, rangeSupported);
+  const costState = deriveDataState(query);
+  const subsystemMissing = isApiError(costState.fatalError)
+    && costState.fatalError.status === 503
+    && costState.fatalError.code === 'SUBSYSTEM_NOT_CONFIGURED';
 
-  const query = useVehicleCost(since, 100);
-  const subsystemMissing = isApiError(query.error) && query.error.status === 503;
-  const vehicles = query.data?.vehicles ?? [];
+  // When the confirmed subsystem-missing banner is already explaining the empty
+  // page, suppress the raw query error for the individual sections so they
+  // render calm empty states instead of a duplicate "server error" panel.
+  const sectionError = subsystemMissing ? null : costState.fatalError;
+  const retry = () => {
+    void query.refetch();
+  };
+
+  const vehicles = query.data?.vehicles ?? EMPTY_VEHICLES;
   const totals = query.data?.totals;
 
-  const columns = useMemo<Column<VehicleCostRow>[]>(
-    () => [
-      {
-        key: 'vehicle',
-        header: t('admin.vehicleCost.colVehicle', 'Vehicle'),
-        render: (r) => (
-          <div className="flex flex-col">
-            <span className="font-medium text-[var(--text-primary)]">
-              {r.display_name ?? t('admin.vehicleCost.unnamed', 'Vehicle #{{id}}', { id: r.vehicle_id })}
-            </span>
-            <Caption>ID {fmtNumber(r.vehicle_id)}</Caption>
-          </div>
-        ),
-      },
-      {
-        key: 'rows',
-        header: t('admin.vehicleCost.colRows', 'Rows'),
-        align: 'right',
-        render: (r) => <span className="tabular-nums">{fmtNumber(r.signal_row_count)}</span>,
-      },
-      {
-        key: 'bytes',
-        header: t('admin.vehicleCost.colBytes', 'Bytes (est.)'),
-        align: 'right',
-        render: (r) => <span className="tabular-nums">{formatBytes(r.signal_bytes_est)}</span>,
-      },
-      {
-        key: 'rate',
-        header: t('admin.vehicleCost.colRate', 'Rate (rows/min, 24h)'),
-        align: 'right',
-        render: (r) => <span className="tabular-nums">{fmtNumber(r.ingest_rate_per_minute_24h, 1)}</span>,
-      },
-      {
-        key: 'failures',
-        header: t('admin.vehicleCost.colFailures', 'DLQ (24h)'),
-        align: 'right',
-        render: (r) => {
-          const failures = r.dlq_failures_24h ?? 0;
-          const cls = failures > 0 ? 'text-amber-300 tabular-nums' : 'tabular-nums text-[var(--text-secondary)]';
-          return <span className={cls}>{fmtNumber(failures)}</span>;
-        },
-      },
-      {
-        key: 'last',
-        header: t('admin.vehicleCost.colLastSeen', 'Last seen'),
-        render: (r) => (
-          <span className="text-[var(--text-primary)]">{formatRelative(r.last_seen_at)}</span>
-        ),
-      },
-    ],
+  const nameOf = useMemo(
+    () => (row: VehicleCostRow) =>
+      vehicleName(row, t('admin.vehicleCost.unnamed', 'Vehicle #{{id}}', { id: row.vehicle_id })),
     [t],
   );
 
+  const costBars = useMemo(
+    () => rankVehicles(vehicles, nameOf, 'bytes', TOP_N),
+    [vehicles, nameOf],
+  );
+  const topTalkers = useMemo(
+    () => rankVehicles(vehicles, nameOf, 'rows', TOP_N),
+    [vehicles, nameOf],
+  );
+
+  const actions = (
+    <Button variant="ghost" className="min-h-11 min-w-11 md:min-h-10" onClick={retry}
+      disabled={query.isFetching || !rangeSupported} aria-busy={query.isFetching || undefined}
+      aria-label={t('admin.vehicleCost.refresh', 'Refresh vehicle cost data')}>
+      <RefreshCw className={query.isFetching ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} aria-hidden="true" />
+    </Button>
+  );
+
   return (
-    <PageContainer
-      title={t('admin.vehicleCost.pageTitle', 'Vehicle Ingest Cost')}
+    <PageLayout
+      title={t('admin.vehicleCost.pageTitle', 'Vehicle ingest cost')}
       subtitle={t(
         'admin.vehicleCost.subtitle',
         'Per-vehicle telemetry cost over the selected window. Use this to spot vehicles whose ingest volume is disproportionate to the fleet baseline.',
       )}
+      contextActions={actions}
       query={query}
+      dataSources={!subsystemMissing
+        ? [{ id: 'vehicle-cost', label: t('admin.vehicleCost.pageTitle', 'Vehicle ingest cost'), query }]
+        : undefined}
     >
-      <FadeIn>
-        <div className="space-y-6">
-          {subsystemMissing && (
-            <AlertBanner variant="warning" title={t('admin.subsystem.unavailableTitle', 'Subsystem unavailable')}>
-              {t(
-                'admin.vehicleCost.notConfigured',
-                'The ingest-x-ray subsystem is not configured on this deployment. Vehicle cost reporting requires the signal_log hypertable to be populated.',
-              )}
-            </AlertBanner>
-          )}
+      <div className="min-w-0 space-y-6">
+        {!rangeSupported && <AlertBanner variant="warning">{t('admin.vehicleCost.rangeLimit', 'Choose a workspace range of at most 90 days to view vehicle ingest cost.')}</AlertBanner>}
+        {subsystemMissing && (
+          <DataStateNotice
+            state="unsupported"
+            title={t('admin.subsystem.unsupportedTitle', 'Feature not supported')}
+          >
+            {t(
+              'admin.vehicleCost.notConfigured',
+              'The ingest-x-ray subsystem is not configured on this deployment. Vehicle cost reporting requires the signal_log hypertable to be populated.',
+            )}
+          </DataStateNotice>
+        )}
 
-          {totals && <FleetTotalsCards totals={totals} windowDays={windowDays} />}
+        {/* 1 — Fleet-total KPI band */}
+        <FadeIn>
+          <SectionErrorBoundary name="vehicle-cost-summary">
+            <VehicleCostStatStrip
+              totals={totals}
+              vehicleCount={Array.isArray(query.data?.vehicles) ? vehicles.length : null}
+              windowDays={windowDays}
+              loading={costState.status === 'initial'}
+              error={sectionError}
+              refreshError={costState.refreshError}
+              retained={costState.hasData && (costState.isRefreshing || costState.status === 'stale')}
+              onRetry={retry}
+            />
+          </SectionErrorBoundary>
+        </FadeIn>
 
-          <GlassPanel className="p-6">
-            <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
-              <PanelTitle>{t('admin.vehicleCost.tableTitle', 'Per-vehicle breakdown')}</PanelTitle>
-              <label className="flex items-center gap-2">
-                <Caption>{t('admin.vehicleCost.windowLabel', 'Window')}</Caption>
-                <Select
-                  value={String(windowDays)}
-                  onChange={(e) => setWindowDays(Number(e.target.value))}
-                  options={WINDOW_OPTIONS.map((opt) => ({
-                    value: String(opt.days),
-                    label: t(opt.labelKey, opt.fallback),
-                  }))}
-                />
-              </label>
-            </div>
-            <SectionErrorBoundary name="vehicle-cost-table">
-              {vehicles.length === 0 && !query.isLoading && !subsystemMissing ? (
-                // no-action: vehicles populate this view by ingesting telemetry; not a user-actionable surface
-                <EmptyState
-                  icon={<Wallet className="h-8 w-8" />}
-                  title={t('admin.vehicleCost.emptyTitle', 'No vehicle cost data')}
-                  message={t(
-                    'admin.vehicleCost.emptyMessage',
-                    'No vehicles have ingested signals during this window.',
-                  )}
-                />
-              ) : (
-                <DataTable
-                  tableId="admin:vehicle-cost"
-                  columns={columns}
-                  data={vehicles}
-                  keyExtractor={(r) => r.vehicle_id}
-                  emptyMessage={t('admin.vehicleCost.emptyTable', 'No vehicle cost data')}
-                />
-              )}
+        {/* 2 — Hero cost chart + top-talkers side panel */}
+        <FadeIn delay={0.1}>
+          <section
+            aria-label={t('admin.vehicleCost.breakdownRegion', 'Ingest cost breakdown')}
+            className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5"
+          >
+            <SectionErrorBoundary name="vehicle-cost-chart">
+              <CostByVehicleChart
+                bars={costBars}
+                loading={costState.status === 'initial'}
+                error={sectionError}
+                onRetry={retry}
+              />
             </SectionErrorBoundary>
-          </GlassPanel>
-        </div>
-      </FadeIn>
-    </PageContainer>
-  );
-}
+            <SectionErrorBoundary name="vehicle-cost-talkers">
+              <VehicleCostTalkers
+                talkers={topTalkers}
+                totalRows={totals?.total_rows}
+                loading={costState.status === 'initial'}
+                error={sectionError}
+                onRetry={retry}
+              />
+            </SectionErrorBoundary>
+          </section>
+        </FadeIn>
 
-interface FleetTotalsCardsProps {
-  totals: NonNullable<ReturnType<typeof useVehicleCost>['data']>['totals'];
-  windowDays: number;
-}
-
-function FleetTotalsCards({ totals, windowDays }: FleetTotalsCardsProps) {
-  const { t } = useTranslation();
-  return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      <StatCard
-        label={t('admin.vehicleCost.totalRows', 'Total rows')}
-        value={fmtNumber(totals.total_rows)}
-        sublabel={t('admin.vehicleCost.windowSub', 'Window: {{days}}d', { days: windowDays })}
-      />
-      <StatCard
-        label={t('admin.vehicleCost.totalBytes', 'Total bytes (est.)')}
-        value={formatBytes(totals.total_bytes_est)}
-        sublabel={t('admin.vehicleCost.bytesSub', '96 bytes/row average')}
-      />
-      <StatCard
-        label={t('admin.vehicleCost.totalRate', 'Rate (rows/min, 24h)')}
-        value={fmtNumber(totals.total_rate_per_minute_24h, 1)}
-        sublabel={t('admin.vehicleCost.rateSub', 'Across all vehicles')}
-      />
-      <StatCard
-        label={t('admin.vehicleCost.totalFailures', 'DLQ failures (24h)')}
-        value={fmtNumber(totals.total_failures_24h)}
-        sublabel={t('admin.vehicleCost.failuresSub', 'Codec or writer rejections')}
-      />
-    </div>
+        {/* 3 — Full-width per-vehicle breakdown table */}
+        <FadeIn delay={0.2}>
+          <SectionErrorBoundary name="vehicle-cost-breakdown">
+            <VehicleCostTable
+              vehicles={vehicles}
+              loading={costState.status === 'initial'}
+              error={sectionError}
+              onRetry={retry}
+            />
+          </SectionErrorBoundary>
+        </FadeIn>
+      </div>
+    </PageLayout>
   );
 }

@@ -13,7 +13,7 @@ on:
         options:
           - arc-runner
           - ubuntu-latest
-        default: arc-runner
+        default: ubuntu-latest
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,24 +24,90 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  BACKEND_SHARDS: '8'
+  FRONTEND_SHARDS: '8'
+
 jobs:
-  backend:
-    name: Backend (lint + test + build)
-    # Pinned to ubuntu-latest (not the arc-runner default) because `go test
-    # -race` requires CGO, which requires a C compiler at runtime, and the
-    # self-hosted arc-runner image does not currently ship one (`cgo: C
-    # compiler "gcc" not found`). Frontend + Docker jobs can still ride
-    # arc-runner — they do not need CGO. Re-pin to arc-runner once its
-    # image includes build-essential / gcc.
+  generated:
+    name: Generated artifacts are current
+    # CLEAN-05: proves every committed generated file is reproducible from its
+    # source AND that verifying it does not touch the worktree. Before this
+    # gate, `npm run prebuild` re-ran the changelog generator in WRITE mode, so
+    # a build could silently rewrite a committed source file.
+    #
+    # Needs both toolchains: the registry spans Node generators (changelog,
+    # route registry, i18n split) and Go generators (route templates, the AI
+    # feature mirror, the SLO rules/dashboards).
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: npm ci --legacy-peer-deps
+        working-directory: web
+      - name: Registry coverage + freshness + non-mutation
+        run: node scripts/check-generated-freshness.mjs
+      - name: Worktree is byte-identical after the gate
+        run: |
+          if [ -n "$(git status --porcelain -uall)" ]; then
+            echo "::error::the freshness gate mutated the worktree"
+            git --no-pager status --porcelain -uall
+            git --no-pager diff
+            exit 1
+          fi
+          echo "worktree clean"
+
+  backend-checks:
+    name: Backend ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lint, architecture]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Lint
+        if: matrix.check == 'lint'
+        run: |
+          # v2.13.2 cannot read go1.27 export data (v5 > max v4); v2.15.0 can.
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          golangci-lint run ./...
+      - name: Architecture tests and metrics
+        if: matrix.check == 'architecture'
+        run: |
+          go test -race -v ./internal/arch/...
+          go run ./tools/archmetrics -compare tools/archmetrics/baseline.json
+          go run ./cmd/trace-coverage-audit
+      - name: Sharding and report regression tests
+        if: matrix.check == 'architecture'
+        run: |
+          python3 .github/scripts/test_ci_test_shards.py
+          python3 .github/scripts/backend_coverage_summary.py --self-test
+
+  backend-tests:
+    name: Backend race tests (${{ matrix.shard }}/8)
+    # Race instrumentation needs GCC/CGO; ARC does not currently provide GCC.
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 1
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       postgres:
-        # Use the TimescaleDB image because migration 000142_baseline_typed.up.sql
-        # does `CREATE EXTENSION IF NOT EXISTS timescaledb;`. The plain
-        # postgres:17-alpine image does not ship that extension. The image is
-        # postgres-spec compliant (same ports, env vars, pg_isready), so the
-        # only knock-on change is bumping --health-retries because the larger
-        # image takes longer to warm up on a fresh runner.
+        # Every shard owns its database; no cross-runner schemas or mutations.
         image: timescale/timescaledb-ha:pg17
         env:
           POSTGRES_USER: test
@@ -55,77 +121,109 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
         with:
-          go-version: "1.25"
-
-      - name: Lint
-        run: |
-          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
-          golangci-lint run ./...
-
-      - name: Test
+          go-version-file: go.mod
+      - name: Assign every package to one balanced shard
+        run: python3 .github/scripts/ci_test_shards.py plan --count "$BACKEND_SHARDS" --index "${{ matrix.shard }}" --output shard
+      - name: Race tests with atomic coverage
         env:
-          # ubuntu-latest's setup-go@v5 enables CGO by default, but be
-          # explicit so the intent is documented and the step stays
-          # bulletproof against future runner / setup-go changes:
-          # `-race` strictly requires CGO.
           CGO_ENABLED: 1
           DATABASE_HOST: localhost
           DATABASE_PORT: 5432
           DATABASE_USER: test
           DATABASE_PASS: test
           DATABASE_NAME: teslasync_test
-        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+        run: |
+          set -euo pipefail
+          mapfile -t packages < shard/packages.txt
+          go test -race -coverprofile=shard/coverage.out -covermode=atomic -json "${packages[@]}" | tee shard/test-events.json
+      - name: Upload raw shard evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: backend-test-${{ matrix.shard }}
+          path: shard/
+          if-no-files-found: error
+          retention-days: 7
+
+  backend-coverage:
+    name: Merge backend coverage
+    if: always()
+    needs: backend-tests
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: backend-test-*
+          path: backend-shards
+      - name: Reject missing packages and merge atomic profiles
+        run: python3 .github/scripts/ci_test_shards.py merge --count "$BACKEND_SHARDS" --input backend-shards --output .
 
       - name: Generate backend coverage reports
-        if: always() && hashFiles('coverage.out') != ''
         run: |
+          python3 .github/scripts/backend_coverage_summary.py --self-test
           go tool cover -func=coverage.out > coverage.txt
           go tool cover -html=coverage.out -o coverage.html
-          # Per-package roll-up (statement coverage averaged across the package's funcs)
-          awk '
-            /^total:/ { next }
-            {
-              n = split($1, parts, "/")
-              file = parts[n]; sub(/:.*$/, "", file)
-              pkg = parts[1]
-              for (i = 2; i < n; i++) pkg = pkg "/" parts[i]
-              gsub("%", "", $3)
-              sum[pkg] += $3
-              cnt[pkg]++
-            }
-            END {
-              for (p in sum) printf "%6.2f%%  %s\n", sum[p]/cnt[p], p
-            }
-          ' coverage.txt | sort -nr > coverage-by-package.txt
-          TOTAL_LINE=$(grep '^total:' coverage.txt || echo "total: (statements) 0.0%")
-          {
-            echo "## 📊 Backend Coverage"
-            echo ""
-            echo "**$TOTAL_LINE**"
-            echo ""
-            echo "Full HTML + per-function reports are attached to this run as the **backend-coverage** artifact."
-            echo ""
-            echo "<details><summary>Per-package coverage (top 50)</summary>"
-            echo ""
-            echo '```'
-            head -n 50 coverage-by-package.txt
-            echo '```'
-            echo "</details>"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/backend_coverage_summary.py \
+            --profile coverage.out \
+            --func coverage.txt \
+            --json test-events.json \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --markdown-out coverage-summary.md \
+            --package-out coverage-by-package.txt \
+            --file-out coverage-by-file.txt
 
-      - name: Architecture test (no forbidden import edges)
-        run: |
-          go test -v ./internal/arch/...
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: backend-coverage
+          if-no-files-found: error
+          path: |
+            coverage.out
+            coverage.html
+            coverage.txt
+            coverage-by-package.txt
+            coverage-by-file.txt
+            coverage-summary.md
+            test-events.json
 
-      - name: Architecture metrics regression check
-        run: |
-          go run ./tools/archmetrics -compare tools/archmetrics/baseline.json
-
+  backend-database:
+    name: Backend database (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [replay, rollback]
+    services:
+      postgres:
+        image: timescale/timescaledb-ha:pg17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: teslasync_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
       - name: Integration test (telemetry replay)
+        if: matrix.suite == 'replay'
         # KNOWN-FAILING (phase-50 in flight): TestTelemetryReplay asserts a
         # post-typed-migration invariant (signal_catalog/signal_observations
         # tables exist, 0 surviving raw_json jsonb columns, every writer fires
@@ -152,6 +250,7 @@ jobs:
         run: go test -tags integration -race -count=1 ./internal/api/... -run TestTelemetryReplay -v
 
       - name: Migration rollback test
+        if: matrix.suite == 'rollback'
         env:
           DATABASE_URL: postgres://test:test@localhost:5432/teslasync_test?sslmode=disable
         run: |
@@ -161,91 +260,180 @@ jobs:
           migrate -path migrations -database "$DATABASE_URL" down 1
           migrate -path migrations -database "$DATABASE_URL" up
 
-      - name: Build
-        run: |
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o teslasync ./cmd/teslasync
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o notification-worker ./cmd/notification-worker
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o export-worker ./cmd/export-worker
-
-      - name: Upload coverage
-        if: always()
-        uses: actions/upload-artifact@v4
+  backend-build:
+    name: Go build (${{ matrix.binary }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        binary: [teslasync, notification-worker, export-worker]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
         with:
-          name: backend-coverage
-          path: |
-            coverage.out
-            coverage.html
-            coverage.txt
-            coverage-by-package.txt
+          go-version-file: go.mod
+      - name: Build
+        env:
+          CGO_ENABLED: 0
+        run: go build -ldflags="-s -w" -o "${{ matrix.binary }}" "./cmd/${{ matrix.binary }}"
 
-  frontend:
-    name: Frontend (lint + test + build)
-    # Pinned to ubuntu-latest to match the Backend job: the arc-runner is
-    # too resource-starved for vitest's default 5s testTimeout (45+ tests
-    # routinely time out under load even though the same suite finishes
-    # in ~80s locally and on ubuntu-latest). Re-pin to arc-runner once
-    # the runner image has the bandwidth budget for jsdom + chart-heavy
-    # component trees.
+  backend:
+    name: Backend (lint + test + build)
+    if: always()
+    needs: [backend-checks, backend-tests, backend-coverage, backend-database, backend-build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every backend job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os; results = json.loads(os.environ["RESULTS"]); print(results); assert all(job["result"] == "success" for job in results.values()), "A required backend job failed, was cancelled, or was skipped"'
+
+  frontend-checks:
+    name: Frontend ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lint, build]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - name: Lint
+        if: matrix.check == 'lint'
+        run: npm run lint
+      - name: Transform pipeline uses no deprecated Vite options
+        if: matrix.check == 'lint'
+        run: npm run check:vite-deprecations
+      - name: Coverage completeness and report regression tests
+        if: matrix.check == 'lint'
+        run: |
+          node --test ../.github/scripts/check_vitest_blobs.test.mjs ../.github/scripts/ci_workflows.test.mjs
+          node --test ../scripts/i18n-validate-keys.test.mjs
+          node ../.github/scripts/frontend_coverage_summary.mjs --self-test
+      - name: Build
+        if: matrix.check == 'build'
+        run: npm run build
+      - name: No source maps in the publishable build
+        if: matrix.check == 'build'
+        run: npm run check:source-maps
+
+  frontend-tests:
+    name: Frontend tests (${{ matrix.shard }}/8)
+    # Bounded workers per hosted runner; scale out without starving jsdom.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - name: Test shard with native coverage blob
+        env:
+          NODE_OPTIONS: '--no-experimental-webstorage'
+        run: |
+          npx vitest run --shard=${{ matrix.shard }}/"$FRONTEND_SHARDS" --maxWorkers=2 \
+            --coverage --coverage.reporter=json --coverage.reportOnFailure \
+            --reporter=default --reporter=blob
+      - name: Upload raw shard evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: frontend-test-${{ matrix.shard }}
+          path: web/.vitest-reports/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  frontend-coverage:
+    name: Merge frontend coverage
+    if: always()
+    needs: frontend-tests
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "26"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - run: npm ci --legacy-peer-deps
-      - name: Lint
-        run: npm run lint
-      - name: Test
-        run: npx vitest run --coverage --reporter=verbose
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: frontend-test-*
+          path: web/.vitest-reports
+          merge-multiple: true
+      - name: Reject missing tests and merge native coverage maps
+        env:
+          NODE_OPTIONS: '--no-experimental-webstorage'
+        run: |
+          npx vitest list --filesOnly --json=vitest-discovery.json
+          node ../.github/scripts/check_vitest_blobs.mjs .vitest-reports "$FRONTEND_SHARDS" vitest-discovery.json
+          npx vitest --mergeReports=.vitest-reports --coverage \
+            --reporter=default --reporter=json --outputFile.json=coverage/vitest-results.json
 
       - name: Generate frontend coverage report
-        if: always() && hashFiles('web/coverage/coverage-summary.json') != ''
+        if: always() && (hashFiles('web/coverage/coverage-summary.json') != '' || hashFiles('web/coverage/vitest-results.json') != '')
         run: |
-          node -e '
-            const fs = require("fs");
-            const path = "coverage/coverage-summary.json";
-            if (!fs.existsSync(path)) { process.exit(0); }
-            const t = JSON.parse(fs.readFileSync(path, "utf8")).total;
-            const out = [];
-            out.push("## 📊 Frontend Coverage");
-            out.push("");
-            out.push("| Metric | Covered | Total | % |");
-            out.push("|--------|--------:|------:|--:|");
-            for (const k of ["statements","branches","functions","lines"]) {
-              const m = t[k];
-              out.push(`| ${k} | ${m.covered} | ${m.total} | ${m.pct}% |`);
-            }
-            out.push("");
-            out.push("Browsable HTML report attached as the **frontend-coverage** artifact (open `coverage/index.html`).");
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join("\n") + "\n");
-          '
+          node ../.github/scripts/frontend_coverage_summary.mjs --self-test
+          node ../.github/scripts/frontend_coverage_summary.mjs \
+            --summary-json coverage/coverage-summary.json \
+            --vitest-json coverage/vitest-results.json \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            --markdown-out coverage/job-summary.md
 
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: frontend-coverage
           path: web/coverage/
+          if-no-files-found: error
 
-      - name: Build
-        run: npm run build
+  frontend:
+    name: Frontend (lint + test + build)
+    if: always()
+    needs: [frontend-checks, frontend-tests, frontend-coverage]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every frontend job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os; results = json.loads(os.environ["RESULTS"]); print(results); assert all(job["result"] == "success" for job in results.values()), "A required frontend job failed, was cancelled, or was skipped"'
 
   docker:
     name: Docker · ${{ matrix.image }}
+    # Build on independent runners alongside the test shards. The final CI
+    # gate below still requires generated, backend, frontend, and every image.
     # Pin to ubuntu-latest because self-hosted arc-runner pods have been
     # observed to stall the export-worker build indefinitely (>35 min vs
     # ~9 min for the sibling api/notification-worker builds on the same
     # run). GitHub-hosted ubuntu-latest finishes all three images
     # consistently. Override via the workflow_dispatch `runner` input.
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    needs: [backend, frontend]
     strategy:
       fail-fast: false
       matrix:
@@ -256,15 +444,77 @@ jobs:
             file: Dockerfile.notification
           - image: export-worker
             file: Dockerfile.export-worker
+          - image: fleet-telemetry
+            file: Dockerfile.fleet-telemetry
+          - image: web
+            file: Dockerfile.web
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build ${{ matrix.image }}
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: ${{ matrix.file }}
           push: false
+          load: ${{ matrix.image == 'web' }}
+          tags: teslasync-${{ matrix.image }}:ci
           cache-from: type=gha,scope=ci-${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=ci-${{ matrix.image }}
+
+      - name: Web image ships no source maps
+        # CLEAN-04: the runtime stage copies dist/ straight into the nginx
+        # document root, so this inspects the actual IMAGE, not just the build
+        # directory. `vite.config.ts` (sourcemap false) and the Dockerfile
+        # prune step are two layers; this is the assertion that they held.
+        if: matrix.image == 'web'
+        run: |
+          set -euo pipefail
+          maps=$(docker run --rm --entrypoint sh teslasync-web:ci -c \
+            "find /usr/share/nginx/html -name '*.map' -print | head -50")
+          if [ -n "$maps" ]; then
+            echo "::error::web image ships source maps in the nginx document root"
+            echo "$maps"
+            exit 1
+          fi
+          # BusyBox grep has no --include, so filter with find.
+          refs=$(docker run --rm --entrypoint sh teslasync-web:ci -c \
+            "find /usr/share/nginx/html \( -name '*.js' -o -name '*.css' \) -exec grep -lE '[#@][[:space:]]*sourceMappingURL[[:space:]]*=' {} + 2>/dev/null | head -50" || true)
+          if [ -n "$refs" ]; then
+            echo "::error::web image assets reference a source map"
+            echo "$refs"
+            exit 1
+          fi
+          echo "web image: 0 source maps, 0 sourceMappingURL references"
+
+      - name: Web image build identity is unversioned-and-harmless
+        # CI builds are NOT releases: no VITE_APP_VERSION / VITE_GIT_SHA build
+        # args are passed. The resulting SPA must therefore report an
+        # UNPARSEABLE version. If it ever reports a bare `X.Y.Z` again, the
+        # PWA handshake would read it as older than a newer API and pin a
+        # non-dismissible "update required" prompt that reloading can never
+        # clear — the exact defect release.yml's build args now prevent for
+        # real releases, and this asserts for every other build.
+        if: matrix.image == 'web'
+        run: |
+          set -euo pipefail
+          PKG_VERSION=$(node -p "require('./web/package.json').version")
+          SW=$(docker run --rm --entrypoint cat teslasync-web:ci /usr/share/nginx/html/sw.js)
+          if ! printf '%s' "$SW" | grep -qF "dev-${PKG_VERSION}"; then
+            echo "::error::unversioned web build must report dev-${PKG_VERSION}; a bare parseable version goes permanently stale against the API"
+            exit 1
+          fi
+          echo "unversioned web image reports dev-${PKG_VERSION} (unparseable → handshake verdict 'unknown')"
+
+  ci-gate:
+    name: CI (generated + backend + frontend + Docker)
+    if: always()
+    needs: [generated, backend, frontend, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every CI job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c 'import json, os; results = json.loads(os.environ["RESULTS"]); print(results); assert all(job["result"] == "success" for job in results.values()), "A required CI job failed, was cancelled, or was skipped"'

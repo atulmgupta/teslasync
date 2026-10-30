@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RotateCcw, ShieldQuestion } from 'lucide-react';
-import { GlassPanel, IconBox, Button } from '@/components/ui';
+import { GlassPanel, IconBox, Button, Heading, Text, HelperText } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
 import { EmptyState } from '@/components/feedback';
 import { listSilenced, unsilence, clearAllSilenced } from '@/lib/confirmSilence';
@@ -11,7 +11,7 @@ import { listSilenced, unsilence, clearAllSilenced } from '@/lib/confirmSilence'
  * when an unknown id appears (forward-compat for new adopters that
  * haven't shipped a translation yet).
  */
-function useSilenceKeyLabel(): (key: string) => string {
+export function useSilenceKeyLabel(): (key: string) => string {
   const { t } = useTranslation();
   return useCallback(
     (key: string) => {
@@ -64,24 +64,25 @@ export function AdvancedSettings() {
   return (
     <FadeIn delay={0.24}>
       <GlassPanel className="p-5 space-y-4">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <IconBox color="cyan">
             <ShieldQuestion className="h-5 w-5" />
           </IconBox>
           <div className="flex-1 min-w-0">
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            <Heading level="panel">
               {t('advanced.restoreConfirms.title', 'Confirmation prompts')}
-            </h2>
-            <p className="text-xs text-[var(--text-muted)]">
+            </Heading>
+            <HelperText>
               {t(
                 'advanced.restoreConfirms.description',
                 'Re-enable “Don’t ask again” prompts you previously silenced.',
               )}
-            </p>
+            </HelperText>
           </div>
           {silenced.length > 0 && (
             <Button
               variant="ghost"
+              wrapLabel
               size="sm"
               onClick={handleRestoreAll}
               icon={<RotateCcw className="h-4 w-4" />}
@@ -99,20 +100,29 @@ export function AdvancedSettings() {
             )}
           />
         ) : (
-          <ul className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.06] bg-white/[0.02]">
-            {silenced.map((key) => (
-              <li key={key} className="flex items-center justify-between gap-3 px-3 py-2">
-                <span className="text-sm text-[var(--text-primary)] truncate">{labelFor(key)}</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => handleRestore(key)}
-                  icon={<RotateCcw className="h-3.5 w-3.5" />}
-                >
-                  {t('advanced.restoreConfirms.restore', 'Restore')}
-                </Button>
-              </li>
-            ))}
+          <ul className="divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]">
+            {silenced.map((key) => {
+              const name = labelFor(key);
+              return (
+                <li key={key} className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-3 py-2">
+                  <Text variant="body" className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{name}</Text>
+                  <Button
+                    variant="ghost"
+                    wrapLabel
+                    size="sm"
+                    onClick={() => handleRestore(key)}
+                    icon={<RotateCcw className="h-3.5 w-3.5" />}
+                    // Every row's visible label is just "Restore"; name the
+                    // specific prompt so screen readers can disambiguate the
+                    // rows (WCAG 4.1.2 / 2.4.6) while keeping "Restore" in the
+                    // accessible name (WCAG 2.5.3 Label in Name).
+                    aria-label={t('advanced.restoreConfirms.restoreOne', 'Restore {{name}}', { name })}
+                  >
+                    {t('advanced.restoreConfirms.restore', 'Restore')}
+                  </Button>
+                </li>
+              );
+            })}
           </ul>
         )}
       </GlassPanel>

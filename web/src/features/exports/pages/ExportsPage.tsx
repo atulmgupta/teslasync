@@ -1,200 +1,361 @@
-import { useMemo, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { GlassPanel, Badge } from '@/components/ui';
-import { BulkActionToolbar } from '@/components/data-display';
-import { PageContainer } from '@/components/layout';
+import { LayoutCard, PageLayout } from '@/components/layout';
+import {
+  Badge,
+  Button,
+  BUTTON_BASE,
+  BUTTON_VARIANTS,
+  DataTable,
+  useSortToggle,
+  Text,
+  ConfirmDialog,
+  type Column,
+  type MobileDataTablePresentation, IconButton } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
-import { EmptyState, Skeleton, ErrorDisplay } from '@/components/feedback';
-import { VisuallyHidden } from '@/components/a11y';
-import { AIPiiRedactionSharedExports } from '@/components/ai/AIPiiRedactionSharedExports';
+import { AlertBanner, EmptyState, Skeleton, QueryError } from '@/components/feedback';
+import { AIPiiRedactionSharedExports } from '@/components/ai';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useBulkSelection } from '@/hooks/useBulkSelection';
+import { useConfirm } from '@/hooks/useConfirm';
+import { useDataState } from '@/hooks/useDataState';
+import { StaleRefreshWarning } from '@/components/feedback';
 
 import {
   useExportJobs,
   useBulkExportsDelete,
   exportDownloadUrl,
+  type ExportBulkResult,
   type ExportJobSummary,
 } from '@/api/hooks/useExports';
 import { Icons } from '@/lib/icons';
-import { formatDateTime } from '@/lib/dateFormat';
-import { formatBytes } from '@/lib/numberFormat';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { cn } from '@/lib/cn';
+
+import { ExportKpiBand } from '../components/ExportKpiBand';
+import { ExportStatusBreakdown } from '../components/ExportStatusBreakdown';
+import { deriveExportStats, statusBadgeVariant } from '../components/exportStats';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 /**
- * ExportsPage — list of past export jobs with bulk delete.
+ * ExportsPage — full-width command view over past export jobs.
  *
- * Export jobs accumulate quickly (50+ stale rows is common) and the
- * existing system/data-export page only allows deleting one at a time.
- * This page re-uses the same /export/jobs query and offers a bulk-delete
- * action backed by `POST /export/jobs/bulk`.
+ * Export jobs accumulate quickly (50+ stale rows is common) and the legacy
+ * system/data-export page only allows deleting one at a time. This page
+ * surfaces a KPI band + status breakdown derived from `/export/jobs`, the
+ * opt-in Helix PII-redaction advisor, and a multi-select jobs table backed by
+ * `POST /export/jobs/bulk` for bulk deletion.
  */
 export default function ExportsPage() {
+  const { formatBytes } = useNumberFormatting();
+  const { formatDateTime } = useDateFormat();
   const { t } = useTranslation();
   usePageTitle(t('exportsList.title', 'Exports'));
 
-  const { data: jobsRaw, isLoading, error } = useExportJobs();
+  const jobsQuery = useExportJobs();
+  const jobsState = useDataState(jobsQuery);
+  const { data: jobsRaw, refetch } = jobsQuery;
+  const isLoading = !jobsState.hasData && jobsQuery.isLoading;
+  const error = jobsState.fatalError;
+  const unresolvedMessage = !jobsState.hasData && !isLoading && !error
+    ? jobsQuery.fetchStatus === 'paused'
+      ? t('exportsList.source.paused', 'The export-job query is paused; no empty result is inferred.')
+      : t('exportsList.source.unresolved', 'Export-job availability has not resolved yet.')
+    : undefined;
   const jobs: ExportJobSummary[] = useMemo(() => jobsRaw ?? [], [jobsRaw]);
-  const visibleIds = useMemo(() => jobs.map((j) => j.id), [jobs]);
+  const stats = useMemo(() => deriveExportStats(jobs), [jobs]);
+  const { sortKey, sortDir, onSort, sortFn } = useSortToggle();
+  const sortedJobs = useMemo(() => sortFn(jobs, (job, key) => {
+    switch (key) {
+      case 'type': return job.type ?? '';
+      case 'format': return job.format ?? '';
+      case 'status': return job.status ?? '';
+      case 'file_size':
+        return job.file_size != null && Number.isFinite(job.file_size)
+          ? job.file_size : Number.NEGATIVE_INFINITY;
+      case 'created_at': {
+        const timestamp = Date.parse(job.created_at);
+        return Number.isFinite(timestamp) ? timestamp : Number.NEGATIVE_INFINITY;
+      }
+      default: return '';
+    }
+  }), [jobs, sortFn]);
 
-  const sel = useBulkSelection<string>();
+  const [selectedKeys, setSelectedKeys] = useState<(string | number)[]>([]);
+  const [deleteFailures, setDeleteFailures] = useState<ExportBulkResult['failed']>([]);
+  // The backend reports verified-missing jobs as `not_found` (already
+  // deleted); any future code renders through the honest unknown label with
+  // the raw reason retained for diagnostics.
+  const deleteFailureLabel = (reason: string) =>
+    reason === 'not_found'
+      ? t('exportsList.deleteFailure.notFound', 'Already deleted')
+      : t('exportsList.deleteFailure.unknown', 'Unknown failure: {{reason}}', { reason });
   const bulkDelete = useBulkExportsDelete();
+  const { confirm, dialogProps } = useConfirm();
 
-  const masterState = sel.masterState(visibleIds);
+  const onRetry = useCallback(() => {
+    void refetch();
+  }, [refetch]);
 
-  const onMasterToggle = useCallback(() => {
-    sel.toggleAll(visibleIds);
-  }, [sel, visibleIds]);
+  const handleBulkDelete = useCallback(
+    async (ids: (string | number)[]) => {
+      if (ids.length === 0) return;
+      const ok = await confirm({
+        title: t('exportsList.bulk.deleteConfirm.title', 'Delete export jobs?'),
+        message: t(
+          'exportsList.bulk.deleteConfirm.body',
+          'Selected jobs and their downloadable artifacts will be permanently removed.',
+        ),
+        confirmLabel: t('common.delete', 'Delete'),
+        cancelLabel: t('common.cancel', 'Cancel'),
+        variant: 'danger',
+      });
+      if (!ok) return;
+      try {
+        const submitted = new Set(ids.map(String));
+        const result = await bulkDelete.mutateAsync([...submitted]);
+        const failed = result.failed ?? [];
+        setDeleteFailures(failed);
+        const failedIds = new Set(failed.map(({ id }) => id));
+        setSelectedKeys((current) => current.filter((id) =>
+          !submitted.has(String(id)) || failedIds.has(String(id))));
+      } catch {
+        // The mutation's onError handler surfaces a toast; keep the current
+        // selection intact so the user can retry the failed bulk deletion
+        // instead of silently losing their multi-select.
+      }
+    },
+    [confirm, bulkDelete, t],
+  );
 
-  const statusVariant = (s: ExportJobSummary['status']) => {
-    if (s === 'ready') return 'success' as const;
-    if (s === 'failed') return 'danger' as const;
-    if (s === 'processing' || s === 'queued') return 'info' as const;
-    return 'neutral' as const;
-  };
+  const columns = useMemo<Column<ExportJobSummary>[]>(
+    () => [
+      {
+        key: 'type',
+        filterValue: (j) => j.type || null,
+        header: t('exportsList.col.type', 'Type'),
+        sortable: true,
+        visibleOnMobile: true,
+        render: (j) => (
+          <Text weight="medium" color="primary">
+            {j.type || '—'}
+          </Text>
+        ),
+      },
+      {
+        key: 'format',
+        filterValue: (j) => j.format || null,
+        filterValueLabel: (_value, j) => j.format?.toUpperCase() || '—',
+        header: t('exportsList.col.format', 'Format'),
+        sortable: true,
+        render: (j) => (
+          <Text color="secondary">
+            {j.format || '—'}
+          </Text>
+        ),
+      },
+      {
+        key: 'file_size',
+        filterValue: (j) => j.file_size ?? null,
+        filterValueLabel: (_value, j) => j.file_size == null ? '—' : formatBytes(j.file_size),
+        groupStart: true,
+        header: t('exportsList.col.size', 'Size'),
+        align: 'right',
+        sortable: true,
+        render: (j) => (
+          <Text color="secondary" className="tabular-nums">
+            {j.file_size != null ? formatBytes(j.file_size) : '—'}
+          </Text>
+        ),
+      },
+      {
+        key: 'created_at',
+        filterValue: (j) => j.created_at ?? null,
+        filterValueLabel: (_value, j) => formatDateTime(j.created_at),
+        header: t('exportsList.col.created', 'Created'),
+        sortable: true,
+        render: (j) => (
+          <Text color="secondary">{formatDateTime(j.created_at)}</Text>
+        ),
+      },
+      {
+        key: 'status',
+        filterValue: (j) => j.status ?? null,
+        filterValueLabel: (_value, j) => t(`exportsList.status.${j.status}`, j.status),
+        header: t('exportsList.col.status', 'Status'),
+        sortable: true,
+        visibleOnMobile: true,
+        render: (j) => (
+          <Badge variant={statusBadgeVariant(j.status)} dot>
+            {t(`exportsList.status.${j.status}`, j.status)}
+          </Badge>
+        ),
+      },
+      {
+        key: 'actions',
+        header: t('exportsList.col.actions', 'Actions'),
+        align: 'right',
+        visibleOnMobile: true,
+        render: (j) =>
+          j.status === 'ready' ? (
+            <a
+              href={exportDownloadUrl(j.id)}
+              download
+              aria-label={t('exportsList.downloadAria', 'Download export {{id}}', {
+                id: j.id,
+              })}
+              className={cn(BUTTON_BASE, BUTTON_VARIANTS.ghost, 'min-h-11 min-w-11 px-2')}
+            >
+              <Icons.download className="h-4 w-4" aria-hidden="true" />
+              <Text size="sm">{t('exportsList.download', 'Download')}</Text>
+            </a>
+          ) : (
+            <Text color="muted">—</Text>
+          ),
+      },
+    ],
+    [t, formatBytes, formatDateTime],
+  );
+
+  const mobilePresentation = useMemo<MobileDataTablePresentation<ExportJobSummary>>(
+    () => ({
+      roles: { type: 'title', status: 'badge', format: 'meta', file_size: 'meta', created_at: 'meta' },
+      displayValue: (job, key) => {
+        switch (key) {
+          case 'type': return job.type || '—';
+          case 'format': return job.format || '—';
+          case 'file_size': return job.file_size == null ? '—' : formatBytes(job.file_size);
+          case 'created_at': return formatDateTime(job.created_at);
+          case 'status': return t(`exportsList.status.${job.status}`, job.status);
+          default: return null;
+        }
+      },
+      inlineActions: (job) => columns.find((column) => column.key === 'actions')?.render(job),
+    }),
+    [columns, formatBytes, formatDateTime, t],
+  );
+
+  const actions = (
+    <Button
+      variant="ghost"
+      onClick={onRetry}
+      aria-label={t('common.refresh', 'Refresh')}
+      className="min-h-11 min-w-11"
+    >
+      <Icons.refresh className="h-4 w-4" aria-hidden="true" />
+    </Button>
+  );
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('exportsList.title', 'Exports')}
       subtitle={t(
         'exportsList.subtitle',
         'Manage your past export jobs. Select rows to delete in bulk.',
       )}
+      secondaryActions={actions}
+      query={jobsQuery}
     >
-      <FadeIn>
-        <AIPiiRedactionSharedExports />
-        <BulkActionToolbar
-          selectedIds={Array.from(sel.selectedIds)}
-          total={visibleIds.length}
-          onClear={sel.clear}
-          itemNoun={{
-            one: t('exportsList.noun.one', 'export'),
-            other: t('exportsList.noun.other', 'exports'),
-          }}
-          actions={[
-            {
-              id: 'delete',
-              label: t('exportsList.bulk.delete', 'Delete'),
-              variant: 'danger',
-              icon: <Icons.delete className="h-4 w-4" />,
-              confirm: {
-                title: t('exportsList.bulk.deleteConfirm.title', 'Delete export jobs?'),
-                description: t(
-                  'exportsList.bulk.deleteConfirm.body',
-                  'Selected jobs and their downloadable artifacts will be permanently removed.',
-                ),
-                confirmLabel: t('common.delete', 'Delete'),
-              },
-              onClick: async (ids) => {
-                await bulkDelete.mutateAsync(ids.map((i) => String(i)));
-                sel.clear();
-              },
-            },
-          ]}
-        />
+      <div className="space-y-6">
+        <StaleRefreshWarning state={jobsState} />
+        {/* 1 — Loaded-list summary; independent of table filters and selection. */}
+        <FadeIn>
+          <ExportKpiBand stats={stats} isLoading={isLoading} hasData={jobsState.hasData} retained={jobsState.status === 'stale'} sourceState={jobsState} />
+        </FadeIn>
 
-        <GlassPanel className="overflow-hidden">
-          {isLoading ? (
-            <div className="space-y-2 p-4">
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-            </div>
-          ) : error ? (
-            <ErrorDisplay error={error} />
-          ) : jobs.length === 0 ? (
-            <EmptyState /* no-action: stale-list view — exports show up automatically when generated; user has no direct action to take from this empty state */
-              title={t('exportsList.empty.title', 'No exports yet')}
-              message={t(
-                'exportsList.empty.body',
-                'Your future exports will appear here for download or deletion.',
+        {/* 2 — Opt-in Helix PII-redaction advisor. Renders null when AI is off,
+             so it is deliberately NOT wrapped in FadeIn (avoids an empty gap). */}
+        <AIPiiRedactionSharedExports />
+
+        {/* 3 — Detail bento: jobs table (hero, spans 2 cols) + status breakdown. */}
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5">
+          <FadeIn delay={0.1} className="min-w-0 xl:col-span-2">
+            <LayoutCard title={t('exportsList.jobs.title', 'Export jobs')}>
+              {deleteFailures.length > 0 && (
+                <AlertBanner variant="warning" role="status"
+                  title={t('toast.export.bulkDelete.error', 'Failed to delete exports')}>
+                  <ul className="space-y-1">
+                    {deleteFailures.map(({ id, reason }) => (
+                      <li key={id}><Text variant="bodySm" className="break-words">{id}: {deleteFailureLabel(reason)}</Text></li>
+                    ))}
+                  </ul>
+                </AlertBanner>
               )}
+              {isLoading ? (
+                <div className="space-y-2">
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                </div>
+              ) : error ? (
+                <QueryError
+                  error={error}
+                  onRetry={onRetry}
+                  resourceName={t('exportsList.resource', 'Exports')}
+                />
+              ) : unresolvedMessage ? (
+                <Text as="p" variant="bodySm" role="status">{unresolvedMessage}</Text>
+              ) : jobs.length === 0 ? (
+                <EmptyState /* no-action: stale-list view — exports appear automatically once generated; nothing for the user to do here */
+                  icon={<Icons.package className="h-8 w-8" aria-hidden="true" />}
+                  title={t('exportsList.empty.title', 'No exports yet')}
+                  message={t(
+                    'exportsList.empty.body',
+                    'Your future exports will appear here for download or deletion.',
+                  )}
+                />
+              ) : (
+                <DataTable
+                  tableId="exports:jobs"
+                  variant="embedded"
+                  caption={t('exportsList.jobs.title', 'Export jobs')}
+                  columns={columns}
+                  data={sortedJobs}
+                  sortKey={sortKey}
+                  sortDir={sortDir}
+                  onSort={onSort}
+                  enableValueFilters
+                  keyExtractor={(j) => j.id}
+                  mobileColumns={['type', 'status', 'actions']}
+                  mobilePresentation={mobilePresentation}
+                  pagination={{ defaultPageSize: 25, pageSizeOptions: [25, 50, 100] }}
+                  stickyHeader
+                  maxHeight={640}
+                  selectable="multi"
+                  // A11Y: export job ids are UUIDs, which a screen
+                  // reader spells out character by character. Name each
+                  // row by what the user actually recognises.
+                  rowLabel={(j) =>
+                    t('exportsList.rowLabel', '{{type}} export, {{created}}', {
+                      type: j.type || t('exportsList.unknownType', 'Unknown'),
+                      created: formatDateTime(j.created_at),
+                    })
+                  }
+                  selectedKeys={selectedKeys}
+                  onSelectionChange={setSelectedKeys}
+                  bulkActions={(rows) => (
+                    /* confirm-step: handleBulkDelete asks in the shared ConfirmDialog first */
+                    <IconButton icon={<Icons.delete className="h-3.5 w-3.5" aria-hidden="true" />} label={t('exportsList.bulk.delete', 'Delete')} onClick={() => void handleBulkDelete(rows.map((r) => r.id))} busy={bulkDelete.isPending} />
+                  )}
+                />
+              )}
+            </LayoutCard>
+          </FadeIn>
+
+          <FadeIn delay={0.15}>
+            <ExportStatusBreakdown
+              stats={stats}
+              isLoading={isLoading}
+              error={error}
+              onRetry={onRetry}
+              unresolvedMessage={unresolvedMessage ?? undefined}
             />
-          ) : (
-            <table className="w-full text-sm">
-              <thead className="border-b border-[var(--border-subtle)] bg-[var(--surface-2)] text-left text-[var(--text-secondary)]">
-                <tr>
-                  <th className="w-12 px-3 py-3">
-                    <VisuallyHidden as="label" htmlFor="exports-master">
-                      {t('bulk.selectAll', 'Select all')}
-                    </VisuallyHidden>
-                    <input
-                      id="exports-master"
-                      type="checkbox"
-                      checked={masterState === 'all'}
-                      ref={(el) => {
-                        if (el) el.indeterminate = masterState === 'some';
-                      }}
-                      onChange={onMasterToggle}
-                      className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-transparent"
-                      aria-label={t('bulk.selectAll', 'Select all')}
-                    />
-                  </th>
-                  <th className="px-3 py-3">{t('exportsList.col.type', 'Type')}</th>
-                  <th className="px-3 py-3">{t('exportsList.col.format', 'Format')}</th>
-                  <th className="px-3 py-3">{t('exportsList.col.size', 'Size')}</th>
-                  <th className="px-3 py-3">{t('exportsList.col.created', 'Created')}</th>
-                  <th className="px-3 py-3">{t('exportsList.col.status', 'Status')}</th>
-                  <th className="px-3 py-3" />
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.map((j) => {
-                  const checked = sel.isSelected(j.id);
-                  return (
-                    <tr
-                      key={j.id}
-                      className="border-b border-[var(--border-subtle)] hover:bg-[var(--surface-2)]"
-                      data-selected={checked || undefined}
-                    >
-                      <td className="px-3 py-3">
-                        <VisuallyHidden as="label" htmlFor={`export-${j.id}`}>
-                          {t('bulk.selectRow', 'Select row')}
-                        </VisuallyHidden>
-                        <input
-                          id={`export-${j.id}`}
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => sel.toggle(j.id)}
-                          className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-transparent"
-                          aria-label={t('exportsList.selectExport', 'Select export {{id}}', { id: j.id })}
-                        />
-                      </td>
-                      <td className="px-3 py-3 text-[var(--text-primary)]">{j.type}</td>
-                      <td className="px-3 py-3 text-[var(--text-secondary)] uppercase">
-                        {j.format}
-                      </td>
-                      <td className="px-3 py-3 text-[var(--text-secondary)]">
-                        {j.file_size != null ? formatBytes(j.file_size) : '—'}
-                      </td>
-                      <td className="px-3 py-3 text-[var(--text-secondary)]">
-                        {formatDateTime(j.created_at)}
-                      </td>
-                      <td className="px-3 py-3">
-                        <Badge variant={statusVariant(j.status)}>
-                          {t(`exportsList.status.${j.status}`, j.status)}
-                        </Badge>
-                      </td>
-                      <td className="px-3 py-3 text-right">
-                        {j.status === 'ready' ? (
-                          <a
-                            href={exportDownloadUrl(j.id)}
-                            className="text-cyan-300 underline-offset-2 hover:underline"
-                            download
-                          >
-                            {t('exportsList.download', 'Download')}
-                          </a>
-                        ) : null}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </GlassPanel>
-      </FadeIn>
-    </PageContainer>
+          </FadeIn>
+        </section>
+      </div>
+
+      {dialogProps && <ConfirmDialog {...dialogProps} />}
+    </PageLayout>
   );
 }

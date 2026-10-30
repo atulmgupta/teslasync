@@ -27,6 +27,16 @@ export interface SignalStat {
   count: number;
 }
 
+export interface LiveSignalEntry extends SignalEntry {
+  /** Display/event time, never a verified per-field observation time. */
+  timestampProvenance: 'frame' | 'received';
+  /** Unmodified frame time; absent when the producer supplied none. */
+  frameTimestamp: string | null;
+  receivedAt: string;
+  /** vehicle_update carries no verified per-field observation timestamps. */
+  observationTimestamp: null;
+}
+
 export interface UseLiveSignalStreamOptions {
   /** Master switch — disables both subscription and buffer accumulation when false. */
   enabled: boolean;
@@ -49,7 +59,7 @@ export interface UseLiveSignalStreamResult {
   chartPointCount: number;
 
   // ── Tail slice ────────────────────────────────────────────────
-  tailEntries: SignalEntry[];
+  tailEntries: LiveSignalEntry[];
   /** Signals/sec averaged over the last second. */
   tailRate: number;
 
@@ -68,6 +78,20 @@ function detectType(value: unknown): 'number' | 'string' | 'boolean' {
   return 'string';
 }
 
+/**
+ * Running per-signal aggregate for the chart stats slice. Stored instead of a
+ * raw number[] so a long live session (2 Hz for hours) stays O(1) in memory
+ * and never risks the `Math.min(...values)` spread blowing the call-stack once
+ * the buffer grows past the JS argument limit. Values are identical to the
+ * previous array-backed min/max/avg/count.
+ */
+interface ChartAgg {
+  min: number;
+  max: number;
+  sum: number;
+  count: number;
+}
+
 export function useLiveSignalStream({
   enabled,
   vehicleId,
@@ -78,13 +102,13 @@ export function useLiveSignalStream({
   const [chartData, setChartData] = useState<Record<string, unknown>[]>([]);
   const [chartStats, setChartStats] = useState<SignalStat[]>([]);
   const chartBufferRef = useRef<Record<string, unknown>[]>([]);
-  const chartAccRef = useRef<Map<string, number[]>>(new Map());
+  const chartAccRef = useRef<Map<string, ChartAgg>>(new Map());
   const lastFlushRef = useRef(0);
   const chartPointCountRef = useRef(0);
   const [chartPointCount, setChartPointCount] = useState(0);
 
   // ── Tail buffers ─────────────────────────────────────────────
-  const [tailEntries, setTailEntries] = useState<SignalEntry[]>([]);
+  const [tailEntries, setTailEntries] = useState<LiveSignalEntry[]>([]);
   const [tailPaused, setTailPaused] = useState(false);
   const [tailRate, setTailRate] = useState(0);
   const tailIdRef = useRef(0);
@@ -144,6 +168,10 @@ export function useLiveSignalStream({
   // ── SSE handler — drives both chart and tail off one subscription ──
   const handleVehicleUpdate = useCallback((raw: unknown) => {
     if (!enabledRef.current) return;
+    // A malformed SSE frame (JSON null, a bare string/number, etc.) must
+    // never throw inside this shared handler — that would bubble through
+    // sseManager and tear down the single subscription both slices ride on.
+    if (raw === null || typeof raw !== 'object') return;
     const data = raw as {
       signals?: Record<string, unknown>;
       cold?: unknown;
@@ -161,12 +189,21 @@ export function useLiveSignalStream({
     }
 
     const now = Date.now();
-    const ts = data.timestamp ?? new Date().toISOString();
+    const receivedAt = new Date(now).toISOString();
+    const frameTimestamp = typeof data.timestamp === 'string' ? data.timestamp : null;
+    const ts = frameTimestamp ?? receivedAt;
+    const timing = {
+      timestamp: ts,
+      timestampProvenance: frameTimestamp === null ? 'received' as const : 'frame' as const,
+      frameTimestamp,
+      receivedAt,
+      observationTimestamp: null,
+    };
 
     // ── (a) Chart slice — selected signals only, throttled flush ──
     const sigs = chartSignalsRef.current;
     if (sigs.length > 0 && data.signals) {
-      const point: Record<string, unknown> = { timestamp: ts };
+      const point: Record<string, unknown> = { ...timing };
       let hasValue = false;
       for (const sig of sigs) {
         const val = data.signals[sig];
@@ -179,9 +216,15 @@ export function useLiveSignalStream({
           if (!Number.isNaN(num)) {
             point[sig] = num;
             hasValue = true;
-            const arr = chartAccRef.current.get(sig) ?? [];
-            arr.push(num);
-            chartAccRef.current.set(sig, arr);
+            const agg = chartAccRef.current.get(sig);
+            if (agg) {
+              if (num < agg.min) agg.min = num;
+              if (num > agg.max) agg.max = num;
+              agg.sum += num;
+              agg.count += 1;
+            } else {
+              chartAccRef.current.set(sig, { min: num, max: num, sum: num, count: 1 });
+            }
           }
         }
       }
@@ -200,14 +243,14 @@ export function useLiveSignalStream({
           setChartData([...chartBufferRef.current]);
           setChartPointCount(chartPointCountRef.current);
           const stats: SignalStat[] = [];
-          for (const [signal, values] of chartAccRef.current) {
-            if (values.length === 0) continue;
+          for (const [signal, agg] of chartAccRef.current) {
+            if (agg.count === 0) continue;
             stats.push({
               signal,
-              min: Math.min(...values),
-              max: Math.max(...values),
-              avg: values.reduce((a, b) => a + b, 0) / values.length,
-              count: values.length,
+              min: agg.min,
+              max: agg.max,
+              avg: agg.sum / agg.count,
+              count: agg.count,
             });
           }
           setChartStats(stats);
@@ -219,14 +262,14 @@ export function useLiveSignalStream({
     if (tailMaxRef.current === 0) return;
     if (tailPausedRef.current) return;
 
-    const newEntries: SignalEntry[] = [];
+    const newEntries: LiveSignalEntry[] = [];
     const cold = data?.cold;
     if (Array.isArray(cold)) {
       for (const item of cold) {
         if (item && typeof item === 'object' && 'name' in item && 'value' in item) {
           const { name, value } = item as { name: string; value: unknown };
           tailIdRef.current += 1;
-          newEntries.push({ id: tailIdRef.current, timestamp: ts, name, value: String(value), type: detectType(value) });
+          newEntries.push({ id: tailIdRef.current, ...timing, name, value: String(value), type: detectType(value) });
         }
       }
     }
@@ -236,7 +279,7 @@ export function useLiveSignalStream({
         if (columns && typeof columns === 'object') {
           for (const [colName, colValue] of Object.entries(columns as Record<string, unknown>)) {
             tailIdRef.current += 1;
-            newEntries.push({ id: tailIdRef.current, timestamp: ts, name: colName, value: String(colValue), type: detectType(colValue) });
+            newEntries.push({ id: tailIdRef.current, ...timing, name: colName, value: String(colValue), type: detectType(colValue) });
           }
         }
       }
@@ -248,7 +291,7 @@ export function useLiveSignalStream({
           if (name === 'timestamp' || name === 'vehicle_id' || name === 'ts') continue;
           if (typeof value === 'object' && value !== null) continue;
           tailIdRef.current += 1;
-          newEntries.push({ id: tailIdRef.current, timestamp: ts, name, value: String(value), type: detectType(value) });
+          newEntries.push({ id: tailIdRef.current, ...timing, name, value: String(value), type: detectType(value) });
         }
       }
     }

@@ -1,0 +1,114 @@
+{
+  "replay": {
+    "elevation": {
+      "title": "Elevation profile",
+      "noData": "No elevation data available",
+      "label": "Elevation",
+      "aria": "Elevation profile chart — no data available yet",
+      "gainLoss": "↑ {{gain}}m  ↓ {{loss}}m"
+    },
+    "controls": {
+      "reset": "Reset",
+      "restart": "Restart",
+      "pause": "Pause",
+      "play": "Play",
+      "stop": "Stop",
+      "speed": "Playback speed",
+      "progress": "Playback progress"
+    },
+    "overview": {
+      "label": "Event overview",
+      "clusterCount": "{{count}} events",
+      "clusterCount_one": "{{count}} event",
+      "clusterCount_other": "{{count}} events",
+      "positionUnavailable": "Position unavailable"
+    },
+    "shortcuts": {
+      "title": "Trip replay shortcuts",
+      "seekBack": "⏪ −{{n}}s",
+      "seekForward": "⏩ +{{n}}s",
+      "help": "Show keyboard shortcuts",
+      "play": "Play",
+      "pause": "Pause",
+      "playPause": "Play / Pause",
+      "skip5": "Skip ±5s (shift = ±30s)",
+      "skip10": "Skip ±10s",
+      "frame": "Previous / next frame",
+      "startEnd": "Jump to start / end",
+      "percent": "Jump to N×10%",
+      "speed": "Speed up / slow down",
+      "speedUp": "Faster",
+      "speedDown": "Slower",
+      "start": "⏮ start",
+      "end": "⏭ end",
+      "prevFrame": "⏮ frame",
+      "nextFrame": "⏭ frame"
+    },
+    "markers": {
+      "atPercent": "at {{pct}}%",
+      "start": "Start",
+      "stop": "End",
+      "chargeStart": "Charge start",
+      "chargeStop": "Charge stop",
+      "fastSegment": "Fast segment",
+      "regenPeak": "Regen peak",
+      "lowSoc": "Low battery",
+      "startCount_one": "Start",
+      "startCount_other": "{{value}} starts",
+      "stopCount_one": "End",
+      "stopCount_other": "{{value}} ends",
+      "chargeStartCount_one": "Charge start",
+      "chargeStartCount_other": "{{value}} charge starts",
+      "chargeStopCount_one": "Charge stop",
+      "chargeStopCount_other": "{{value}} charge stops",
+      "fastSegmentCount_one": "Fast segment",
+      "fastSegmentCount_other": "{{value}} fast segments",
+      "regenPeakCount_one": "Regen peak",
+      "regenPeakCount_other": "{{value}} regen peaks",
+      "lowSocCount_one": "Low battery",
+      "lowSocCount_other": "{{value}} low battery points"
+    },
+    "title": "Trip replay",
+    "drive": "Drive",
+    "backToDrive": "Back to drive",
+    "noGps": "No GPS data available for this drive. Trip replay requires valid position coordinates from Fleet Telemetry.",
+    "map": {
+      "noPositions": "No position data available for this drive",
+      "section": "Route map and live position",
+      "ariaLabel": "Trip route map",
+      "stationaryRouteTitle": "Route can't be plotted",
+      "stationaryRouteBody": "Only one GPS coordinate was recorded for this drive, so the route can't be drawn. The trip statistics, speed, and elevation timeline above the scrubber are unaffected."
+    },
+    "currentStats": "Current position stats",
+    "sources": "Sources",
+    "stat": {
+      "speed": "Speed",
+      "power": "Power",
+      "battery": "Battery",
+      "elevation": "Elevation",
+      "range": "Range",
+      "temp": "Temperature"
+    },
+    "timeline": {
+      "title": "Speed & power timeline",
+      "subtitle": "Click to seek replay position",
+      "speed": "Speed",
+      "power": "Power",
+      "noData": "No telemetry data available",
+      "aria": "Trip replay speed and power timeline area chart",
+      "section": "Trip elevation and speed timelines"
+    },
+    "summary": {
+      "title": "Drive summary",
+      "distance": "Distance",
+      "duration": "Duration",
+      "efficiency": "Efficiency",
+      "elevGain": "Elevation gain",
+      "elevLoss": "Elevation loss",
+      "maxSpeed": "Max speed",
+      "avgSpeed": "Avg speed",
+      "battery": "Battery"
+    },
+    "refresh": "Refresh replay data"
+  }
+}

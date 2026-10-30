@@ -19,7 +19,6 @@ package ainldash
 
 import (
 	"bytes"
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,25 +26,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"context"
 	"github.com/ev-dev-labs/teslasync/internal/ai/guard"
 	"github.com/ev-dev-labs/teslasync/internal/ai/tools/nlq"
+	"github.com/ev-dev-labs/teslasync/internal/api/apitest"
 )
-
-type stubGuardSettings struct {
-	mode string
-	on   map[string]bool
-}
-
-func (s *stubGuardSettings) AIMode(_ context.Context) (string, error) {
-	if s.mode == "" {
-		return "off", nil
-	}
-	return s.mode, nil
-}
-
-func (s *stubGuardSettings) AIFeatureEnabled(_ context.Context, id string) (bool, error) {
-	return s.on[id], nil
-}
 
 // TestNLDashboardComposerAIOffManualComposerWorks is the
 // load-bearing off-mode contract proof. It
@@ -70,10 +55,7 @@ func TestNLDashboardComposerAIOffManualComposerWorks(t *testing.T) {
 	t.Parallel()
 
 	// --- off-mode AI route -----------------------------------------
-	guardSettings := &stubGuardSettings{
-		mode: "off",
-		on:   map[string]bool{"nl-dashboard-composer": true}, // toggle on; mode trumps it
-	}
+	guardSettings := apitest.NewGuardSettings("off", map[string]bool{"nl-dashboard-composer": true})
 	g := guard.New(guardSettings)
 
 	router := chi.NewRouter()
@@ -84,6 +66,9 @@ func TestNLDashboardComposerAIOffManualComposerWorks(t *testing.T) {
 		r.Route("/ai", func(r chi.Router) {
 			r.Post("/power/dashboard/draft", g.Wrap("nl-dashboard-composer", func(w http.ResponseWriter, _ *http.Request) {
 				http.Error(w, "GUARD_BYPASSED — handler should not have been called in off mode", http.StatusInternalServerError)
+			}))
+			r.Post("/dashboard/widgets/draft", g.Wrap("nl-dashboard-composer", func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "GUARD_BYPASSED", http.StatusInternalServerError)
 			}))
 		})
 
@@ -110,6 +95,12 @@ func TestNLDashboardComposerAIOffManualComposerWorks(t *testing.T) {
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("AI route status = %d, want 404 in off mode (body=%q)", rec.Code, rec.Body.String())
+	}
+	recWidgets := httptest.NewRecorder()
+	reqWidgets := httptest.NewRequest(http.MethodPost, "/api/v1/ai/dashboard/widgets/draft", bytes.NewReader(body))
+	router.ServeHTTP(recWidgets, reqWidgets)
+	if recWidgets.Code != http.StatusNotFound || strings.Contains(recWidgets.Body.String(), "GUARD_BYPASSED") {
+		t.Fatalf("widget draft off-mode status = %d, body=%q", recWidgets.Code, recWidgets.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "GUARD_BYPASSED") {
 		t.Fatalf("AI route guard was bypassed in off mode: body=%q", rec.Body.String())

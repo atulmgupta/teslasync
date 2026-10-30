@@ -1,16 +1,24 @@
 /**
  * Feature Flags Page — operator surface for the typed feature-flag
- * registry mounted under `/api/v1/system/flags*`.
+ * registry mounted under the `system/flags*` API.
  *
- * The page surfaces two concerns side-by-side:
+ * Full-width modern-ui bento: a summary KPI band up top, then the live
+ * registry (hero) beside a value-type composition breakdown, and finally
+ * the recent change-audit log as a full-width detail band:
  *
- *   1. The CURRENT set of flags (FlagsTable) with inline Edit + Delete
- *      actions per row. The "Add flag" CTA in the page header opens the
- *      same drawer with `initial=null`.
+ *   1. FeatureFlagsOperationalBrief — typed total / boolean / structured /
+ *      change / delete / contributor counts with independent feed context.
+ *   2. FlagsTable — the CURRENT set of flags with inline Edit + Delete
+ *      per row. The "Add flag" CTA in the page header opens the same
+ *      drawer with `initial=null`.
+ *   3. FlagCompositionPanel — proportional breakdown of stored value
+ *      types, sitting beside the registry on wide screens.
+ *   4. ChangesPanel — the recent change-audit log. When an operator
+ *      saves or deletes a flag, every feed re-renders via shared query
+ *      invalidation in the mutation hooks.
  *
- *   2. The recent change-audit log (ChangesPanel). When an operator
- *      saves or deletes a flag, both feeds re-render via shared
- *      query invalidation in the mutation hooks.
+ * Each section owns its loading / empty / error state; nothing is gated
+ * behind a single page-level guard.
  *
  * Both Edit/Create and Delete are sudo-gated by the server's RequireSudo
  * middleware — the shared `request()` client transparently re-opens the
@@ -19,15 +27,15 @@
  */
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { History, Flag, Plus } from 'lucide-react';
+import { Flag, History, Layers, Plus } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { Button, GlassPanel, Input, Modal } from '@/components/ui';
-import { PanelTitle, Text } from '@/components/ui/Typography';
+import { PageLayout, LayoutCard } from '@/components/layout';
+import { Button, Icon, Input, Modal, Text } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
-import { SectionErrorBoundary } from '@/components/feedback';
+import { QueryError, SectionErrorBoundary } from '@/components/feedback';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import {
+  assertFeatureFlagDeleteResult,
   useDeleteFlag,
   useFlagChanges,
   useFlags,
@@ -37,16 +45,20 @@ import type {
   FeatureFlagEntry,
   FeatureFlagValue,
 } from '@/types/admin-diagnostics';
+import { deriveDataState } from '@/api/dataState';
+import { typography } from '@/lib/tokens';
+import { FeatureFlagsOperationalBrief } from '../components/statstrip-coverage-flags-secrets/FeatureFlagsOperationalBrief';
 
 import {
   ChangesPanel,
+  FlagCompositionPanel,
   FlagEditDrawer,
   FlagsTable,
 } from '../components/feature-flags';
 
 export default function FeatureFlagsPage() {
   const { t } = useTranslation();
-  usePageTitle(t('admin.flags.pageTitle', 'Feature Flags'));
+  usePageTitle(t('admin.flags.pageTitle', 'Feature flags'));
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<FeatureFlagEntry | null>(null);
@@ -57,6 +69,11 @@ export default function FeatureFlagsPage() {
   const changes = useFlagChanges(null, 50);
   const setFlag = useSetFlag();
   const deleteFlag = useDeleteFlag();
+  const flagsState = deriveDataState(flags);
+  const changesState = deriveDataState(changes);
+
+  const flagRows = flags.data?.flags ?? [];
+  const changeRows = changes.data?.rows ?? [];
 
   const handleEdit = (row: FeatureFlagEntry) => {
     setEditing(row);
@@ -91,10 +108,11 @@ export default function FeatureFlagsPage() {
   const handleConfirmDelete = async () => {
     if (!pendingDelete || deleteReason.trim().length === 0) return;
     try {
-      await deleteFlag.mutateAsync({
+      const result = await deleteFlag.mutateAsync({
         key: pendingDelete.key,
-        reason: deleteReason.trim(),
+        reason: deleteReason,
       });
+      assertFeatureFlagDeleteResult(result, pendingDelete.key);
       setPendingDelete(null);
       setDeleteReason('');
     } catch {
@@ -103,57 +121,88 @@ export default function FeatureFlagsPage() {
   };
 
   return (
-    <PageContainer
-      title={t('admin.flags.pageTitle', 'Feature Flags')}
+    <PageLayout
+      title={t('admin.flags.pageTitle', 'Feature flags')}
       subtitle={t(
         'admin.flags.subtitle',
         'Typed feature-flag registry — all changes are sudo-gated and logged.',
       )}
-      actions={
+      primaryAction={
         <Button
           variant="primary"
-          icon={<Plus className="h-4 w-4" />}
+          icon={<Icon icon={Plus} />}
           onClick={handleCreate}
+          wrapLabel
         >
           {t('admin.flags.actions.add', 'Add flag')}
         </Button>
       }
-      query={flags}
+      query={[flags, changes]}
+      dataSources={[
+        { id: 'flag-registry', label: t('admin.flags.panels.registry', 'Registry'), query: flags },
+        { id: 'flag-changes', label: t('admin.flags.panels.changes', 'Recent changes'), query: changes },
+      ]}
     >
+      {/* 1 — Summary KPI band: full-width responsive metric grid */}
       <FadeIn>
-        <div className="space-y-6">
+        <FeatureFlagsOperationalBrief flags={flags} changes={changes} />
+      </FadeIn>
+
+      {/* 2 — Registry (hero) beside the value-type composition breakdown */}
+      <FadeIn delay={0.1}>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
           <SectionErrorBoundary name="flags-table">
-            <GlassPanel className="p-6">
-              <div className="mb-4 flex items-center gap-2">
-                <Flag className="h-5 w-5 text-[var(--text-muted)]" />
-                <PanelTitle>
-                  {t('admin.flags.panels.registry', 'Registry')}
-                </PanelTitle>
-              </div>
-              <FlagsTable
-                rows={flags.data?.flags ?? []}
-                loading={flags.isLoading}
-                onEdit={handleEdit}
-                onAskDelete={handleAskDelete}
-              />
-            </GlassPanel>
+            <div className="min-w-0 xl:col-span-2">
+            <LayoutCard title={t('admin.flags.panels.registry', 'Registry')}
+              actions={<Icon icon={Flag} className={typography.color.muted} />}>
+              {flagsState.fatalError ? (
+                <QueryError
+                  error={flagsState.fatalError}
+                  onRetry={() => flags.refetch()}
+                  resourceName={t('admin.flags.stats.resource', 'Feature flags')}
+                />
+              ) : (
+                <FlagsTable
+                  rows={flagRows}
+                  loading={flagsState.status === 'initial'}
+                  onEdit={handleEdit}
+                  onAskDelete={handleAskDelete}
+                />
+              )}
+            </LayoutCard>
+            </div>
           </SectionErrorBoundary>
 
-          <SectionErrorBoundary name="flags-changes">
-            <GlassPanel className="p-6">
-              <div className="mb-4 flex items-center gap-2">
-                <History className="h-5 w-5 text-[var(--text-muted)]" />
-                <PanelTitle>
-                  {t('admin.flags.panels.changes', 'Recent changes')}
-                </PanelTitle>
-              </div>
-              <ChangesPanel
-                rows={changes.data?.rows ?? []}
-                loading={changes.isLoading}
+          <SectionErrorBoundary name="flags-composition">
+            <LayoutCard title={t('admin.flags.panels.composition', 'Value composition')}
+              actions={<Icon icon={Layers} className={typography.color.muted} />}>
+              <FlagCompositionPanel
+                flags={flagRows}
+                loading={flagsState.status === 'initial'}
+                error={flagsState.fatalError}
+                onRetry={() => flags.refetch()}
               />
-            </GlassPanel>
+            </LayoutCard>
           </SectionErrorBoundary>
-        </div>
+        </section>
+      </FadeIn>
+
+      {/* 3 — Recent change-audit log: full-width detail band */}
+      <FadeIn delay={0.2}>
+        <SectionErrorBoundary name="flags-changes">
+          <LayoutCard title={t('admin.flags.panels.changes', 'Recent changes')}
+            actions={<Icon icon={History} className={typography.color.muted} />}>
+            {changesState.fatalError ? (
+              <QueryError
+                error={changesState.fatalError}
+                onRetry={() => changes.refetch()}
+                resourceName={t('admin.flags.stats.resource', 'Feature flags')}
+              />
+            ) : (
+              <ChangesPanel rows={changeRows} loading={changesState.status === 'initial'} />
+            )}
+          </LayoutCard>
+        </SectionErrorBoundary>
       </FadeIn>
 
       <FlagEditDrawer
@@ -161,6 +210,7 @@ export default function FeatureFlagsPage() {
         initial={editing}
         saving={setFlag.isPending}
         onClose={() => {
+          if (setFlag.isPending) return;
           setEditorOpen(false);
           setEditing(null);
         }}
@@ -195,7 +245,7 @@ export default function FeatureFlagsPage() {
               'Why this delete? (logged in audit)',
             )}
           />
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button
               variant="secondary"
               onClick={() => {
@@ -203,6 +253,7 @@ export default function FeatureFlagsPage() {
                 setDeleteReason('');
               }}
               disabled={deleteFlag.isPending}
+              wrapLabel
             >
               {t('common.cancel', 'Cancel')}
             </Button>
@@ -211,12 +262,13 @@ export default function FeatureFlagsPage() {
               loading={deleteFlag.isPending}
               disabled={deleteReason.trim().length === 0 || deleteFlag.isPending}
               onClick={handleConfirmDelete}
+              wrapLabel
             >
               {t('admin.flags.delete.confirm', 'Delete flag')}
             </Button>
           </div>
         </div>
       </Modal>
-    </PageContainer>
+    </PageLayout>
   );
 }

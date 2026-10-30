@@ -7,6 +7,10 @@ a new Service Level Objective (SLO). The catalog is the single source of
 truth — Prometheus recording rules, burn-rate alerts, and Grafana
 dashboards are all generated from `slo/catalog.yaml`.
 
+The API Docker image also includes this catalog at `/slo/catalog.yaml` for
+the runtime SLO board. Rebuild the API image after changing the catalog;
+generating Prometheus rules alone does not update an already-running image.
+
 ## When to add an SLO
 
 Add an SLO when:
@@ -50,8 +54,13 @@ documented at the top of the file:
     objective: 99.5                        # percentage; 0 < x < 100
     window: 30d                            # m / h / d / w
     owner: platform                        # team name (snake_case)
+    fast_burn_severity: ticket             # optional; defaults to page
     tags: [http, red]                      # inline array; lowercase
 ```
+
+Use `fast_burn_severity: ticket` only for non-urgent planning signals where a
+fast burn needs operator attention but must not page on-call, such as an
+intentionally enforced spend ceiling.
 
 ### 2. Validate
 
@@ -69,9 +78,9 @@ This runs the strict-YAML parser + schema check. Common failures:
 ### 3. Run all codegens
 
 ```powershell
-go run ./cmd/slogen generate recording  -in slo/catalog.yaml -out helm/teslasync/files/prometheus/recording-rules.yaml
-go run ./cmd/slogen generate alerts     -in slo/catalog.yaml -out helm/teslasync/files/prometheus/alerting-rules.yaml
-go run ./cmd/slogen generate dashboards -in slo/catalog.yaml -out helm/teslasync/files/grafana/dashboards/
+go run ./cmd/slogen generate recording  -catalog slo/catalog.yaml -out helm/teslasync/files/prometheus/recording-rules.yaml
+go run ./cmd/slogen generate alerts     -catalog slo/catalog.yaml -out helm/teslasync/files/prometheus/alerting-rules.yaml
+go run ./cmd/slogen generate dashboards -catalog slo/catalog.yaml -out-dir helm/teslasync/files/grafana/dashboards/
 ```
 
 Each command writes idempotently — re-runs are byte-stable so the diff
@@ -178,9 +187,9 @@ go run ./cmd/slogen validate slo/catalog.yaml
 ### Step 3 — generate
 
 ```powershell
-go run ./cmd/slogen generate recording  -in slo/catalog.yaml -out helm/teslasync/files/prometheus/recording-rules.yaml
-go run ./cmd/slogen generate alerts     -in slo/catalog.yaml -out helm/teslasync/files/prometheus/alerting-rules.yaml
-go run ./cmd/slogen generate dashboards -in slo/catalog.yaml -out helm/teslasync/files/grafana/dashboards/
+go run ./cmd/slogen generate recording  -catalog slo/catalog.yaml -out helm/teslasync/files/prometheus/recording-rules.yaml
+go run ./cmd/slogen generate alerts     -catalog slo/catalog.yaml -out helm/teslasync/files/prometheus/alerting-rules.yaml
+go run ./cmd/slogen generate dashboards -catalog slo/catalog.yaml -out-dir helm/teslasync/files/grafana/dashboards/
 ```
 
 Diff inspection confirms:

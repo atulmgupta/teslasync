@@ -5,15 +5,16 @@
  * the day's status + (optional) summary in a Popover. Caption shows
  * overall uptime % across the window.
  *
- * Some callers pass synthesized data (today = current status, prior days
- * = healthy by default) until day-by-day health history is available.
+ * Only pass observed day-level health. Missing historical observations
+ * must not be represented as healthy days.
  */
 
 import { useMemo } from 'react'
-import { GlassPanel, Tooltip } from '@/components/ui'
+import { GlassPanel, Tooltip, Text } from '@/components/ui'
 import { cn } from '@/lib/cn'
-import { fmtPercent } from '@/lib/numberFormat'
+
 import type { HeroStatus } from './StatusHero'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 export interface UptimeDay {
   /** ISO date (yyyy-mm-dd). */
@@ -56,6 +57,7 @@ export function UptimeHeatmap({
   className,
   id,
 }: UptimeHeatmapProps) {
+  const { fmtPercent } = useNumberFormatting();
   const uptimePct = useMemo(() => {
     if (days.length === 0) return null
     const healthy = days.filter((d) => d.status === 'healthy' || d.status === 'maintenance').length
@@ -67,16 +69,16 @@ export function UptimeHeatmap({
   return (
     <GlassPanel id={id} className={cn('p-4', className)}>
       <div className="flex items-baseline justify-between gap-2 mb-3">
-        <h3 className="text-sm font-semibold text-[var(--text-primary)]">{heading}</h3>
+        <Text as="h3" size="sm" weight="semibold" color="primary">{heading}</Text>
         {uptimePct != null && (
-          <span className={cn(
-            'text-xs font-medium tabular-nums',
+          <Text as="span" size="xs" weight="medium" className={cn(
+            'tabular-nums',
             uptimePct >= 99 ? 'text-green-400'
             : uptimePct >= 95 ? 'text-amber-400'
             : 'text-red-400',
           )}>
-            {fmtPercent(uptimePct, 2)} uptime
-          </span>
+            {fmtPercent(uptimePct)} uptime
+          </Text>
         )}
       </div>
 
@@ -91,12 +93,12 @@ export function UptimeHeatmap({
               multiline
               content={
                 <div className="space-y-1">
-                  <div className="text-xs font-semibold">{day.date}</div>
-                  <div className="text-xs">{STATUS_LABEL[day.status]}</div>
+                  <Text as="div" size="xs" weight="semibold">{day.date}</Text>
+                  <Text as="div" size="xs">{STATUS_LABEL[day.status]}</Text>
                   {day.summary && (
-                    <div className="text-xs pt-1 border-t border-white/[0.06]">
+                    <Text as="div" size="xs" className="pt-1 border-t border-white/[0.06]">
                       {day.summary}
-                    </div>
+                    </Text>
                   )}
                 </div>
               }
@@ -116,7 +118,7 @@ export function UptimeHeatmap({
       </div>
 
       {footnote && (
-        <div className="mt-3 text-xs text-[var(--text-muted)]">{footnote}</div>
+        <Text as="div" variant="caption" className="mt-3">{footnote}</Text>
       )}
     </GlassPanel>
   )

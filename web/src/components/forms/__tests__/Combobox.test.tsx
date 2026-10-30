@@ -21,6 +21,7 @@ import {
   vi,
 } from 'vitest';
 import { useState } from 'react';
+import userEvent from '@testing-library/user-event';
 import '@/i18n';
 import { Combobox } from '../Combobox';
 
@@ -46,6 +47,7 @@ interface HarnessProps {
   onChange?: (v: Item | null) => void;
   disabled?: boolean;
   loading?: boolean;
+  selectOnly?: boolean;
   inputValue?: string;
   onInputChange?: (text: string) => void;
 }
@@ -59,6 +61,7 @@ function Harness({
   onChange,
   disabled,
   loading,
+  selectOnly,
   inputValue,
   onInputChange,
 }: HarnessProps) {
@@ -79,6 +82,7 @@ function Harness({
       onFreeTextCommit={onFreeTextCommit}
       disabled={disabled}
       loading={loading}
+      selectOnly={selectOnly}
       inputValue={inputValue}
       onInputChange={onInputChange}
     />
@@ -100,6 +104,42 @@ describe('Combobox', () => {
     expect(input).toHaveAttribute('aria-expanded', 'false');
     expect(input).toHaveAttribute('aria-autocomplete', 'list');
     expect(input).toHaveAttribute('aria-haspopup', 'listbox');
+  });
+
+  it('uses the semantic chevron focus color without changing the native toggle or selection', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn<(value: Item | null) => void>();
+    render(<Harness initial={ITEMS[1]} onChange={onChange} selectOnly />);
+    const input = screen.getByRole('combobox', { name: /fruit/i });
+    const chevron = screen.getByRole('button', { name: /show options/i });
+    expect(chevron.tagName).toBe('BUTTON');
+    expect(chevron).toHaveAttribute('type', 'button');
+    expect(chevron).toHaveAttribute('tabindex', '-1');
+    expect(chevron).toHaveClass(
+      'focus:outline-none',
+      'focus:ring-2',
+      'focus:ring-[var(--focus-ring)]',
+    );
+    expect(chevron).not.toHaveClass('focus:ring-blue-500');
+    expect(chevron.className).not.toMatch(/focus-visible:|ring-inset|ring-offset-/);
+
+    await user.click(chevron);
+    expect(input).toHaveFocus();
+    expect(input).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('listbox', { name: /fruit/i })).toBeInTheDocument();
+    expect(input).toHaveValue('Banana');
+    await user.click(screen.getByRole('button', { name: /hide options/i }));
+    expect(input).toHaveFocus();
+    expect(input).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(input).toHaveValue('Banana');
+    expect(onChange).not.toHaveBeenCalled();
+
+    await user.click(chevron);
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(ITEMS[2]);
+    expect(input).toHaveValue('Cherry');
+    expect(input).toHaveFocus();
   });
 
   it('opens the listbox on focus and exposes role=option rows', () => {
@@ -358,5 +398,73 @@ describe('Combobox', () => {
       name: 'Banana',
     });
     expect(selected).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('Combobox — custom renderOption', () => {
+  /**
+   * Regression: the option `<li>` used to carry an unconditional
+   * `truncate` (⇒ `white-space: nowrap`) class. `nowrap` is inherited by
+   * any descendant that doesn't reset it, which silently defeated a
+   * custom `renderOption`'s own multi-line `line-clamp-2` treatment (the
+   * shape AddressInput uses for geocoded results) — the clamp needs
+   * `white-space: normal` to have more than one line to wrap onto.
+   */
+  it('does not force nowrap/truncate onto a custom renderOption — line-clamp keeps working', () => {
+    render(
+      <Combobox<Item>
+        label="Fruit"
+        value={null}
+        onChange={() => {}}
+        options={ITEMS}
+        getOptionLabel={(o) => o.name}
+        getOptionKey={(o) => o.id}
+        renderOption={(o) => (
+          <span data-testid={`custom-${o.id}`} className="line-clamp-2">
+            {o.name}
+          </span>
+        )}
+      />,
+    );
+    const input = screen.getByRole('combobox', { name: /fruit/i });
+    fireEvent.focus(input);
+    const option = screen.getByRole('option', { name: 'Apple' });
+    // The custom content rendered instead of the plain label.
+    expect(screen.getByTestId('custom-1')).toHaveClass('line-clamp-2');
+    // The `<li>` itself must not carry `truncate` (nowrap) — that class
+    // would inherit into the custom span and collapse `line-clamp-2` to
+    // a single line.
+    expect(option.className).not.toMatch(/\btruncate\b/);
+  });
+
+  it('still exposes the full label as a title on custom-rendered options', () => {
+    render(
+      <Combobox<Item>
+        label="Fruit"
+        value={null}
+        onChange={() => {}}
+        options={ITEMS}
+        getOptionLabel={(o) => o.name}
+        getOptionKey={(o) => o.id}
+        renderOption={(o) => <span>{o.name.toUpperCase()}</span>}
+      />,
+    );
+    const input = screen.getByRole('combobox', { name: /fruit/i });
+    fireEvent.focus(input);
+    // The accessible name now reflects the custom (uppercased) content, so
+    // query by that instead of the original-case label.
+    const option = screen.getByRole('option', { name: 'ELDERBERRY' });
+    // `title` is inert markup — it's safe to surface the full original
+    // label even though the visible text is custom-rendered (uppercased).
+    expect(option).toHaveAttribute('title', 'Elderberry');
+  });
+
+  it('the default (non-custom) label branch keeps its truncate + title contract', () => {
+    render(<Harness />);
+    const input = screen.getByRole('combobox', { name: /fruit/i });
+    fireEvent.focus(input);
+    const option = screen.getByRole('option', { name: 'Apple' });
+    expect(option.className).toMatch(/\btruncate\b/);
+    expect(option).toHaveAttribute('title', 'Apple');
   });
 });

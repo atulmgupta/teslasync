@@ -1,20 +1,20 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Crosshair } from 'lucide-react';
 import { Badge } from '@/components/ui';
-import { EmptyState } from '@/components/feedback';
-import { Circle, Marker } from '@/components/maps';
+import { EmptyState, QueryError, Skeleton, StaleRefreshWarning } from '@/components/feedback';
+import { Circle, Marker, vehicleIcon } from '@/components/maps';
 import { useGeofences } from '@/api/hooks/useLocations';
 import { useVehicleState, useVehicles } from '@/api/hooks/useVehicles';
-import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
-import { convertDistanceFromSI } from '@/lib/unitConversion';
 import { WidgetShell } from './WidgetShell';
 import { WidgetMapView } from './shared';
 import type { WidgetProps } from './types';
+import { useDataState, useCombinedDataState } from '@/hooks/useDataState';
+import { WidgetDetailCard, type DetailEntry } from './shared';
+import { CHART_SEMANTIC, CHART_NEUTRAL } from '@/lib/colors';
 
 /** Haversine distance in meters between two lat/lon points */
-function haversineMeters(
+export function haversineMeters(
   lat1: number, lon1: number,
   lat2: number, lon2: number,
 ): number {
@@ -32,21 +32,22 @@ function haversineMeters(
 interface FenceStatus {
   id: string;
   name: string;
-  radius: number;
+  radius: number | null;
   latitude: number;
   longitude: number;
   enabled: boolean;
   inside: boolean;
   distanceM: number;
+  validMap: boolean;
 }
 
 export default function GeofenceWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { unitPrefs } = useUnits();
 
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
+  const stateQuery = useVehicleState(id);
   const {
     data: stateData,
     isLoading: stateLoading,
@@ -55,8 +56,9 @@ export default function GeofenceWidget({ vehicleId, size }: WidgetProps) {
     isError: stateIsError,
     dataUpdatedAt: stateUpdatedAt,
     refetch: stateRefetch,
-  } = useVehicleState(id);
+  } = stateQuery;
 
+  const fenceQuery = useGeofences();
   const {
     data: geofences,
     isLoading: fenceLoading,
@@ -65,50 +67,71 @@ export default function GeofenceWidget({ vehicleId, size }: WidgetProps) {
     isError: fenceIsError,
     dataUpdatedAt: fenceUpdatedAt,
     refetch: fenceRefetch,
-  } = useGeofences();
+  } = fenceQuery;
+  const stateTrust = useDataState(stateQuery);
+  const fenceTrust = useDataState({
+    ...fenceQuery,
+    data: fenceIsError && (!Array.isArray(geofences) || geofences.length === 0) ? undefined : geofences,
+  });
+  const dataState = useCombinedDataState([stateTrust, fenceTrust]);
 
   const isLoading = stateLoading || fenceLoading;
   const isFetching = stateFetching || fenceFetching;
   const isStale = stateStale || fenceStale;
   const isError = stateIsError || fenceIsError;
   const updatedAt = Math.max(stateUpdatedAt ?? 0, fenceUpdatedAt ?? 0);
-  const onRefresh = () => { stateRefetch(); fenceRefetch(); };
+  // Both sources feed every layout (the compact zone badge is derived from the
+  // geofence list AND the vehicle position), so a manual refresh must refetch
+  // both — refetching state alone left a failed geofence fetch un-retried.
+  const onRefresh = useCallback(() => {
+    stateRefetch();
+    fenceRefetch();
+  }, [stateRefetch, fenceRefetch]);
 
   const state = stateData?.state;
   const vLat = state?.latitude ?? 0;
   const vLon = state?.longitude ?? 0;
-  const hasCoords = vLat !== 0 || vLon !== 0;
+  const hasCoords = state?.latitude != null && state.longitude != null &&
+    Number.isFinite(vLat) && Number.isFinite(vLon) &&
+    Math.abs(vLat) <= 90 && Math.abs(vLon) <= 180 && (vLat !== 0 || vLon !== 0);
 
   const fences: FenceStatus[] = useMemo(() => {
-    const raw = geofences ?? [];
-    return raw.map((g) => {
-      const dist = hasCoords
-        ? haversineMeters(vLat, vLon, g.latitude, g.longitude)
+    const raw = Array.isArray(geofences) ? geofences : [];
+    return raw.filter((g) => g != null).map((g) => {
+      const gLat = g.latitude ?? 0;
+      const gLon = g.longitude ?? 0;
+      const radius = g.radius != null && Number.isFinite(g.radius) && g.radius >= 0 ? g.radius : null;
+      const validMap = g.latitude != null && g.longitude != null && Number.isFinite(gLat) &&
+        Number.isFinite(gLon) && Math.abs(gLat) <= 90 && Math.abs(gLon) <= 180 && radius != null;
+      const dist = hasCoords && validMap
+        ? haversineMeters(vLat, vLon, gLat, gLon)
         : Infinity;
       return {
         id: g.id,
         name: g.name ?? '—',
-        radius: g.radius ?? 0,
-        latitude: g.latitude,
-        longitude: g.longitude,
+        radius,
+        latitude: gLat,
+        longitude: gLon,
         enabled: g.enabled ?? true,
-        inside: dist <= (g.radius ?? 0),
+        inside: radius != null && dist <= radius,
         distanceM: dist,
+        validMap,
       };
     });
   }, [geofences, vLat, vLon, hasCoords]);
 
-  const currentZone = fences.find((f) => f.inside && f.enabled);
+  const currentZone = useMemo(
+    () => fences.find((f) => f.inside && f.enabled),
+    [fences],
+  );
   const isCompact = size.cols <= 1;
   const isEmpty = fences.length === 0;
-
-  /** Convert radius (meters) to user-preferred distance and format */
-  const fmtRadius = (meters: number): string => {
-    return `${fmtNumber(convertDistanceFromSI(meters, unitPrefs.distance), 1)} ${unitPrefs.distance}`;
-  };
+  const markerIcon = useMemo(() => vehicleIcon(), []);
 
   const shellProps = {
+    title: t('widget.geofence.title', 'Geofence status'),
     loading: isLoading,
+    dataState: { ...dataState, retry: onRefresh, data: stateData ?? geofences, hasData: stateData != null || fences.length > 0 },
     updatedAt,
     isFetching,
     isStale,
@@ -119,22 +142,16 @@ export default function GeofenceWidget({ vehicleId, size }: WidgetProps) {
   // ─── Compact layout (1×2) ───
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={stateUpdatedAt}
-      isFetching={stateFetching}
-      isStale={stateStale}
-      isError={stateIsError}
-      onRefresh={() => stateRefetch()}
-    >
+      <WidgetShell {...shellProps}>
         <div className="flex h-full flex-col items-center justify-center gap-1 min-h-[44px]">
-          <Crosshair className="h-5 w-5 text-neon-cyan" />
+          <Crosshair aria-hidden="true" className="h-5 w-5 text-neon-cyan" />
           {currentZone ? (
             <Badge variant="success" size="sm">
               {currentZone.name}
             </Badge>
           ) : (
             <Badge variant="neutral" size="sm">
-              {t('widget.geofence.noZone', 'No zone')}
+              {hasCoords && Array.isArray(geofences) && !fenceTrust.fatalError ? t('widget.geofence.noZone', 'No zone') : '—'}
             </Badge>
           )}
         </div>
@@ -147,83 +164,83 @@ export default function GeofenceWidget({ vehicleId, size }: WidgetProps) {
 
   return (
     <WidgetShell
-      title={t('widget.geofence.title', 'Geofence Status')}
-      icon={<Crosshair className="h-3.5 w-3.5 text-neon-cyan" />}
+      icon={<Crosshair aria-hidden="true" className="h-3.5 w-3.5 text-neon-cyan" />}
       noPadding={showMap}
       {...shellProps}
     >
-      {isEmpty ? (
+      <StaleRefreshWarning state={stateTrust} />
+      {stateTrust.fatalError && <QueryError error={stateTrust.fatalError} onRetry={stateTrust.retry ?? undefined} />}
+      {fenceTrust.fatalError ? (
+        <QueryError error={fenceTrust.fatalError} onRetry={() => { void fenceRefetch(); }} />
+      ) : fenceLoading && isEmpty ? (
+        <Skeleton className="h-24" />
+      ) : isEmpty ? (
         <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Crosshair className="h-5 w-5" />}
+          icon={<Crosshair aria-hidden="true" className="h-5 w-5" />}
           message={t('widget.geofence.noFences', 'No geofences configured')}
           className="py-4"
         />
       ) : (
-        <div className="flex h-full flex-col">
+        <div className={showMap ? 'flex flex-1 min-h-0 flex-col' : 'flex h-full flex-col'}>
           {/* Map section */}
           {showMap && (
-            <div className="h-40 min-h-[120px] flex-shrink-0">
+            <div className="flex flex-1 min-h-0 flex-col">
               <WidgetMapView
                 center={[vLat, vLon]}
                 zoom={12}
                 compact={false}
               >
-                {fences.map((f) => (
+                {fences.filter((f) => f.validMap).map((f) => (
                   <Circle
                     key={f.id}
                     center={[f.latitude, f.longitude]}
-                    radius={f.radius}
+                    radius={f.radius ?? 0}
                     pathOptions={{
-                      color: f.inside ? '#22c55e' : '#6b7280',
-                      fillColor: f.inside ? '#22c55e' : '#6b7280',
+                      color: f.inside ? CHART_SEMANTIC.vehicle.online : CHART_NEUTRAL,
+                      fillColor: f.inside ? CHART_SEMANTIC.vehicle.online : CHART_NEUTRAL,
                       fillOpacity: 0.15,
                       weight: 2,
                     }}
                   />
                 ))}
-                <Marker position={[vLat, vLon]} />
+                <Marker
+                  position={[vLat, vLon]}
+                  icon={markerIcon}
+                  title={t('maps.animatedMarker.label', 'Vehicle position', { ns: 'translation' })}
+                />
               </WidgetMapView>
             </div>
           )}
 
           {/* Fence list */}
           <div className="flex-1 min-h-0 overflow-y-auto px-4 py-2">
-            <ul className="space-y-1.5">
-              {fences.map((f) => (
-                <li
-                  key={f.id}
-                  className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 min-h-[44px] ${
-                    f.inside && f.enabled
-                      ? 'bg-green-500/10 ring-1 ring-green-500/30'
-                      : 'bg-[var(--surface-2)]'
-                  }`}
-                >
-                  <div className="flex flex-col min-w-0">
-                    <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-                      {f.name}
-                    </span>
-                    <span className="text-[10px] text-[var(--text-muted)]">
-                      {t('widget.geofence.radius', 'Radius')}: {fmtRadius(f.radius)}
-                    </span>
-                  </div>
-                  <div className="flex-shrink-0">
-                    {!f.enabled ? (
-                      <Badge variant="neutral" size="sm">
-                        {t('widget.geofence.disabled', 'Disabled')}
-                      </Badge>
-                    ) : f.inside ? (
-                      <Badge variant="success" size="sm" dot>
-                        {t('widget.geofence.inside', 'Inside')}
-                      </Badge>
-                    ) : (
-                      <Badge variant="neutral" size="sm">
-                        {t('widget.geofence.outside', 'Outside')}
-                      </Badge>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
+            <WidgetDetailCard
+              entries={fences.map((fence): DetailEntry => {
+                const status = !fence.enabled
+                  ? t('widget.geofence.disabled', 'Disabled')
+                  : fence.inside
+                    ? t('widget.geofence.inside', 'Inside')
+                    : hasCoords && fence.validMap
+                      ? t('widget.geofence.outside', 'Outside')
+                      : null;
+                const variant = !fence.enabled
+                  ? 'neutral'
+                  : fence.inside
+                    ? 'success'
+                    : status
+                      ? 'neutral'
+                      : 'neutral';
+                return {
+                  id: fence.id,
+                  label: fence.name,
+                  value: status ? '' : '—',
+                  status: fence.enabled && fence.inside ? 'success' : 'neutral',
+                  badge: status ? { text: status, variant } : undefined,
+                };
+              })}
+              emptyMessage={t('widget.geofence.noFences', 'No geofences configured')}
+              emptyIcon={<Crosshair aria-hidden="true" className="h-5 w-5" />}
+            />
           </div>
         </div>
       )}

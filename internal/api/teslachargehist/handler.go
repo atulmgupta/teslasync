@@ -1,6 +1,7 @@
 package teslachargehist
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,10 +17,36 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// teslaChargeHistoryAPI is the consumer-side port for the Tesla Fleet API
+// calls the charging-history handler makes. Declaring the narrow interface
+// here (rather than depending on the concrete *tesla.Client) keeps the
+// handlers unit-testable with a fake; the concrete client satisfies it
+// unchanged.
+type teslaChargeHistoryAPI interface {
+	GetChargingHistory(ctx context.Context, vin, startTime, endTime string, pageNo, pageSize int) ([]byte, int, error)
+	GetChargingInvoice(ctx context.Context, contentID string) ([]byte, int, error)
+	HasValidToken() bool
+}
+
+// teslaChargeHistoryStore is the consumer-side port for the persistence the
+// handler needs. *tesladb.TeslaChargingHistoryRepo satisfies it unchanged.
+type teslaChargeHistoryStore interface {
+	GetAll(ctx context.Context, vin string, limit, offset int) ([]*teslamodel.TeslaChargingHistoryEntry, error)
+	GetSummary(ctx context.Context, vin string) (*teslamodel.TeslaChargingHistorySummary, error)
+	UpsertBatch(ctx context.Context, entries []*teslamodel.TeslaChargingHistoryEntry) (int, error)
+}
+
+// Compile-time proof the concrete production dependencies still satisfy the
+// ports above, so a signature drift is caught at build time, not runtime.
+var (
+	_ teslaChargeHistoryAPI   = (*tesla.Client)(nil)
+	_ teslaChargeHistoryStore = (*tesladb.TeslaChargingHistoryRepo)(nil)
+)
+
 // TeslaChargingHistoryHandler serves Tesla Supercharger/DC charging history.
 type TeslaChargingHistoryHandler struct {
-	teslaClient *tesla.Client
-	repo        *tesladb.TeslaChargingHistoryRepo
+	teslaClient teslaChargeHistoryAPI
+	repo        teslaChargeHistoryStore
 }
 
 // NewTeslaChargingHistoryHandler wires Tesla charging history dependencies.
@@ -28,6 +55,12 @@ func NewTeslaChargingHistoryHandler(tc *tesla.Client, db *database.DB) *TeslaCha
 		teslaClient: tc,
 		repo:        tesladb.NewTeslaChargingHistoryRepo(db),
 	}
+}
+
+// newHandler builds a handler from explicit ports. Tests use it to inject
+// fakes; production code uses NewTeslaChargingHistoryHandler.
+func newHandler(api teslaChargeHistoryAPI, store teslaChargeHistoryStore) *TeslaChargingHistoryHandler {
+	return &TeslaChargingHistoryHandler{teslaClient: api, repo: store}
 }
 
 // List returns stored charging history from DB with pagination and server-side summary.
@@ -92,26 +125,36 @@ func (h *TeslaChargingHistoryHandler) Refresh(w http.ResponseWriter, r *http.Req
 			return
 		}
 
-		var resp teslaChargingHistoryResponse
-		if err := json.Unmarshal(body, &resp); err != nil {
+		page, err := decodeTeslaChargingHistoryPage(body)
+		if err != nil {
 			log.Error().Err(err).Msg("failed to parse tesla charging history response")
 			httpx.WriteError(w, http.StatusInternalServerError, "failed to parse Tesla response")
 			return
 		}
 
-		entries := parseTeslaChargingEntries(resp.Response.Data, body)
+		entries := parseTeslaChargingEntries(page.Data)
 		allEntries = append(allEntries, entries...)
 
-		if !resp.Response.HasMoreData || len(resp.Response.Data) == 0 {
+		if len(page.Data) == 0 {
 			break
 		}
-		pageNo++
-
-		// Safety limit to prevent infinite loops
-		if pageNo > 100 {
-			log.Warn().Msg("tesla charging history: hit 100-page safety limit")
-			break
+		if page.HasMoreData {
+			pageNo++
+			if pageNo > 100 {
+				log.Warn().Msg("tesla charging history: hit 100-page safety limit")
+				break
+			}
+			continue
 		}
+		if page.TotalResults > 0 && len(allEntries) < page.TotalResults && len(page.Data) == pageSize {
+			pageNo++
+			if pageNo > 100 {
+				log.Warn().Msg("tesla charging history: hit 100-page safety limit")
+				break
+			}
+			continue
+		}
+		break
 	}
 
 	upserted, err := h.repo.UpsertBatch(r.Context(), allEntries)
@@ -183,12 +226,30 @@ func (h *TeslaChargingHistoryHandler) Invoice(w http.ResponseWriter, r *http.Req
 
 // --- Tesla API response types ---
 
+// teslaChargingHistoryPage is one charging-history page. Tesla's DX endpoint
+// has shipped both `{response:{data,totalResults,hasMoreData}}` and a
+// top-level `{data,totalResults}` envelope; decodeTeslaChargingHistoryPage
+// accepts either so a successful Tesla fetch is not discarded as empty.
+type teslaChargingHistoryPage struct {
+	Data         []teslaChargingHistoryItem `json:"data"`
+	TotalResults int                        `json:"totalResults"`
+	HasMoreData  bool                       `json:"hasMoreData"`
+}
+
 type teslaChargingHistoryResponse struct {
-	Response struct {
-		Data         []teslaChargingHistoryItem `json:"data"`
-		TotalResults int                        `json:"totalResults"`
-		HasMoreData  bool                       `json:"hasMoreData"`
-	} `json:"response"`
+	Response teslaChargingHistoryPage `json:"response"`
+	teslaChargingHistoryPage
+}
+
+func decodeTeslaChargingHistoryPage(body []byte) (teslaChargingHistoryPage, error) {
+	var wrapped teslaChargingHistoryResponse
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return teslaChargingHistoryPage{}, err
+	}
+	if len(wrapped.Response.Data) > 0 || wrapped.Response.HasMoreData || wrapped.Response.TotalResults > 0 {
+		return wrapped.Response, nil
+	}
+	return wrapped.teslaChargingHistoryPage, nil
 }
 
 type teslaChargingHistoryItem struct {
@@ -198,6 +259,7 @@ type teslaChargingHistoryItem struct {
 	ChargeStartDateTime string                 `json:"chargeStartDateTime"`
 	ChargeStopDateTime  string                 `json:"chargeStopDateTime"`
 	Country             string                 `json:"country"`
+	CountryCode         string                 `json:"countryCode"`
 	State               string                 `json:"state"`
 	County              string                 `json:"county"`
 	PostalCode          string                 `json:"postalCode"`
@@ -223,7 +285,7 @@ type teslaChargingInvoice struct {
 }
 
 // parseTeslaChargingEntries converts Tesla API items to model entries.
-func parseTeslaChargingEntries(items []teslaChargingHistoryItem, rawPage []byte) []*teslamodel.TeslaChargingHistoryEntry {
+func parseTeslaChargingEntries(items []teslaChargingHistoryItem) []*teslamodel.TeslaChargingHistoryEntry {
 	results := make([]*teslamodel.TeslaChargingHistoryEntry, 0, len(items))
 
 	for _, item := range items {
@@ -246,9 +308,13 @@ func parseTeslaChargingEntries(items []teslaChargingHistoryItem, rawPage []byte)
 			}
 		}
 
-		// Location fields
-		if item.Country != "" {
-			e.Country = &item.Country
+		// Location fields. Tesla DX sessions expose ISO country as countryCode.
+		country := item.Country
+		if country == "" {
+			country = item.CountryCode
+		}
+		if country != "" {
+			e.Country = &country
 		}
 		if item.State != "" {
 			e.State = &item.State

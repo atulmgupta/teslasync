@@ -1,4 +1,5 @@
-import { forwardRef, type SelectHTMLAttributes } from 'react';
+import { forwardRef, useId, type SelectHTMLAttributes } from 'react';
+import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/cn';
 import { Label } from './Label';
 import { HelpIcon, type HelpIconProps } from './HelpIcon';
@@ -15,7 +16,8 @@ export interface SelectProps extends Omit<SelectHTMLAttributes<HTMLSelectElement
   /**
    * Optional `<HelpIcon>` rendered immediately after the label. The
    * HelpIcon's `for` defaults to the select's resolved id so screen
-   * readers announce "Help for {{id}}" when the trigger is focused.
+   * readers announce the visible label for implicit IDs. Explicit help
+   * targets, names and field IDs retain their existing precedence.
    */
   help?: Omit<HelpIconProps, 'for'> & { for?: string };
   error?: string;
@@ -30,27 +32,58 @@ export interface SelectProps extends Omit<SelectHTMLAttributes<HTMLSelectElement
 }
 
 const sizeClasses: Record<NonNullable<SelectProps['size']>, string> = {
-  sm: 'px-2 py-1.5 text-xs',
-  md: 'px-3 py-2 text-sm',
-  lg: 'px-4 py-2.5 text-base',
+  sm: 'min-h-11 md:min-h-9 px-3 py-1.5 text-sm',
+  md: 'min-h-11 md:min-h-10 px-3 py-2 text-sm',
+  lg: 'min-h-12 px-4 py-2.5 text-base',
   auto: 'px-d-pad-x py-d-pad-y text-d-base min-h-d-row',
 };
 
 export const Select = forwardRef<HTMLSelectElement, SelectProps>(
-  ({ options, label, help, error, hint, placeholder, size = 'md', className, id, required, ...props }, ref) => {
-    const selectId = id || label?.toLowerCase().replace(/\s+/g, '-');
+  ({
+    options,
+    label,
+    help,
+    error,
+    hint,
+    placeholder,
+    size = 'md',
+    className,
+    id,
+    required,
+    'aria-describedby': ariaDescribedBy,
+    ...props
+  }, ref) => {
+    const { t } = useTranslation();
+    // Labels may repeat or change with locale; they must not own field identity.
+    const reactId = useId();
+    const selectId = id || `select-${reactId}`;
+    const feedbackId = error
+      ? `${selectId}-error`
+      : hint
+        ? `${selectId}-hint`
+        : undefined;
+    const describedBy = [ariaDescribedBy, feedbackId].filter(Boolean).join(' ') || undefined;
     return (
-      <div className="space-y-1">
+      <div className="min-w-0 space-y-1">
         {label && (
-          <div className="flex items-center gap-1">
+          <div className="flex min-w-0 items-center gap-1">
             <Label
               htmlFor={selectId}
               required={required}
-              className="text-sm font-medium text-[var(--text-secondary)]"
+              className="min-w-0 break-words text-sm font-medium text-[var(--text-secondary)]"
             >
               {label}
             </Label>
-            {help && <HelpIcon {...help} for={help.for ?? selectId} />}
+            {help && (
+              <HelpIcon
+                {...help}
+                for={help.for ?? selectId}
+                ariaLabel={help.ariaLabel ?? (!id && help.for == null
+                  ? t('a11y.helpFor', { field: label, defaultValue: `Help for ${label}` })
+                  : undefined)}
+                className={cn('shrink-0', help.className)}
+              />
+            )}
           </div>
         )}
         <select
@@ -59,26 +92,26 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
           required={required}
           aria-required={required ? 'true' : undefined}
           className={cn(
-            'w-full rounded-md border border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] transition-colors',
+            'min-w-0 w-full rounded-shape-sm border border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-primary)] transition-colors duration-fast motion-reduce:transition-none',
             sizeClasses[size],
-            'focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 focus:ring-offset-[var(--bg)]',
-            'disabled:cursor-not-allowed disabled:opacity-50',
-            error && 'border-red-500',
+            'focus-visible:border-[var(--focus-ring)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-app)]',
+            'disabled:cursor-not-allowed disabled:border-[var(--border-default)] disabled:bg-[var(--surface-2)] disabled:text-[var(--text-secondary)] disabled:opacity-100',
+            error && 'border-[var(--semantic-danger)]',
             className,
           )}
           aria-invalid={error ? 'true' : undefined}
-          aria-describedby={error ? `${selectId}-error` : hint ? `${selectId}-hint` : undefined}
+          aria-describedby={describedBy}
           {...props}
         >
           {placeholder && <option value="">{placeholder}</option>}
-          {options.map((opt) => (
+          {(options ?? []).map((opt) => (
             <option key={opt.value} value={opt.value} disabled={opt.disabled}>
               {opt.label}
             </option>
           ))}
         </select>
-        {error && <p id={`${selectId}-error`} className="text-xs text-red-500">{error}</p>}
-        {hint && !error && <p id={`${selectId}-hint`} className="text-xs text-[var(--text-muted)]">{hint}</p>}
+        {error && <p id={`${selectId}-error`} role="alert" className="break-words text-xs text-[var(--semantic-danger)]">{error}</p>}
+        {hint && !error && <p id={`${selectId}-hint`} className="break-words text-xs text-[var(--text-muted)]">{hint}</p>}
       </div>
     );
   },

@@ -456,6 +456,9 @@ func (r *LogStateReader) Timeline(ctx context.Context, vehicleID int64, fields [
 	if window := to.Sub(from); window > 366*24*time.Hour {
 		return nil, fmt.Errorf("timeline: window > 366 days is not supported (got %s)", window)
 	}
+	if opts.MaxEvents < 0 || opts.MaxEvents > 1000000 {
+		return nil, fmt.Errorf("timeline: MaxEvents must be between 0 and 1000000")
+	}
 	// Validate opts.CollapseBy entries reference declared output Field
 	// names. Run BEFORE any SQL so a misconfigured caller (typo in a
 	// collapse-key name) fails loudly at the contract boundary instead
@@ -556,12 +559,18 @@ ORDER BY field, ts DESC`
 	// signals, ordered ascending so forwardFold can stream events in
 	// chronological order without an in-memory sort.
 	const windowQuery = `SELECT ts, field,
-       value_kind, str_value, bool_value, int_value, float_value, time_value
+       value_kind, str_value, bool_value, int_value, float_value, time_value,
+       received_at
 FROM signal_log
 WHERE vehicle_id = $1 AND ts > $2 AND ts <= $3 AND field = ANY($4)
-ORDER BY ts ASC`
+ORDER BY ts ASC
+LIMIT NULLIF($5, 0)`
 
-	windowRows, err := r.pool.Query(ctx, windowQuery, vehicleID, from, to, signals)
+	rawLimit := opts.MaxEvents
+	if rawLimit > 0 {
+		rawLimit++
+	}
+	windowRows, err := r.pool.Query(ctx, windowQuery, vehicleID, from, to, signals, rawLimit)
 	if err != nil {
 		r.log.Error().
 			Err(err).
@@ -573,8 +582,13 @@ ORDER BY ts ASC`
 	}
 	defer windowRows.Close()
 
-	var events []rawEvent
+	folder := newTimelineFolder(seed, fields, opts.CollapseBy, opts.MaxRows)
+	rawEvents := 0
 	for windowRows.Next() {
+		rawEvents++
+		if opts.MaxEvents > 0 && rawEvents > opts.MaxEvents {
+			return nil, ErrTimelineEventLimit
+		}
 		var eventTs time.Time
 		var fld string
 		var kind int16
@@ -583,7 +597,8 @@ ORDER BY ts ASC`
 		var iv *int64
 		var fv *float64
 		var tv *time.Time
-		if err := windowRows.Scan(&eventTs, &fld, &kind, &sv, &bv, &iv, &fv, &tv); err != nil {
+		var receivedAt *time.Time
+		if err := windowRows.Scan(&eventTs, &fld, &kind, &sv, &bv, &iv, &fv, &tv, &receivedAt); err != nil {
 			r.log.Error().
 				Err(err).
 				Int64("vehicle_id", vehicleID).
@@ -592,11 +607,19 @@ ORDER BY ts ASC`
 				Msg("timeline window read failed")
 			return nil, fmt.Errorf("timeline window %s..%s for vehicle %d: %w", from.Format(time.RFC3339), to.Format(time.RFC3339), vehicleID, err)
 		}
-		events = append(events, rawEvent{
-			Ts:     eventTs,
-			Signal: fld,
-			Value:  r.decodeSignalLogRow(kind, sv, bv, iv, fv, tv),
-		})
+		var ingest *time.Time
+		if receivedAt != nil {
+			copied := receivedAt.UTC()
+			ingest = &copied
+		}
+		if !folder.Add(rawEvent{
+			Ts:         eventTs,
+			Signal:     fld,
+			Value:      r.decodeSignalLogRow(kind, sv, bv, iv, fv, tv),
+			ReceivedAt: ingest,
+		}) {
+			break
+		}
 	}
 	if err := windowRows.Err(); err != nil {
 		r.log.Error().
@@ -608,31 +631,23 @@ ORDER BY ts ASC`
 		return nil, fmt.Errorf("timeline window %s..%s for vehicle %d: %w", from.Format(time.RFC3339), to.Format(time.RFC3339), vehicleID, err)
 	}
 
-	rows := forwardFold(seed, events, fields, from, to)
+	rows := folder.Finish()
 
-	if elapsed := time.Since(start); elapsed > time.Second {
-		r.log.Warn().
+	if elapsed := time.Since(start); elapsed > time.Second || folder.truncated {
+		event := r.log.Warn()
+		if elapsed <= time.Second {
+			event = r.log.Info()
+		}
+		event.
 			Int64("vehicle_id", vehicleID).
 			Time("from", from).
 			Time("to", to).
 			Dur("duration", elapsed).
 			Int("rows", len(rows)).
-			Int("events", len(events)).
+			Int("events", folder.events).
 			Int("seed", len(seed)).
+			Bool("truncated", folder.truncated).
 			Msg("slow timeline read")
-	}
-
-	if len(opts.CollapseBy) > 0 {
-		// LIST MODE: drop consecutive rows whose projection over the
-		// collapse-key fields is equal to the previous KEPT row. The
-		// CollapseBy entries were validated against `fields` above so
-		// projectCollapseKey cannot silently render every row's key as
-		// nil. Empty CollapseBy is a no-op inside collapseTimeline, so
-		// the chart-mode return below is functionally equivalent — the
-		// branch exists only to keep the chart-mode code path zero-alloc.
-		collapsed := collapseTimeline(rows, opts.CollapseBy)
-		span.SetAttributes(attribute.Int("rows_returned", len(collapsed)))
-		return collapsed, nil
 	}
 
 	span.SetAttributes(attribute.Int("rows_returned", len(rows)))

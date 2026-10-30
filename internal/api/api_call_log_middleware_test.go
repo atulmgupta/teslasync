@@ -21,6 +21,7 @@ import (
 	"github.com/ev-dev-labs/teslasync/internal/apilog"
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -149,6 +150,8 @@ func newTestRouterWithLogger(t *testing.T, store APICallLogger, captureBodies bo
 		r.Get("/events", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 		r.Get("/sse-token", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 		r.Get("/system/status", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+		r.Post("/tesla/vehicle-pricing", echoBody)
+		r.Post("/vehicles/{vehicleID}/enterprise-payer", echoBody)
 
 		// Recorded paths
 		r.Get("/vehicles", func(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +229,61 @@ func TestT01_HappyPath_GET_Vehicles_RecordsOneRow_ServiceTeslasyncApi(t *testing
 	}
 }
 
+func TestAppKeyAttributionRequiresVerifiedToken(t *testing.T) {
+	cases := []struct {
+		name    string
+		querier *appTokenFakeQuerier
+		token   string
+		want    int
+		keyID   string
+	}{
+		{"verified", &appTokenFakeQuerier{id: 7, name: "Living room tablet", subject: "alice"}, "Bearer valid", http.StatusTeapot, "7"},
+		{"invalid", &appTokenFakeQuerier{lookup: pgx.ErrNoRows}, "Bearer invalid", http.StatusUnauthorized, ""},
+		{"browser", &appTokenFakeQuerier{}, "", http.StatusTeapot, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeAPILogStore{}
+			handler := APICallLogMiddleware(store, false, nil)(
+				appTokenAuth(tc.querier, appTokenTestHeader)(http.HandlerFunc(appTokenNext)),
+			)
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/vehicles", nil)
+			req.Header.Set("X-Teslasync-App", "android:550e8400-e29b-41d4-a716-446655440000")
+			req.Header.Set("App-Key-ID", "999")
+			req.Header.Set("App-Key-Name", "Forged")
+			if tc.token != "" {
+				req.Header.Set("Authorization", tc.token)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status=%d, want %d", rec.Code, tc.want)
+			}
+			logs := store.Entries()
+			if len(logs) != 1 {
+				t.Fatalf("entries=%d, want 1", len(logs))
+			}
+			h := logs[0].RequestHeaders
+			if h["App-Key-ID"] != tc.keyID {
+				t.Errorf("key id=%q, want %q", h["App-Key-ID"], tc.keyID)
+			}
+			if tc.keyID == "" {
+				if _, ok := h["App-Key-Name"]; ok {
+					t.Error("unverified key name persisted")
+				}
+				if _, ok := h["X-Teslasync-App"]; ok {
+					t.Error("unverified installation label persisted")
+				}
+			} else if h["App-Key-Name"] != tc.querier.name || h["X-Teslasync-App"] == "" {
+				t.Errorf("verified attribution missing: %+v", h)
+			}
+			if strings.Contains(fmt.Sprint(h), "Bearer") || strings.Contains(fmt.Sprint(h), "valid") {
+				t.Errorf("raw token leaked to logged headers")
+			}
+		})
+	}
+}
+
 // T02: body capture ON → request and response bodies are recorded.
 func TestT02_BodyCaptureOn_RecordsRequestAndResponseBodies(t *testing.T) {
 	store := &fakeAPILogStore{}
@@ -244,6 +302,9 @@ func TestT02_BodyCaptureOn_RecordsRequestAndResponseBodies(t *testing.T) {
 		t.Fatalf("entries=%d, want 1", len(entries))
 	}
 	e := entries[0]
+	if e.RequestHeaders["Content-Type"] != "application/json" || e.ResponseHeaders["Content-Type"] != "application/json" {
+		t.Errorf("content type headers missing: request=%v response=%v", e.RequestHeaders, e.ResponseHeaders)
+	}
 	if e.RequestBody == nil {
 		t.Fatal("request_body=nil, want captured")
 	}
@@ -349,6 +410,7 @@ func TestT04_SkippedPaths_NoRowsEnqueued(t *testing.T) {
 		"/api/v1/sse-token",
 		"/api/v1/system/status",
 	}
+
 	for _, p := range skipPaths {
 		resp, err := http.Get(srv.URL + p)
 		if err != nil {
@@ -358,6 +420,39 @@ func TestT04_SkippedPaths_NoRowsEnqueued(t *testing.T) {
 	}
 	if got := len(store.Entries()); got != 0 {
 		t.Fatalf("entries=%d, want 0 (skipped paths)", got)
+	}
+}
+
+func TestOpaqueVehicleManagementBodiesAreNeverCaptured(t *testing.T) {
+	store := &fakeAPILogStore{}
+	srv := httptest.NewServer(newTestRouterWithLogger(t, store, true))
+	defer srv.Close()
+
+	tests := []string{
+		"/api/v1/tesla/vehicle-pricing",
+		"/api/v1/tesla/vehicle-pricing/",
+		"/api/v1/vehicles/42/enterprise-payer",
+		"/api/v1/vehicles/42/enterprise-payer/",
+	}
+	for _, path := range tests {
+		req, err := http.NewRequest(
+			http.MethodPost,
+			srv.URL+path,
+			strings.NewReader(`{"payload":{"possible_pii":"must-not-persist"}}`),
+		)
+		if err != nil {
+			t.Fatalf("build request for %s: %v", path, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		resp.Body.Close()
+	}
+
+	if got := len(store.Entries()); got != 0 {
+		t.Fatalf("opaque management requests enqueued %d audit row(s), want 0", got)
 	}
 }
 
@@ -372,6 +467,7 @@ func TestT05_RedactsAuthorizationHeaderInStoredEndpointAndHeadersSnapshot(t *tes
 	req, _ := http.NewRequest("GET", srv.URL+"/api/v1/vehicles?api_key=SECRET&visible=ok", nil)
 	req.Header.Set("Authorization", "Bearer abc.def.ghi")
 	req.Header.Set("Cookie", "session=xyz")
+	req.Header.Set("Accept", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET failed: %v", err)
@@ -385,6 +481,12 @@ func TestT05_RedactsAuthorizationHeaderInStoredEndpointAndHeadersSnapshot(t *tes
 	e := entries[0]
 	if !strings.Contains(e.Endpoint, "api_key=REDACTED") {
 		t.Errorf("endpoint=%q, want api_key=REDACTED", e.Endpoint)
+	}
+	if e.RequestHeaders["Authorization"] != "REDACTED" || e.RequestHeaders["Cookie"] != "REDACTED" {
+		t.Errorf("request headers not redacted: %v", e.RequestHeaders)
+	}
+	if e.RequestHeaders["Accept"] != "application/json" {
+		t.Errorf("request content negotiation missing: %v", e.RequestHeaders)
 	}
 	if !strings.Contains(e.Endpoint, "visible=ok") {
 		t.Errorf("endpoint=%q, want visible=ok preserved", e.Endpoint)
@@ -437,7 +539,7 @@ func TestT06_RedactsBodyFieldsByCaseInsensitiveKey(t *testing.T) {
 	srv := httptest.NewServer(newTestRouterWithLogger(t, store, true))
 	defer srv.Close()
 
-	body := `{"username":"u","password":"p","api_token":"t","Note":"keep","nested":{"secret":"s","ok":"k"},"list":[{"PASSWORD":"x","label":"a"}]}`
+	body := `{"username":"u","password":"p","api_token":"t","access_key":"a","account_key":"b","private_key":"c","signing_key":"d","user_key":"e","key":"f","vin":"5YJ3E1EA7JF000123","email":"owner@example.com","latitude":37.7749,"savings":"keep","driving":"keep","moving":"keep","tokens":"keep","max_tokens":42,"Note":"keep","nested":{"secret":"s","ok":"k"},"push_subscription":{"keys":{"p256dh":"push-public-key","auth":"push-auth-secret"}},"push_fields":{"p256dh":"push-public-key","auth":"push-auth-secret"},"list":[{"PASSWORD":"x","label":"a"}]}`
 	resp, err := http.Post(srv.URL+"/api/v1/vehicles", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("POST failed: %v", err)
@@ -463,6 +565,22 @@ func TestT06_RedactsBodyFieldsByCaseInsensitiveKey(t *testing.T) {
 	if got := parsed["api_token"]; got != "REDACTED" {
 		t.Errorf("api_token=%v, want REDACTED", got)
 	}
+	for _, field := range []string{"access_key", "account_key", "private_key", "signing_key", "user_key", "key", "vin", "email", "latitude"} {
+		if got := parsed[field]; got != "REDACTED" {
+			t.Errorf("%s=%v, want REDACTED", field, got)
+		}
+	}
+	for _, field := range []string{"savings", "driving", "moving"} {
+		if got := parsed[field]; got != "keep" {
+			t.Errorf("%s=%v, want keep", field, got)
+		}
+	}
+	if got := parsed["tokens"]; got != "keep" {
+		t.Errorf("tokens=%v, want keep", got)
+	}
+	if got := parsed["max_tokens"]; got != float64(42) {
+		t.Errorf("max_tokens=%v, want 42", got)
+	}
 	if got := parsed["username"]; got != "u" {
 		t.Errorf("username=%v, want u (kept)", got)
 	}
@@ -475,6 +593,16 @@ func TestT06_RedactsBodyFieldsByCaseInsensitiveKey(t *testing.T) {
 	}
 	if got := nested["ok"]; got != "k" {
 		t.Errorf("nested.ok=%v, want k (kept)", got)
+	}
+	push, _ := parsed["push_subscription"].(map[string]any)
+	if got := push["keys"]; got != "REDACTED" {
+		t.Errorf("push_subscription.keys=%v, want REDACTED", got)
+	}
+	pushFields, _ := parsed["push_fields"].(map[string]any)
+	for _, field := range []string{"p256dh", "auth"} {
+		if got := pushFields[field]; got != "REDACTED" {
+			t.Errorf("push_fields.%s=%v, want REDACTED", field, got)
+		}
 	}
 	list, _ := parsed["list"].([]any)
 	if len(list) != 1 {

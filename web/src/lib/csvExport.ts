@@ -39,6 +39,13 @@ export function escapeCell(value: CsvCellValue): string {
     }
   }
 
+  // Formula-looking strings are active content in spreadsheet applications.
+  // Prefixing an apostrophe preserves the literal while preventing CSV
+  // injection when an operator opens an exported support file in Excel.
+  if (typeof value === 'string' && /^[\t\r\n ]*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
+
   // Quote if the field contains characters that would break naive parsers.
   // Also quote leading/trailing whitespace which Excel otherwise trims.
   if (/[",\r\n]/.test(str) || str !== str.trim()) {
@@ -123,6 +130,28 @@ export function downloadRowsAsCSV<T>(
   columns: readonly CsvColumn<T>[],
 ): void {
   downloadCSV(filename, toCSV(rows, columns));
+}
+
+/**
+ * Trigger a browser download of JSON. Filename gets `.json` appended if
+ * missing. No-op on non-browser environments.
+ */
+export function downloadJSON(filename: string, value: unknown): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  const name = filename.toLowerCase().endsWith('.json') ? filename : `${filename}.json`;
+  const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], {
+    type: 'application/json;charset=utf-8;',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 /**

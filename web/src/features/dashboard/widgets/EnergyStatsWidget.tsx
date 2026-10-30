@@ -1,131 +1,159 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Zap, BatteryCharging, Leaf, DollarSign, Route, TrendingUp } from 'lucide-react';
+import { Zap } from 'lucide-react';
 import {
-  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer,
-  chartGrid, chartMargin, axisTick, axisTickSm, chartAnimation, fmt,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  chartGrid,
+  chartMargin,
+  chartAnimation,
+  ChartTooltip,
+  EmbeddedChart,
+  useMeasuredAxisWidth,
+  type ChartDataRow,
 } from '@/components/charts';
-import { AnimatedNumber } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
+import { EmptyState, Skeleton } from '@/components/feedback';
+import { knownNumber } from '@/api/dataState';
 import { useEnergyStats } from '@/api/hooks/useEnergy';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import {
+  convertEnergyFromSI,
+  formatEnergyPerDistance,
+  type EnergyUnitPref,
+} from '@/lib/unitConversion';
+import { chartTokens } from '@/lib/tokens';
+
 import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
+import { WidgetBigNumber, WidgetChartSummary, WidgetStatGrid } from './shared';
 import type { WidgetProps } from './types';
+import type { DailyEnergy } from '@/types/energy';
 
-const GRADIENT_ID = 'energy-stats-area-grad';
+export interface EnergyChartPoint extends ChartDataRow {
+  date: string;
+  energy: number | null;
+}
 
-export default function EnergyStatsWidget({ vehicleId, size }: WidgetProps) {
+export function buildEnergyChartData(
+  breakdown: DailyEnergy[] | null | undefined,
+  unit: EnergyUnitPref = 'kWh',
+): EnergyChartPoint[] {
+  return (Array.isArray(breakdown) ? breakdown : [])
+    .filter((day) => day?.date)
+    .map((day) => {
+      const energy = knownNumber(day.energy_wh);
+      return {
+        date: day.date,
+        energy: energy == null ? null : convertEnergyFromSI(energy, unit),
+      };
+    });
+}
+
+export default function EnergyStatsWidget({ vehicleId, size, config }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
+  const { fmtNumber } = useNumberFormatting();
+  const dateFormat = useDateFormat();
+  const formatDayKey = dateFormat.formatDayKey ?? ((value: string | null | undefined) => String(value ?? ''));
+  const { data: vehicles, isLoading: vehiclesLoading, error: vehiclesError } = useVehicles();
+  const id = vehicleId ?? config?.vehicleId ?? vehicles?.[0]?.id ?? 0;
 
+  const query = useEnergyStats(id > 0 ? String(id) : null);
   const {
-    data, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch, } = useEnergyStats(id > 0 ? String(id) : null);
+    data,
+    isLoading,
+    error,
+    isFetching,
+    isStale,
+    isError,
+    dataUpdatedAt,
+    refetch,
+  } = query;
 
-  const { unitPrefs, formatEnergy } = useUnits();
-  const toEfficiencyDisplay = (whPerM: number) => unitPrefs.distance === 'mi' ? whPerM * 1609.344 : whPerM * 1000;
+  const loading = isLoading || (!id && vehiclesLoading);
+  const queryError = error ?? (!id ? vehiclesError : null);
+  const dataState = useDataState({
+    ...query,
+    data: data ?? (loading || queryError || isError ? undefined : null),
+    error: queryError,
+  }, {
+    provenance: 'historical',
+    partial: !!data && [
+      data.total_energy_used_wh,
+      data.total_energy_charged_wh,
+      data.avg_efficiency_wh_per_m,
+      data.co2_saved_kg,
+    ].some((value) => knownNumber(value) == null),
+  });
 
-  const efficiencyUnit = unitPrefs.distance === 'mi' ? 'Wh/mi' : 'Wh/km';
-
+  const { unitPrefs } = useUnits();
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 3;
-
-  const dailyBreakdown = data?.daily_breakdown ?? [];
+  const usedWh = knownNumber(data?.total_energy_used_wh);
+  const chargedWh = knownNumber(data?.total_energy_charged_wh);
+  const efficiencyWhPerM = knownNumber(data?.avg_efficiency_wh_per_m);
+  const co2Kg = knownNumber(data?.co2_saved_kg);
 
   const chartData = useMemo(
-    () => dailyBreakdown.map((d) => ({
-      date: d.date,
-      energy: d.energy_wh ?? 0,
+    () => buildEnergyChartData(data?.daily_breakdown, unitPrefs.energy).map((point) => ({
+      ...point,
+      date: formatDayKey(point.date, { style: 'short' }),
     })),
-    [dailyBreakdown],
+    [data?.daily_breakdown, unitPrefs.energy, formatDayKey],
   );
+  const hasChartData = chartData.some((point) => point.energy != null);
 
-  const hasData = !!data;
-  const hasChartData = chartData.length > 0;
+  const axisLabels = useMemo(
+    () => [0, ...chartData.map((point) => point.energy)]
+      .filter((value): value is number => value != null && Number.isFinite(value))
+      .map((value) => fmtNumber(value)),
+    [chartData, fmtNumber],
+  );
+  const axisWidth = useMeasuredAxisWidth({
+    labels: axisLabels,
+    fontSize: size.cols >= 3 ? 11 : 10,
+    minWidth: 40,
+    padding: 20,
+    enabled: !isCompact,
+  });
 
-  // Build stat items for the grid
-  const stats = useMemo((): StatGridItem[] => {
-    if (!data) return [];
-
-    const items: StatGridItem[] = [
-      {
-        label: t('widget.energyStats.totalUsed', 'Total Used'),
-        value: formatEnergy(data.total_energy_used_wh ?? 0, { precision: 1 }),
-        icon: <Zap className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.energyStats.totalCharged', 'Total Charged'),
-        value: formatEnergy(data.total_energy_charged_wh ?? 0, { precision: 1 }),
-        icon: <BatteryCharging className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.energyStats.avgEfficiency', 'Avg Efficiency'),
-        value: fmtNumber(toEfficiencyDisplay(data.avg_efficiency_wh_per_m ?? 0), 1),
-        unit: efficiencyUnit,
-        icon: <TrendingUp className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.energyStats.co2Saved', 'CO₂ Saved'),
-        value: fmtNumber(data.co2_saved_kg ?? 0, 1),
-        unit: 'kg',
-        icon: <Leaf className="h-3.5 w-3.5" />,
-      },
-    ];
-
-    if (isWide) {
-      items.push(
-        {
-          label: t('widget.energyStats.totalCost', 'Total Cost'),
-          value: fmtNumber(data.total_cost ?? 0, 2),
-          unit: '$',
-          icon: <DollarSign className="h-3.5 w-3.5" />,
-        },
-        {
-          label: t('widget.energyStats.netBalance', 'Net Energy'),
-          value: formatEnergy((data.total_energy_charged_wh ?? 0) - (data.total_energy_used_wh ?? 0), { precision: 1 }),
-          icon: <Route className="h-3.5 w-3.5" />,
-        },
-      );
-    }
-
-    return items;
-  }, [data, isWide, toEfficiencyDisplay, efficiencyUnit, formatEnergy, t]);
+  const handleRefresh = useCallback(() => {
+    void refetch();
+  }, [refetch]);
 
   const shellProps = {
-    loading: isLoading,
-    error: error ? String(error) : null,
+    title: t('widget.energyStats.title', 'Energy stats'),
+    icon: <Zap className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
+    loading,
+    dataState,
+    loadingContent: <Skeleton className="h-full min-h-16 rounded-shape-sm" />,
     updatedAt: dataUpdatedAt,
     isFetching,
     isStale,
     isError,
-    onRefresh: () => refetch(),
+    onRefresh: handleRefresh,
   };
 
-  // ── Compact (1×2): large number only ──
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
-        {hasData ? (
-          <div className="h-full flex flex-col items-center justify-center gap-0.5 min-h-[44px]">
-            <AnimatedNumber
-              value={(data.total_wh ?? 0) / 1000}
-              className="text-2xl font-bold text-[var(--text-primary)]"
-            />
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {unitPrefs.energy}
-            </span>
-          </div>
+      <WidgetShell {...shellProps}>
+        {data ? (
+          <WidgetBigNumber
+            value={usedWh == null ? null : fmtNumber(convertEnergyFromSI(usedWh, unitPrefs.energy), unitPrefs.energy === 'kWh' ? 1 : 0)}
+            unit={unitPrefs.energy}
+            label={t('widget.energyStats.totalUsed', 'Total used')}
+            animated={false}
+            decimals={unitPrefs.energy === 'kWh' ? 1 : 0}
+            align="center"
+          />
         ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+          <EmptyState
+            variant="informational"
             icon={<Zap className="h-5 w-5" />}
             message={t('widget.energyStats.noData', 'No energy data available')}
             className="py-4"
@@ -135,73 +163,94 @@ export default function EnergyStatsWidget({ vehicleId, size }: WidgetProps) {
     );
   }
 
-  // ── Standard (2×4) / Wide (3×4+) ──
-  const tick = isWide ? axisTick : axisTickSm;
+  const secondaryStats = [
+    {
+      label: t('widget.energyStats.totalCharged', 'Total charged'),
+      value: chargedWh == null ? null : fmtNumber(convertEnergyFromSI(chargedWh, unitPrefs.energy), 1),
+      unit: chargedWh == null ? undefined : unitPrefs.energy,
+    },
+    {
+      label: t('widget.energyStats.avgEfficiency', 'Avg efficiency'),
+      value: efficiencyWhPerM == null ? null : formatEnergyPerDistance(efficiencyWhPerM, unitPrefs),
+    },
+    {
+      label: t('widget.energyStats.co2Saved', 'CO₂ saved'),
+      value: co2Kg == null ? null : fmtNumber(co2Kg),
+      unit: co2Kg == null ? undefined : 'kg',
+    },
+  ];
 
   return (
-    <WidgetShell
-      title={t('widget.energyStats.title', 'Energy Stats')}
-      icon={<Zap className="h-3.5 w-3.5 text-amber-400" />}
-      {...shellProps}
-    >
-      {hasData ? (
-        <div className="flex h-full flex-col gap-3">
-          {/* Area chart: daily energy usage */}
-          {hasChartData && (
-            <div className="min-h-0 flex-1">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={chartMargin} {...chartAnimation}>
-                  {chartGrid}
-                  <XAxis
-                    dataKey="date"
-                    tick={tick}
-                    tickLine={false}
-                    axisLine={false}
-                  />
-                  <YAxis
-                    tick={tick}
-                    tickLine={false}
-                    axisLine={false}
-                    width={40}
-                    tickFormatter={(v: number) => fmt(v, 1)}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      background: 'rgba(0,0,0,0.85)',
-                      border: '1px solid rgba(255,255,255,0.1)',
-                      borderRadius: 8,
-                      fontSize: 12,
-                    }}
-                    formatter={(value: number) => [
-                      `${fmtNumber(value, 2)} kWh`,
-                      t('widget.energyStats.dailyUsage', 'Daily Usage'),
-                    ]}
-                    cursor={{ fill: 'rgba(255,255,255,0.04)' }}
-                  />
-                  <defs>
-                    <linearGradient id={GRADIENT_ID} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.4} />
-                      <stop offset="95%" stopColor="#f59e0b" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <Area
-                    type="monotone"
-                    dataKey="energy"
-                    stroke="#f59e0b"
-                    strokeWidth={2}
-                    fill={`url(#${GRADIENT_ID})`}
-                    name={t('widget.energyStats.energyKwh', 'Energy (kWh)')}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-
-          {/* Stat cards grid */}
-          <WidgetStatGrid stats={stats} cols={isWide ? 3 : 2} />
+    <WidgetShell {...shellProps}>
+      {data ? (
+        <div className="flex h-full min-h-0 flex-col gap-3">
+          <div className="shrink-0 space-y-3">
+          <WidgetBigNumber
+            value={usedWh == null ? null : fmtNumber(convertEnergyFromSI(usedWh, unitPrefs.energy), unitPrefs.energy === 'kWh' ? 1 : 0)}
+            unit={unitPrefs.energy}
+            label={usedWh == null ? undefined : t('widget.energyStats.totalUsed', 'Total used')}
+            animated={false}
+            align="start"
+          />
+          <WidgetStatGrid
+            cols={3}
+            maxPerRow={3}
+            stats={secondaryStats}
+          />
+          </div>
+          <div className="min-h-0 flex-1">
+          <WidgetChartSummary
+            yAxisLabel={unitPrefs.energy}
+            stats={[]}
+            chart={
+              <EmbeddedChart
+                empty={!hasChartData}
+                emptyMessage={t('widget.energyStats.noData', 'No energy data available')}
+                title={t('widget.energyStats.title', 'Energy stats')}
+                ariaLabel={t('widget.energyStats.chartAria', 'Daily driving energy usage')}
+                data={chartData}
+                dataColumns={[
+                  { key: 'date', label: t('widget.energyStats.date', 'Date') },
+                  { key: 'energy', label: `${t('widget.energyStats.dailyUsage', 'Daily usage')} (${unitPrefs.energy})` },
+                ]}
+                className="h-full min-h-0"
+                viewportClassName="min-h-0 sm:min-h-0"
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData} margin={{ ...chartMargin, left: 4 }} {...chartAnimation}>
+                    {chartGrid}
+                    <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ fontSize: 10 }} />
+                    <YAxis
+                      tickLine={false}
+                      axisLine={false}
+                      width={axisWidth}
+                      tickFormatter={(value: number) => fmtNumber(value)}
+                      tick={{ fontSize: size.cols >= 3 ? 11 : 10 }}
+                    />
+                    <Tooltip
+                      content={<ChartTooltip />}
+                      formatter={(value: number) => [
+                        `${fmtNumber(value)} ${unitPrefs.energy}`,
+                        t('widget.energyStats.dailyUsage', 'Daily usage'),
+                      ]}
+                      cursor={{ fill: chartTokens.gridStroke }}
+                    />
+                    <Bar
+                      dataKey="energy"
+                      fill={chartTokens.series[2]}
+                      radius={[3, 3, 0, 0]}
+                      name={t('widget.energyStats.dailyUsage', 'Daily usage')}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+            }
+          />
+          </div>
         </div>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<Zap className="h-5 w-5" />}
           message={t('widget.energyStats.noData', 'No energy data available')}
           className="py-4"

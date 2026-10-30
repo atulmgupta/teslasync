@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -32,6 +33,10 @@ type DB struct {
 // connectivity with a 10-second ping, and returns the wrapped pool. The caller
 // should defer DB.Close to release connections on shutdown.
 func New(ctx context.Context, cfg config.DatabaseConfig) (*DB, error) {
+	if cfg.MaxConns <= 0 || cfg.MaxConns > math.MaxInt32 ||
+		cfg.MinConns < 0 || cfg.MinConns > math.MaxInt32 || cfg.MinConns > cfg.MaxConns {
+		return nil, fmt.Errorf("invalid database pool bounds: min=%d max=%d", cfg.MinConns, cfg.MaxConns)
+	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
@@ -69,6 +74,7 @@ func New(ctx context.Context, cfg config.DatabaseConfig) (*DB, error) {
 	}
 
 	stats := pool.Stat()
+	observePoolStats(stats)
 	log.Info().
 		Str("host", cfg.Host).
 		Int("max_conns", cfg.MaxConns).
@@ -119,6 +125,7 @@ func (db *DB) Health(ctx context.Context) error {
 	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	err := db.Pool.Ping(checkCtx)
+	observePoolStats(db.Pool.Stat())
 	if err != nil {
 		tracing.EndSpan(span, err)
 	}
@@ -132,6 +139,7 @@ func (db *DB) WithTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	defer span.End()
 
 	tx, err := db.Pool.Begin(ctx)
+	observePoolStats(db.Pool.Stat())
 	if err != nil {
 		tracing.EndSpan(span, err)
 		return fmt.Errorf("begin tx: %w", err)
@@ -155,6 +163,7 @@ func (db *DB) WithTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 // Stats returns current connection pool statistics for monitoring.
 func (db *DB) Stats() map[string]interface{} {
 	s := db.Pool.Stat()
+	observePoolStats(s)
 	return map[string]interface{}{
 		"total_conns":    s.TotalConns(),
 		"idle_conns":     s.IdleConns(),
@@ -168,13 +177,17 @@ func (db *DB) Stats() map[string]interface{} {
 // acquire counters useful for diagnosing connection exhaustion.
 func (db *DB) PoolStats() map[string]interface{} {
 	s := db.Pool.Stat()
+	observePoolStats(s)
 	return map[string]interface{}{
 		"total_conns":            s.TotalConns(),
 		"idle_conns":             s.IdleConns(),
 		"acquired_conns":         s.AcquiredConns(),
 		"constructing_conns":     s.ConstructingConns(),
 		"max_conns":              s.MaxConns(),
+		"acquire_count":          s.AcquireCount(),
+		"acquire_duration_ms":    s.AcquireDuration().Milliseconds(),
 		"empty_acquire_count":    s.EmptyAcquireCount(),
+		"empty_acquire_wait_ms":  s.EmptyAcquireWaitTime().Milliseconds(),
 		"canceled_acquire_count": s.CanceledAcquireCount(),
 	}
 }

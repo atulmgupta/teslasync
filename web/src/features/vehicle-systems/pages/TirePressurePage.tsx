@@ -1,56 +1,51 @@
+import * as palette from '@/lib/colors';
 import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useQuery } from '@tanstack/react-query';
-import {
-  Gauge, AlertTriangle, TrendingDown, Activity, Clock, AlertCircle,
-} from 'lucide-react';
+import { AlertTriangle } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Badge, DataTable, useSortToggle, type Column } from '@/components/ui';
-import { RangePicker, VehicleSelect } from '@/components/forms';
-import { useRangeState } from '@/hooks/useRangeState';
-import { MetricCard } from '@/components/data-display';
-import {
-  RadialGauge, ChartTooltip, CHART_COLORS, AREA_DEFAULTS,
-  LineChart, Line, XAxis, YAxis, CartesianGrid,
-  Tooltip, ResponsiveContainer, Legend,
-} from '@/components/charts';
-import { Skeleton, EmptyState, AlertBanner } from '@/components/feedback';
-import { getErrorMessage } from '@/lib/errorMessage';
+import { PageLayout, CardGrid } from '@/components/layout';
+import { Badge, useSortToggle, type Column } from '@/components/ui';
+import { AlertBanner } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { deriveDataState } from '@/api/dataState';
+import {
+  PressureSummary, PressureCurrentCard, PressureHistoryCard, PressureHistoryTable,
+  readPressurePa, summarisePressure, chronologicalPressure, pressureChartRows,
+  PRESSURE_THRESHOLDS_PA,
+} from '../components/pressure-modernization';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import { useRangeState } from '@/hooks/useRangeState';
 import { useUnits } from '@/hooks/useUnits';
-import { convertPressureFromSI } from '@/lib/unitConversion';
-import { formatDateTime } from '@/lib/dateFormat';
-import { fmtNumber } from '@/lib/numberFormat';
-import { cn } from '@/lib/cn';
-import { request } from '@/api/client';
-import { AITirePressureTrendReasoning } from '@/components/ai/AITirePressureTrendReasoning';
+import { usePressureFormat } from '@/hooks/usePressureFormat';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { gaugeTone } from '@/lib/tokens';
+
+import {
+  usePressurePageLatest, usePressurePageHistory, type TirePressureReading,
+} from '@/api/hooks/usePressurePage';
+import { AITirePressureTrendReasoning } from '@/components/ai';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 /* ------------------------------------------------------------------ */
 /*  Types (snake_case from backend)                                    */
 /* ------------------------------------------------------------------ */
 
-interface TirePressureReading {
-  id: number;
-  vehicle_id: number;
-  front_left: number;
-  front_right: number;
-  rear_left: number;
-  rear_right: number;
-  tpms_hard_warnings?: string | null;
-  tpms_soft_warnings?: string | null;
-  created_at: string;
-}
+export type { TirePressureReading } from '@/api/hooks/usePressurePage';
 
 /* ------------------------------------------------------------------ */
 /*  Constants & helpers                                                */
 /* ------------------------------------------------------------------ */
 
-/** Check if a TPMS warning JSON string contains any true value. */
-function hasTpmsWarning(val: string | null | undefined): boolean {
+/**
+ * Check if a TPMS warning JSON string contains any true value.
+ *
+ * Exported (with the other pure helpers below) so the corner-status /
+ * normalisation logic can be unit-tested in isolation without mounting the
+ * whole page. The page's public surface is still the default export.
+ */
+export function hasTpmsWarning(val: string | null | undefined): boolean {
   if (!val) return false;
   try {
     const parsed = JSON.parse(val) as Record<string, boolean>;
@@ -62,28 +57,28 @@ function hasTpmsWarning(val: string | null | undefined): boolean {
 }
 
 // Thresholds in Pascals (SI). Backend `signal_log` stores TpmsPressure
-// values in Pa; units.ToSI converts both bar and psi inputs to Pa per
+// values in Pa; units.ToSI converts the fixed-bar TPMS wire inputs to Pa per
 // `internal/tesla/units/units.go`.
 // 1 bar = 100_000 Pa, 1 psi ≈ 6894.757 Pa.
-const NORMAL_MIN_PA = 250_000; // 2.5 bar
-const NORMAL_MAX_PA = 350_000; // 3.5 bar
-const SOFT_LOW_PA = 200_000; // 2.0 bar
-const SOFT_HIGH_PA = 400_000; // 4.0 bar
-const GAUGE_MAX_PA = 500_000; // 5.0 bar
+// Domain shown on the per-tyre threshold bars. A mounted tyre never reaches
+// 0 Pa, so anchoring the track at zero would spend most of its width on
+// states that cannot physically occur and compress the band that matters
+// (2.0-4.0 bar) into a sliver. These sit just outside the critical
+// thresholds so the reader always sees the edges they could drift toward.
+const {
+  normalMin: NORMAL_MIN_PA,
+  normalMax: NORMAL_MAX_PA,
+  softLow: SOFT_LOW_PA,
+  softHigh: SOFT_HIGH_PA,
+  domainMin: DOMAIN_MIN_PA,
+  domainMax: DOMAIN_MAX_PA,
+} = PRESSURE_THRESHOLDS_PA;
 
 /**
- * Interim adapter that coerces a raw TPMS value to Pa.
- *
- * Background: when `vehicle_unit_history` lacks a row for a vehicle, the
- * codec cannot run `units.ToSI` on TpmsPressure* atomics. The raw codec
- * value (bar for metric vehicles, psi for imperial) lands in `signal.Store`,
- * and the `/tire-pressure/latest` handler echoes it back verbatim. The bug
- * surfaced as gauges showing ~0 with all-critical badges, which reads as
- * "vehicle is broken" rather than "vehicle unit context is missing".
- *
- * Until the source-unit gap is fixed, this helper detects the three
- * plausible source units by value range and normalises to Pa so the page
- * renders accurate readings today.
+ * @deprecated Compatibility export for the inherited helper tests only.
+ * Production rendering reads canonical Pa without magnitude-based guessing.
+ * The live fixed-bar ToSI producer supersedes this adapter's old source-unit
+ * assumptions. Do not add call sites or use this as a wire contract.
  *
  * Ranges (typical passenger car tire pressures):
  *   - Pa     : 150_000–500_000   → return as-is
@@ -92,7 +87,7 @@ const GAUGE_MAX_PA = 500_000; // 5.0 bar
  *   - bar    : 1.5–5             → multiply by 100_000
  *   - 0/null : missing reading   → return 0
  */
-function normaliseTpmsToPa(raw: number | null | undefined): number {
+export function normaliseTpmsToPa(raw: number | null | undefined): number {
   if (raw == null || !Number.isFinite(raw) || raw <= 0) return 0;
   if (raw >= 50_000) return raw; // already Pa
   if (raw >= 100) return raw * 1_000; // kPa
@@ -100,16 +95,22 @@ function normaliseTpmsToPa(raw: number | null | undefined): number {
   return raw * 100_000; // bar (covers 0.5..10)
 }
 
-const TIRE_POSITIONS = ['fl', 'fr', 'rl', 'rr'] as const;
-type TirePosition = (typeof TIRE_POSITIONS)[number];
+export const TIRE_POSITIONS = ['fl', 'fr', 'rl', 'rr'] as const;
+export type TirePosition = (typeof TIRE_POSITIONS)[number];
 
+// English fallbacks; the visible labels are resolved through i18n at the
+// render boundary via `tireLabel(pos)` so translators can localise each
+// corner without touching this map.
 const TIRE_LABELS: Record<TirePosition, string> = {
-  fl: 'Front Left',
-  fr: 'Front Right',
-  rl: 'Rear Left',
-  rr: 'Rear Right',
+  fl: 'Front left',
+  fr: 'Front right',
+  rl: 'Rear left',
+  rr: 'Rear right',
 };
 
+export type PressureStatus = 'normal' | 'low' | 'high' | 'critical';
+
+// English fallbacks for the four status buckets; resolved via `statusLabel`.
 const STATUS_LABELS: Record<PressureStatus, string> = {
   normal: 'Normal',
   low: 'Low',
@@ -117,13 +118,13 @@ const STATUS_LABELS: Record<PressureStatus, string> = {
   critical: 'Critical',
 };
 
-const PRESET_IDS = ['7d', '30d', '90d', 'mtd', 'ytd', 'all'];
 
-function getTirePressureValue(
+
+export function getTirePressureValue(
   reading: TirePressureReading,
   pos: TirePosition,
 ): number {
-  const map: Record<TirePosition, number> = {
+  const map: Record<TirePosition, number | null | undefined> = {
     fl: reading.front_left,
     fr: reading.front_right,
     rl: reading.rear_left,
@@ -132,15 +133,15 @@ function getTirePressureValue(
   return normaliseTpmsToPa(map[pos]);
 }
 
-type PressureStatus = 'normal' | 'low' | 'high' | 'critical';
-
-function pressureColor(pa: number): string {
-  if (pa >= NORMAL_MIN_PA && pa <= NORMAL_MAX_PA) return '#10b981';
-  if (pa >= SOFT_LOW_PA && pa <= SOFT_HIGH_PA) return '#f59e0b';
-  return '#ef4444';
+// Preserve the inherited helper's exact test contract. Production band colors
+// use shared semantic tokens below, never this fixed compatibility palette.
+export function pressureColor(pa: number): string {
+  if (pa >= NORMAL_MIN_PA && pa <= NORMAL_MAX_PA) return palette.COLOR.GOOD;
+  if (pa >= SOFT_LOW_PA && pa <= SOFT_HIGH_PA) return palette.COLOR.WARN;
+  return palette.COLOR.BAD;
 }
 
-function pressureStatus(pa: number): PressureStatus {
+export function pressureStatus(pa: number): PressureStatus {
   if (pa < SOFT_LOW_PA) return 'critical';
   if (pa < NORMAL_MIN_PA) return 'low';
   if (pa > SOFT_HIGH_PA) return 'critical';
@@ -148,7 +149,7 @@ function pressureStatus(pa: number): PressureStatus {
   return 'normal';
 }
 
-function statusVariant(
+export function statusVariant(
   status: PressureStatus,
 ): 'success' | 'warning' | 'danger' {
   switch (status) {
@@ -162,115 +163,132 @@ function statusVariant(
 }
 
 /* ------------------------------------------------------------------ */
-/*  Chart helpers                                                      */
-/* ------------------------------------------------------------------ */
-
-interface ChartDatum {
-  time: string;
-  fl: number;
-  fr: number;
-  rl: number;
-  rr: number;
-}
-
-const LINE_COLORS: Record<TirePosition, string> = {
-  fl: CHART_COLORS[0],
-  fr: CHART_COLORS[2],
-  rl: CHART_COLORS[1],
-  rr: CHART_COLORS[3],
-};
-
-/* ------------------------------------------------------------------ */
 /*  Page component                                                     */
 /* ------------------------------------------------------------------ */
 
 export default function TirePressurePage() {
+  const { fmtNumber, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('tirePressure.title', 'Tire Pressure'));
+  usePageTitle(t('tirePressure.title', 'Tire pressure'));
   const { unitPrefs } = useUnits();
-  const pressureUnit = unitPrefs.pressure;
+  const { pressureUnit, toPressureValue } = usePressureFormat();
+  const { formatDateTime } = useDateFormat();
+
+  // i18n label resolvers — keep the English constant as the fallback so
+  // untranslated locales still render a meaningful corner / status name.
+  const tireLabel = useCallback(
+    (pos: TirePosition) => t(`tirePressure.tire.${pos}`, TIRE_LABELS[pos]),
+    [t],
+  );
+  const statusLabel = useCallback(
+    (status: PressureStatus) =>
+      t(`tirePressure.status.${status}`, STATUS_LABELS[status]),
+    [t],
+  );
 
   // Backend `front_left`/`front_right`/`rear_left`/`rear_right` arrive
-  // in Pa (SI). `convertPressureFromSI` expects kPa, so divide by 1000
-  // at the boundary.
-  const pressureDisplayValue = (pa: number) =>
-    convertPressureFromSI(pa / 1000, unitPrefs.pressure);
+  // in Pa (SI). usePressureFormat owns the Pa-to-kPa bridge required by
+  // convertPressureFromSI; do not divide again or guess units by magnitude.
+  const pressureDisplayValue = useCallback(
+    (pa: number) => toPressureValue(pa) ?? Number.NaN,
+    [toPressureValue],
+  );
 
-  const gaugeMax = pressureDisplayValue(GAUGE_MAX_PA);
+  // Qualitative regions of the pressure domain, in display units. Edges and
+  // semantic colors derive from the same pressureStatus()/statusVariant()
+  // mapping as the status Badge. The shared palette follows saved themes;
+  // labels remain explicit so color is never the only carrier of meaning.
+  const pressureDomain = useMemo(
+    () => ({
+      min: pressureDisplayValue(DOMAIN_MIN_PA),
+      max: pressureDisplayValue(DOMAIN_MAX_PA),
+    }),
+    [pressureDisplayValue],
+  );
+
+  const pressureBands = useMemo(() => {
+    const edges = [
+      DOMAIN_MIN_PA,
+      SOFT_LOW_PA,
+      NORMAL_MIN_PA,
+      NORMAL_MAX_PA,
+      SOFT_HIGH_PA,
+      DOMAIN_MAX_PA,
+    ];
+    return edges.slice(0, -1).map((fromPa, i) => {
+      const toPa = edges[i + 1];
+      const midPa = (fromPa + toPa) / 2;
+      return {
+        from: pressureDisplayValue(fromPa),
+        to: pressureDisplayValue(toPa),
+        color: `color-mix(in srgb, ${gaugeTone[statusVariant(pressureStatus(midPa))]} 55%, transparent)`,
+        label: statusLabel(pressureStatus(midPa)),
+      };
+    });
+  }, [pressureDisplayValue, statusLabel]);
 
   // Header VehiclePicker is the source of truth.
   const { vehicleId: activeVehicleId } = useSelectedVehicle();
-  const { start, end, setRange } = useRangeState({
-    persistKey: 'tire-pressure.range',
-    defaultPresetId: '30d',
-  });
+  const { startInstant, endInstantExclusive } = useRangeState();
 
   /* ---- API queries ---- */
 
+  const latestQuery = usePressurePageLatest(activeVehicleId);
   const {
     data: latest,
     isLoading: loadingLatest,
-    error: latestError,
-  } = useQuery({
-    queryKey: ['tire-pressure-latest', activeVehicleId],
-    queryFn: () =>
-      request<TirePressureReading>(
-        `/tire-pressure/latest?vehicle_id=${activeVehicleId}`,
-      ),
-    enabled: activeVehicleId !== null,
-  });
+  } = latestQuery;
 
-  const { data: history, isLoading: loadingHistory, error: historyError } = useQuery({
-    queryKey: ['tire-pressure-history', activeVehicleId, start, end],
-    queryFn: () =>
-      request<TirePressureReading[]>(
-        `/tire-pressure?vehicle_id=${activeVehicleId}&start=${start}&end=${end}`,
-      ),
-    enabled: activeVehicleId !== null,
+  const historyQuery = usePressurePageHistory(activeVehicleId, startInstant, endInstantExclusive);
+  const {
+    data: history,
+    isLoading: loadingHistory,
+  } = historyQuery;
+  const latestState = deriveDataState(latestQuery, {
+    provenance: 'cached',
+    unavailable: latest == null,
+    partial: latest != null && TIRE_POSITIONS.some(pos => readPressurePa(latest, pos) == null),
   });
-
-  const anyError = [latestError, historyError].find(Boolean);
+  const historyState = deriveDataState(historyQuery, {
+    provenance: 'historical',
+    unavailable: !history?.length,
+  });
+  const dataSources = useMemo(
+    () => [
+      {
+        id: 'latest-tire-pressure',
+        label: t('dataSources.labels.liveTirePressure', 'Latest tire pressure'),
+        query: latestQuery,
+        enabled: activeVehicleId !== null,
+      },
+      {
+        id: 'tire-pressure-history',
+        label: t('dataSources.labels.tirePressureHistory', 'Tire pressure history'),
+        query: historyQuery,
+        enabled: activeVehicleId !== null,
+      },
+    ],
+    [activeVehicleId, historyQuery, latestQuery, t],
+  );
 
   /* ---- Derived data ---- */
 
-  const hasWarning = hasTpmsWarning(latest?.tpms_hard_warnings) || hasTpmsWarning(latest?.tpms_soft_warnings);
+  const hardWarning = hasTpmsWarning(latest?.tpms_hard_warnings);
+  const softWarning = hasTpmsWarning(latest?.tpms_soft_warnings);
+  const hasWarning = hardWarning || softWarning;
 
-  const summaryStats = useMemo(() => {
-    if (!latest) return null;
-    const values = TIRE_POSITIONS.map((p) => getTirePressureValue(latest, p));
-    const avg = values.reduce((sum, v) => sum + v, 0) / values.length;
-    const min = Math.min(...values);
-    const warningCount = values.filter(
-      (v) => v < NORMAL_MIN_PA || v > NORMAL_MAX_PA,
-    ).length;
-    return { avg, min, warningCount };
-  }, [latest]);
+  const summaryStats = useMemo(() => summarisePressure(latest), [latest]);
 
   // Canonical chronological order (oldest first). The /tire-pressure endpoint
   // forwards rows in StateReader.Timeline order (ASC) but the contract doesn't
   // pin that, so we sort defensively here. This becomes the single source of
   // truth for both the chart (renders left=oldest, right=newest) and the
   // newest-first table derivation below.
-  const historyAsc = useMemo<TirePressureReading[]>(() => {
-    if (!history?.length) return [];
-    return [...history].sort((a, b) =>
-      (a.created_at ?? '').localeCompare(b.created_at ?? ''),
-    );
-  }, [history]);
-
-  const chartData: ChartDatum[] = useMemo(() => {
-    if (historyAsc.length === 0) return [];
-    return historyAsc.map((r) => ({
-      time: formatDateTime(r.created_at),
-      fl: pressureDisplayValue(normaliseTpmsToPa(r.front_left)),
-      fr: pressureDisplayValue(normaliseTpmsToPa(r.front_right)),
-      rl: pressureDisplayValue(normaliseTpmsToPa(r.rear_left)),
-      rr: pressureDisplayValue(normaliseTpmsToPa(r.rear_right)),
-    }));
-    // unitPrefs.pressure is the only relevant primitive dep — depending on
-    // the closure-captured `pressureDisplayValue` would also work but referencing
-    // the primitive keeps the dep list stable for memo invalidation.
-  }, [historyAsc, unitPrefs.pressure]);
+  const historyAsc = useMemo(() => chronologicalPressure(history), [history]);
+  const chartData = useMemo(
+    () => pressureChartRows(historyAsc, toPressureValue, formatDateTime),
+    [historyAsc, toPressureValue, formatDateTime],
+  );
 
   // Newest entry in the selected range — used to populate "Last Updated"
   // because /tire-pressure/latest returns only field values (no timestamp).
@@ -284,7 +302,7 @@ export default function TirePressurePage() {
   /* ---- Table sort: newest-first by default, all sortable columns wired ---- */
 
   // Accessor used by useSortToggle to extract a comparable value per
-  // column key. Numeric tire columns sort by their normalised Pa value so
+  // column key. Numeric tire columns sort by their canonical Pa value so
   // the Badge-wrapped renders sort by magnitude, not by Badge label text.
   const sortAccessor = useCallback(
     (row: TirePressureReading, key: string): number | string => {
@@ -295,7 +313,9 @@ export default function TirePressurePage() {
         case 'fr':
         case 'rl':
         case 'rr':
-          return getTirePressureValue(row, key);
+          // Keep missing readings before measured positives, as in the
+          // inherited sort. This comparator sentinel is never displayed.
+          return readPressurePa(row, key) ?? 0;
         default:
           return '';
       }
@@ -319,20 +339,33 @@ export default function TirePressurePage() {
     () => [
       {
         key: 'created_at',
-        header: t('Time'),
+        header: t('tirePressure.col.time', 'Time'),
         render: (row: TirePressureReading) => formatDateTime(row.created_at),
         sortable: true,
       },
       ...TIRE_POSITIONS.map(
         (pos): Column<TirePressureReading> => ({
           key: pos,
-          header: `${TIRE_LABELS[pos]} (${pressureUnit})`,
+          align: 'right',
+          filterValue: (row) => {
+            return readPressurePa(row, pos);
+          },
+          filterValueLabel: (_value, row) => {
+            const value = readPressurePa(row, pos);
+            return value != null ? `${fmtNumber(pressureDisplayValue(value))} ${pressureUnit}` : '—';
+          },
+          header: `${tireLabel(pos)} (${pressureUnit})`,
           render: (row: TirePressureReading) => {
-            const val = getTirePressureValue(row, pos);
-            const status = pressureStatus(val);
+            const val = readPressurePa(row, pos);
             return (
-              <Badge variant={statusVariant(status)} size="sm">
-                {fmtNumber(pressureDisplayValue(val ?? 0))}
+              <Badge variant={val != null ? statusVariant(pressureStatus(val)) : 'neutral'} size="sm">
+                {val != null
+                  ? t('tirePressure.pressureWithStatus', '{{value}} {{unit}} · {{status}}', {
+                      value: fmtNumber(pressureDisplayValue(val)),
+                      unit: pressureUnit,
+                      status: statusLabel(pressureStatus(val)),
+                    })
+                  : t('tirePressure.unknownPressure', '— · Unknown')}
               </Badge>
             );
           },
@@ -341,260 +374,119 @@ export default function TirePressurePage() {
       ),
       {
         key: 'warnings',
-        header: t('Warnings'),
+        header: t('tirePressure.col.warnings', 'Warnings'),
         render: (row: TirePressureReading) => {
           if (hasTpmsWarning(row.tpms_hard_warnings)) {
             return (
               <Badge variant="danger" size="sm" dot>
-                {t('Hard Warning')}
+                {t('tirePressure.warn.hardShort', 'Hard warning')}
               </Badge>
             );
           }
           if (hasTpmsWarning(row.tpms_soft_warnings)) {
             return (
               <Badge variant="warning" size="sm" dot>
-                {t('Soft Warning')}
+                {t('tirePressure.warn.softShort', 'Soft warning')}
               </Badge>
             );
           }
+          // The current Go mapping does not project TPMS flags. Their absence
+          // is unknown, not affirmative evidence of an OK vehicle.
+          if (row.tpms_hard_warnings == null || row.tpms_soft_warnings == null) {
+            return <Badge variant="neutral" size="sm">—</Badge>;
+          }
           return (
             <Badge variant="success" size="sm">
-              {t('Ok')}
+              {t('tirePressure.warn.ok', 'OK')}
             </Badge>
           );
         },
       },
     ],
-    [t],
+    // pressureUnit rebuilds the render closures with the correct display unit
+    // when the user flips their pressure preference; between changes the deps
+    // are stable so the columns keep their identity.
+    [t, tireLabel, statusLabel, pressureUnit, fmtNumber, pressureDisplayValue, formatDateTime],
   );
 
   /* ---- Render ---- */
 
-  const isLoading = loadingLatest && !latest;
-
   return (
-    <PageContainer
-      title={t('tirePressure.title', 'Tire Pressure')}
-      subtitle={t('tirePressure.subtitle', 'Monitor tire pressure readings and history')}
-      loading={isLoading}
-      error={latestError as Error | null}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect ariaLabel={t('tirePressure.selectVehicle', 'Select vehicle')} className="w-44" />
-          <RangePicker
-            value={{ start, end }}
-            onChange={setRange}
-            presetIds={PRESET_IDS}
-            align="end"
-            triggerTestId="tire-pressure-range"
-          />
-        </div>
-      }
+    <PageLayout
+      title={t('tirePressure.title', 'Tire pressure')}
+      subtitle={t(
+        'tirePressure.subtitle',
+        'Monitor tire pressure readings and history',
+      )}
+      query={[latestQuery, historyQuery]}
+      dataSources={dataSources}
     >
-      {anyError && (
-        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" />}>
-          {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
+      {/* AI opt-in narration — renders nothing when the feature is disabled. */}
+      <AITirePressureTrendReasoning vehicleId={activeVehicleId ?? undefined} />
+
+      {/* TPMS warning banner — surfaced when the latest reading flags a corner. */}
+      {hasWarning && (
+        <AlertBanner
+          variant={hardWarning ? 'danger' : 'warning'}
+          icon={<AlertTriangle className="h-5 w-5" aria-hidden="true" />}
+          title={
+            hardWarning
+              ? t('tirePressure.warn.hardTitle', 'Hard TPMS warning active')
+              : t('tirePressure.warn.softTitle', 'Soft TPMS warning active')
+          }
+        >
+          {hardWarning
+            ? t(
+                'tirePressure.warn.hardBody',
+                'One or more tires need immediate attention.',
+              )
+            : t(
+                'tirePressure.warn.softBody',
+                'One or more tires are outside the recommended range.',
+              )}
         </AlertBanner>
       )}
 
+      {/* One allocated-width observer packs all four persistent groups.
+          Content components consume placement INSIDE its provider. */}
       <FadeIn>
-        <div className="mb-6">
-          <AITirePressureTrendReasoning vehicleId={activeVehicleId ?? undefined} />
-        </div>
-
-        {/* Warning banner */}
-        {hasWarning && (
-          <GlassPanel
-            className={cn(
-              'mb-6 flex items-center gap-3 px-4 py-3',
-              hasTpmsWarning(latest?.tpms_hard_warnings)
-                ? 'border-red-500/40'
-                : 'border-amber-500/40',
-            )}
-          >
-            <AlertTriangle
-              className={cn(
-                'h-5 w-5 shrink-0',
-                hasTpmsWarning(latest?.tpms_hard_warnings) ? 'text-red-400' : 'text-amber-400',
-              )}
-            />
-            <Badge variant={hasTpmsWarning(latest?.tpms_hard_warnings) ? 'danger' : 'warning'}>
-              {hasTpmsWarning(latest?.tpms_hard_warnings)
-                ? t('Hard Warning Active')
-                : t('Soft Warning Active')}
-            </Badge>
-          </GlassPanel>
-        )}
-
-        {/* 4 Tire Pressure Gauges */}
-        <GlassPanel className="mb-6 p-5">
-          <FadeIn delay={0.1}>
-            <div className="mb-3 flex items-center gap-2">
-              <Gauge className="h-5 w-5 text-cyan-400" />
-              <Badge variant="info" size="sm">
-                {t('Current Readings')}
-              </Badge>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-              {TIRE_POSITIONS.map((pos) => {
-                const value = latest
-                  ? getTirePressureValue(latest, pos)
-                  : 0;
-                const color = pressureColor(value);
-                const status = pressureStatus(value);
-
-                return (
-                  <GlassPanel
-                    key={pos}
-                    hover
-                    className="flex flex-col items-center gap-3 p-4"
-                  >
-                    {loadingLatest ? (
-                      <Skeleton height={120} className="w-full" />
-                    ) : (
-                      <>
-                        <RadialGauge
-                          value={pressureDisplayValue(value)}
-                          max={gaugeMax}
-                          label={TIRE_LABELS[pos]}
-                          unit={pressureUnit}
-                          color={color}
-                          size={120}
-                        />
-                        <Badge variant={statusVariant(status)} size="sm">
-                          {STATUS_LABELS[status]}
-                        </Badge>
-                      </>
-                    )}
-                  </GlassPanel>
-                );
-              })}
-            </div>
-          </FadeIn>
-        </GlassPanel>
-
-        {/* Summary Stats */}
-        <div className="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <MetricCard
-            label={t('Avg Pressure')}
-            value={
-              summaryStats
-                ? `${fmtNumber(pressureDisplayValue(summaryStats.avg ?? 0))} ${pressureUnit}`
-                : '—'
-            }
-            icon={<Activity className="h-5 w-5" />}
-            color="cyan"
-          />
-          <MetricCard
-            label={t('Min Pressure')}
-            value={
-              summaryStats
-                ? `${fmtNumber(pressureDisplayValue(summaryStats.min ?? 0))} ${pressureUnit}`
-                : '—'
-            }
-            icon={<TrendingDown className="h-5 w-5" />}
-            color="green"
-          />
-          <MetricCard
-            label={t('Warning Count')}
-            value={summaryStats?.warningCount ?? 0}
-            icon={<AlertTriangle className="h-5 w-5" />}
-            color="amber"
-          />
-          <MetricCard
-            label={t('Last Updated')}
-            value={lastUpdatedAt ? formatDateTime(lastUpdatedAt) : '—'}
-            icon={<Clock className="h-5 w-5" />}
-            color="purple"
-          />
-        </div>
-
-        {/* Pressure History Chart */}
-        <GlassPanel className="mb-6 p-5">
-          <FadeIn delay={0.2}>
-            <div className="mb-4 flex items-center gap-2">
-              <Gauge className="h-5 w-5 text-cyan-400" />
-              <Badge variant="info" size="sm">
-                {t('Pressure History')}
-              </Badge>
-            </div>
-
-            {loadingHistory ? (
-              <Skeleton height={300} className="w-full" />
-            ) : chartData.length === 0 ? (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Gauge className="h-8 w-8" />}
-                message={t('No History Data')}
-              />
-            ) : (
-              <ResponsiveContainer width="100%" height={300}>
-                <LineChart data={chartData}>
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    stroke="var(--glass-border)"
-                    strokeOpacity={0.5}
-                  />
-                  <XAxis
-                    dataKey="time"
-                    tick={{ fontSize: 10, fill: 'var(--text-muted)' }}
-                  />
-                  <YAxis
-                    domain={['auto', 'auto']}
-                    tick={{ fontSize: 10, fill: 'var(--text-muted)' }}
-                    tickFormatter={(v: number) => fmtNumber(v, 1)}
-                  />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
-                  {TIRE_POSITIONS.map((pos) => (
-                    <Line
-                      key={pos}
-                      {...AREA_DEFAULTS}
-                      dataKey={pos}
-                      name={TIRE_LABELS[pos]}
-                      stroke={LINE_COLORS[pos]}
-                    />
-                  ))}
-                </LineChart>
-              </ResponsiveContainer>
-            )}
-          </FadeIn>
-        </GlassPanel>
-
-        {/* History DataTable */}
-        <GlassPanel className="p-5">
-          <FadeIn delay={0.3}>
-            <div className="mb-4 flex items-center gap-2">
-              <Clock className="h-5 w-5 text-purple-400" />
-              <Badge variant="info" size="sm">
-                {t('History Table')}
-              </Badge>
-            </div>
-
-            {loadingHistory ? (
-              <Skeleton height={200} className="w-full" />
-            ) : !history?.length ? (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Clock className="h-8 w-8" />}
-                message={t('No History Data')}
-              />
-            ) : (
-              <DataTable
-                tableId="vehicle-systems:tire-pressure-history"
-                columns={historyColumns}
-                data={tableData}
-                keyExtractor={(row) => row.id}
-                sortKey={sortKey}
-                sortDir={sortDir}
-                onSort={onSort}
-                emptyMessage={t('No History Data')}
-                compact
-                pagination
-              />
-            )}
-          </FadeIn>
-        </GlassPanel>
+        <CardGrid
+          label={t('tirePressure.readings', 'Current readings and trend')}
+          items={[
+            {
+              id: 'tire-pressure-summary',
+              size: 'full',
+              content: <PressureSummary summary={summaryStats} lastUpdatedAt={lastUpdatedAt}
+                units={unitPrefs} precision={displayPrecision} locale={displayLocale} latestLoading={loadingLatest && !latest}
+                historyLoading={loadingHistory && !history}
+                retained={Boolean(latestState.refreshError || historyState.refreshError
+                  || (latestState.hasData && latestState.isRefreshBlocked)
+                  || (historyState.hasData && historyState.isRefreshBlocked))} />,
+            },
+            {
+              id: 'tire-pressure-current',
+              size: 'third',
+              content: <PressureCurrentCard source={latestState} loading={loadingLatest}
+                label={tireLabel} status={pa => statusLabel(pressureStatus(pa))}
+                unit={pressureUnit} precision={displayPrecision} format={fmtNumber}
+                domain={pressureDomain} bands={pressureBands} convert={toPressureValue} />,
+            },
+            {
+              id: 'tire-pressure-history',
+              size: 'half',
+              content: <PressureHistoryCard source={historyState} loading={loadingHistory}
+                rows={chartData} label={tireLabel} format={fmtNumber} unit={pressureUnit} />,
+            },
+            {
+              id: 'tire-pressure-table',
+              size: 'full',
+              content: <PressureHistoryTable source={historyState} loading={loadingHistory}
+                rows={tableData} columns={historyColumns} sortKey={sortKey}
+                sortDir={sortDir} onSort={onSort} />,
+            },
+          ]}
+        />
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

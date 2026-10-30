@@ -1,4 +1,9 @@
 export { StatCard } from './StatCard';
+export { StatStrip } from './stat-reference/StatStrip';
+export { StatGroup } from './stat-reference/StatGroup';
+export { useMetricPreferences } from './stat-reference/useMetricPreferences';
+export type { StatStripProps, StatGroupProps, StatMetric } from './stat-reference/types';
+export type { StatPeriod, MetricPreferences, MetricId } from '@/lib/metric-reference';
 export {
   UsageCard,
   type UsageCardProps,
@@ -11,7 +16,13 @@ export {
   type UsageCardBanner,
   type UsageCardFooterLink,
 } from './UsageCard';
-export { KVList } from './KVList';
+export { KVList, type KVItem, type KVListProps } from './KVList';
+export {
+  CompositionRail,
+  type CompositionRailProps,
+  type CompositionRailSegment,
+  type CompositionRailSize,
+} from './CompositionRail';
 export {
   Avatar,
   avatarColorIndex,
@@ -30,28 +41,65 @@ export {
 export { StatusBadge } from './StatusBadge';
 export { ProgressRing } from './ProgressRing';
 export { AnimatedNumber } from './AnimatedNumber';
-export { Timeline } from './Timeline';
+export { Timeline, type TimelineItemData, type TimelineProps } from './Timeline';
+export {
+  OrderedStepList,
+  type OrderedStep,
+  type OrderedStepAction,
+  type OrderedStepListProps,
+} from './OrderedStepList';
 export { RecentActivityFeed, type RecentActivityFeedProps } from './RecentActivityFeed';
 export { MetricCard } from './MetricCard';
+export { MetricTile, type MetricTileProps } from './MetricTile';
 export { InlineMetric } from './InlineMetric';
 export { MetricBar } from './MetricBar';
-export { TimelineItem } from './TimelineItem';
+export { TimelineItem, type TimelineItemProps } from './TimelineItem';
 export { FSMBadge } from './FSMBadge';
-export { TransitionArrow } from './TransitionArrow';
-export { FreshnessIndicator, useIsStale } from './FreshnessIndicator';
+export { TransitionArrow, type TransitionArrowProps } from './TransitionArrow';
+export { useIsStale } from './useIsStale';
 export {
-  DataFreshness,
-  DataFreshnessAuto,
+  FreshnessDot,
+  FreshnessDotAuto,
   FRESHNESS_COLORS,
-  type DataFreshnessProps,
-  type DataFreshnessAutoProps,
+  type FreshnessDotProps,
+  type FreshnessDotAutoProps,
   type FreshnessStatus,
   type FreshnessQuery,
-} from './DataFreshness';
+} from './FreshnessDot';
+export {
+  DataProvenanceBadge,
+  type DataProvenanceBadgeProps,
+} from './DataProvenanceBadge';
 export { LiveIndicator, type LiveIndicatorVariant } from './LiveIndicator';
+export {
+  OperationalModeBadge,
+  type OperationalModeBadgeProps,
+} from './OperationalModeBadge';
 export { Delta, type DeltaProps } from './Delta';
 export { ComparisonHeader, type ComparisonHeaderProps } from './ComparisonHeader';
 export { KpiOverviewCard, type KpiOverviewCardProps } from './KpiOverviewCard';
+export {
+  OperationalBrief,
+  type OperationalBriefProps,
+  type OperationalBriefMetric,
+  type OperationalAttention,
+  type OperationalTone,
+} from './OperationalBrief';
+export {
+  OperationalNarrativeDetails,
+  type OperationalNarrativeDetailsProps,
+} from './OperationalNarrativeDetails';
+export {
+  CalculationDetails,
+  type CalculationDetailsProps,
+} from './CalculationDetails';
+export {
+  EntityPreviewDrawer,
+  type EntityPreviewDrawerProps,
+  type EntityPreviewField,
+  type EntityPreviewRelatedAction,
+  type EntityPreviewTone,
+} from './EntityPreviewDrawer';
 export {
   DateGroupedList,
   type DateGroupedListProps,
@@ -92,6 +140,8 @@ export {
 export {
   TimelineScrubber,
   type TimelineScrubberProps,
+  type InteractiveTimelineScrubberProps,
+  type ReadOnlyTimelineScrubberProps,
   type TimelineMarker,
   type TimelineMarkerKind,
   type TimelinePreviewPoint,
@@ -124,3 +174,5 @@ export {
   useRangeLabel,
 } from './format';
 export type { DateTimeVariant, DurationVariant } from './format';
+export { GridMetricIndicator } from './GridMetricIndicator';
+export type { GridMetricBand, GridMetricKind } from './GridMetricIndicator';

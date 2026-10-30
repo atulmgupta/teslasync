@@ -13,11 +13,12 @@
 //     prompt input and a "Draft SQL" button that POSTs to
 //     /api/v1/ai/power/sql/draft. The SSE response stream
 //     accumulates into the shared AiOutputPanel; when the LLM
-//     emits a `tool_result` for `draft_readonly_sql`, the typed
-//     draft is captured locally and an "Apply to editor" button
-//     appears, which copies the draft into the page state via
-//     the `onApply` prop. The LLM never edits editor state
-//     directly (ADR-015 §I8 propose-only).
+//     emits a SUCCESSFUL (ok) `tool_result` for
+//     `draft_readonly_sql`, the typed draft is captured locally
+//     and an "Apply to editor" button appears, which copies the
+//     draft into the page state via the `onApply` prop. The LLM
+//     never edits editor state directly (ADR-015 §I8
+//     propose-only).
 //
 // The component does NOT replace the deterministic manual SQL
 // editor or curated catalog viewer on SqlPlaygroundPage. That
@@ -40,6 +41,9 @@
 //     callback, which the SqlPlaygroundPage wires into its
 //     existing setSql state setter. The component itself does no
 //     global state writes.
+//   - Editing the prompt after a draft is captured clears the
+//     captured draft, so the "Apply to editor" button can never
+//     copy a proposal that no longer matches the visible prompt.
 //
 // ADR-015 alignment:
 //   - I3 baseline intact: this component never replaces the
@@ -58,12 +62,14 @@
 //     baseline editor's state, then explicitly click the
 //     baseline Run button to execute.
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AIFeatureCard } from '@/components/ai/AIFeatureCard'
 import { withAiFeature } from '@/components/ai/withAiFeature'
-import { Button, Textarea } from '@/components/ui'
+import { Button } from '@/components/ui/Button'
+import { Textarea } from '@/components/ui/Textarea'
+import { Text } from '@/components/ui/Typography'
 import { useAiStream, type AiStreamEvent } from '@/hooks/useAiStream'
 
 /**
@@ -118,6 +124,7 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
 
   const [prompt, setPrompt] = useState('')
   const [draft, setDraft] = useState<ReadonlySQLDraft | null>(null)
+  const requestIsCurrent = useRef(false)
 
   const trimmed = prompt.trim()
   const hasPrompt = trimmed.length > 0
@@ -125,7 +132,12 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
   const body = useMemo(() => ({ prompt: trimmed }), [trimmed])
 
   const onEvent = useCallback((ev: AiStreamEvent) => {
-    if (ev.type === 'tool_result' && ev.name === 'draft_readonly_sql') {
+    if (!requestIsCurrent.current) return
+    // Only a SUCCESSFUL (ok) draft_readonly_sql tool_result carries an
+    // applicable proposal. A failed tool call (ok === false) reports an
+    // error payload, never a draft, so it must not populate the editor
+    // hand-off — mirrors the ok gate the sibling capture paths use.
+    if (ev.type === 'tool_result' && ev.name === 'draft_readonly_sql' && ev.ok) {
       const parsed = parseReadonlySQLDraft(ev.data)
       if (parsed) setDraft(parsed)
     }
@@ -135,6 +147,7 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
     url: '/ai/power/sql/draft',
     body,
     onEvent,
+    scopeKey: prompt,
   })
 
   const isStreaming = stream.state === 'streaming'
@@ -143,6 +156,7 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
 
   const handleDraft = useCallback(() => {
     if (!canDraft) return
+    requestIsCurrent.current = true
     setDraft(null)
     stream.start()
   }, [canDraft, stream])
@@ -151,6 +165,20 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
     if (!canApply || !draft) return
     onApply(draft)
   }, [canApply, draft, onApply])
+
+  const handlePromptChange = useCallback(
+    (e: ChangeEvent<HTMLTextAreaElement>) => {
+      requestIsCurrent.current = false
+      setPrompt(e.target.value)
+      // Editing the request invalidates any previously captured proposal:
+      // the "Apply to editor" hand-off must never copy SQL that no longer
+      // matches the prompt the user is now looking at. Bail out of the
+      // state update when there is nothing to clear so ordinary keystrokes
+      // don't trigger a needless re-render.
+      setDraft((current) => (current === null ? current : null))
+    },
+    [],
+  )
 
   return (
     <AIFeatureCard
@@ -162,12 +190,17 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
       buttonLabel={t('powerSql.aiDrafter.button', 'Draft SQL')}
       badgeLabel={t('powerSql.aiDrafter.badge', 'Helix')}
       canStart={hasPrompt}
-      stream={stream}
+      stream={{
+        ...stream,
+        text: draft && stream.state === 'done' && !stream.text.trim()
+          ? t('powerSql.aiDrafter.noNarration', 'No narration was returned. Review the typed SQL proposal above.')
+          : stream.text,
+      }}
       onAction={handleDraft}
       inputSlot={
         <Textarea
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={handlePromptChange}
           placeholder={t(
             'powerSql.aiDrafter.promptPlaceholder',
             'e.g. how many drives did I take last week',
@@ -178,21 +211,49 @@ function InnerSection(props: AINLSqlPlaygroundProps) {
       }
     >
       {draft && (
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!canApply}
-            aria-disabled={!canApply ? 'true' : 'false'}
-            onClick={handleApply}
-            title={t(
-              'powerSql.aiDrafter.applyTooltip',
-              'Copy the proposed SQL into the editor above. You can still edit it before clicking Run.',
-            )}
+        <>
+          <div
+            role="group"
+            aria-label={t('powerSql.aiDrafter.previewLabel', 'Proposed SQL (review before applying)')}
+            data-testid="ai-sql-draft-preview"
+            className="min-w-0 space-y-3 rounded-shape-lg border border-[var(--border-default)] bg-[var(--surface-2)] p-3"
           >
-            {t('powerSql.aiDrafter.applyButton', 'Apply to editor')}
-          </Button>
-        </div>
+            <Text as="pre" variant="code" className="whitespace-pre-wrap break-words">
+              {draft.sql}
+            </Text>
+            <Text as="p" variant="bodySm" className="whitespace-pre-wrap break-words">
+              {draft.rationale}
+            </Text>
+            <Text as="p" variant="bodySm" className="break-words">
+              {t('powerGrafana.aiDrafter.previewTables', 'Referenced tables:')}{' '}
+              {draft.referenced_tables.length > 0
+                ? draft.referenced_tables.join(', ')
+                : t('common.notProvided', 'Not provided')}
+            </Text>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              wrapLabel
+              className="min-h-11 max-w-full md:min-h-9"
+              disabled={!canApply}
+              aria-disabled={!canApply ? 'true' : 'false'}
+              onClick={handleApply}
+              title={t(
+                'powerSql.aiDrafter.applyTooltip',
+                'Copy the proposed SQL into the editor above. You can still edit it before clicking Run.',
+              )}
+            >
+              {t('powerSql.aiDrafter.applyButton', 'Apply to editor')}
+            </Button>
+          </div>
+        </>
+      )}
+      {stream.state === 'done' && !draft && (
+        <Text as="p" variant="bodySm" role="status" className="break-words">
+          {t('powerSql.aiDrafter.noTypedDraft', 'No applicable typed SQL proposal was returned. The manual editor remains available.')}
+        </Text>
       )}
     </AIFeatureCard>
   )

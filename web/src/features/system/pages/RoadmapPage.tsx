@@ -1,41 +1,95 @@
+import { type ElementType, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Rocket, CheckCircle, Clock, Star, Zap,
-  Bell, Smartphone, Cloud, Brain, Plug,
-  Shield, Map, BarChart3, Leaf, Globe, Wrench, Users,
-} from 'lucide-react';
+import { Icons } from '@/lib/icons';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel, Badge } from '@/components/ui';
+import { PageLayout } from '@/components/layout';
+import { Badge, type BadgeProps, GlassPanel, IconBox, SectionTitle, PanelTitle, Text } from '@/components/ui';
+import { CompositionRail } from '@/components/data-display';
+import { SystemSummaryBrief } from '../components/operationalbrief-all/SystemSummaryBrief';
+import { EmptyState } from '@/components/feedback';
 import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { cn } from '@/lib/cn';
+import { neonColorMap, type NeonColor } from '@/lib/tokens';
 import type { RoadmapPhase } from '@/types/admin';
+
+const {
+  sparkles: Rocket, success: CheckCircle, clock: Clock, star: Star, charging: Zap,
+  notifications: Bell, monitor: Smartphone, cpu: Brain, charger: Plug,
+  security: Shield, map: Map, analytics: BarChart3, leaf: Leaf,
+  maintenance: Wrench, users: Users, layoutGrid: Layers,
+} = Icons;
 
 /* ------------------------------------------------------------------ */
 /*  Types & Config                                                     */
 /* ------------------------------------------------------------------ */
 
 interface RoadmapEntry {
+  id: string;
   title: string;
   description: string;
-  icon: React.ElementType;
+  icon: ElementType;
   phase: RoadmapPhase;
   features: string[];
 }
 
-const phaseConfig: Record<RoadmapPhase, { label: string; color: string; variant: 'success' | 'info' | 'warning' | 'danger' }> = {
-  done:    { label: 'Completed',   color: '#10b981', variant: 'success' },
-  current: { label: 'In Progress', color: '#00f0ff', variant: 'info' },
-  next:    { label: 'Up Next',     color: '#a855f7', variant: 'warning' },
-  future:  { label: 'Future',      color: '#f59e0b', variant: 'danger' },
-};
+interface PhaseMeta {
+  /** Existing restrained tokens; editorial phases are not deployment health. */
+  neon: NeonColor;
+  badgeVariant: NonNullable<BadgeProps['variant']>;
+  /** Icon shown in the phase-band header. */
+  icon: ElementType;
+  /** Icon shown next to each feature in a card list. */
+  statusIcon: ElementType;
+  labelKey: string;
+  labelFallback: string;
+  descKey: string;
+  descFallback: string;
+}
 
-const PHASE_ICONS: Record<RoadmapPhase, React.ElementType> = {
-  done: CheckCircle,
-  current: Zap,
-  next: Star,
-  future: Rocket,
+const PHASE_ORDER: RoadmapPhase[] = ['done', 'current', 'next', 'future'];
+
+const PHASE_META: Record<RoadmapPhase, PhaseMeta> = {
+  done: {
+    neon: 'green',
+    badgeVariant: 'success',
+    icon: CheckCircle,
+    statusIcon: CheckCircle,
+    labelKey: 'roadmap.phase.done',
+    labelFallback: 'Completed',
+    descKey: 'roadmap.phaseDesc.done',
+    descFallback: 'Marked completed in the bundled roadmap; availability in this deployment is not verified.',
+  },
+  current: {
+    neon: 'cyan',
+    badgeVariant: 'info',
+    icon: Zap,
+    statusIcon: Zap,
+    labelKey: 'roadmap.phase.current',
+    labelFallback: 'Active focus',
+    descKey: 'roadmap.phaseDesc.current',
+    descFallback: 'Areas receiving attention; priorities may change.',
+  },
+  next: {
+    neon: 'neutral',
+    badgeVariant: 'neutral',
+    icon: Star,
+    statusIcon: Star,
+    labelKey: 'roadmap.phase.next',
+    labelFallback: 'Up next',
+    descKey: 'roadmap.phaseDesc.next',
+    descFallback: 'Potential next priorities, not scheduled commitments.',
+  },
+  future: {
+    neon: 'neutral',
+    badgeVariant: 'neutral',
+    icon: Rocket,
+    statusIcon: Clock,
+    labelKey: 'roadmap.phase.future',
+    labelFallback: 'Future',
+    descKey: 'roadmap.phaseDesc.future',
+    descFallback: 'Ideas to evaluate, not promised releases.',
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -44,6 +98,7 @@ const PHASE_ICONS: Record<RoadmapPhase, React.ElementType> = {
 
 const roadmapItems: RoadmapEntry[] = [
   {
+    id: 'corePlatform',
     title: 'Core Platform',
     description: 'Real-time fleet monitoring, analytics, and vehicle control',
     icon: Rocket,
@@ -51,18 +106,19 @@ const roadmapItems: RoadmapEntry[] = [
     features: [
       'Real-time vehicle state tracking via SSE',
       'Live GPS map with animated markers',
-      'Remote vehicle commands (14 commands)',
+      'Remote vehicle commands with proxy routing',
       'Drive and charging session recording',
       'Energy analytics and efficiency scoring',
       'Battery health monitoring and degradation tracking',
       'PWA support — installable on any device',
       'Command palette (Cmd+K) navigation',
-      'Grafana dashboards (16 pre-built)',
+      'Provisioned Grafana dashboards',
       'MQTT telemetry publishing',
       'CSV and JSON data export',
     ],
   },
   {
+    id: 'smartNotifications',
     title: 'Smart Notifications',
     description: 'Multi-channel alerts, scheduling, and custom automation rules',
     icon: Bell,
@@ -80,6 +136,7 @@ const roadmapItems: RoadmapEntry[] = [
     ],
   },
   {
+    id: 'intelligenceObservability',
     title: 'Intelligence & Observability',
     description: 'Advanced analytics, system health, and background processing',
     icon: Brain,
@@ -87,15 +144,16 @@ const roadmapItems: RoadmapEntry[] = [
     features: [
       'Fleet analytics with deep drive/charging/battery insights',
       'System status and component health dashboard',
-      'Natural language chatbot for vehicle queries',
+      'Helix assistant with typed tools for vehicle queries',
       'Async export worker (MQTT-backed background jobs)',
       'Audit trail logging',
       'API key management with HMAC authentication',
       '25+ developer tools (VIN decoder, JWT decoder, API diagnostics)',
-      'Parallel CI/CD Docker builds',
+      'CI tests gate Docker image builds',
     ],
   },
   {
+    id: 'fleetTelemetry',
     title: 'Fleet Telemetry',
     description: 'Real-time streaming from vehicles via Tesla Fleet Telemetry',
     icon: Zap,
@@ -111,245 +169,354 @@ const roadmapItems: RoadmapEntry[] = [
     ],
   },
   {
+    id: 'designSystem',
     title: 'Premium UI & Design System',
     description: 'Shared component library, accessibility, and consistent design language',
     icon: Star,
     phase: 'done',
     features: [
-      '17-component shared library (Button, Input, Select, Modal, DataTable, etc.)',
+      'Shared UI library (Button, Input, Select, Modal, DataTable, etc.)',
       'WCAG AA accessibility — focus traps, keyboard nav, ARIA labels, contrast',
       'Light and dark mode with 5 neon color themes',
       'Glassmorphism design tokens and cn() utility',
-      'Error and loading states across all 77 pages',
+      'Route-aware error and loading states',
       'Global decimal precision control (0–20)',
       'SVG car visualization per Tesla model',
       'Page title hooks for screen readers',
     ],
   },
   {
-    title: 'External Integrations',
-    description: 'Connect with calendars, weather, and smart home systems',
-    icon: Plug,
+    id: 'history',
+    title: "Vehicle history & physics",
+    description: 'Evidence-led history and explainable vehicle behavior',
+    icon: Map,
+    phase: 'done',
+    features: [
+      'Vehicle day log and full state timeline',
+      'Time-machine views of historical signals',
+      "Drive physics energy ledger and science lab",
+      'Driving dynamics and efficiency workbench',
+      'Signal history, coverage, and diagnostics',
+      'Fleet and vehicle history in the same navigation tree',
+    ],
+  },
+  {
+    id: 'charging',
+    title: "Charging & energy intelligence",
+    description: 'From charge history to costs, thermal behavior, and energy flows',
+    icon: Leaf,
+    phase: 'done',
+    features: [
+      'Charging history, curves, and patterns',
+      'Charge interruption and charger resilience analysis',
+      'Battery degradation, range, and standby insights',
+      'Energy ledger and power-flow views',
+      'Tariff analysis and charging reconciliation',
+      'Charge planning and departure alignment',
+    ],
+  },
+  {
+    id: 'journeys',
+    title: "Journeys & ownership",
+    description: 'Planning, travel context, and fleet ownership insights',
+    icon: Users,
+    phase: 'done',
+    features: [
+      'Journeys and trip planning with direct route access',
+      'Arrival reliability and departure forecasts',
+      'Vehicle comparison and fleet operations',
+      'Maintenance, warranty, and consumables views',
+      'Driver attribution and privacy benchmarks',
+    ],
+  },
+  {
+    id: 'helixStudio',
+    title: "Helix & alert studio",
+    description: 'Assisted investigations and configurable notification workflows',
+    icon: Brain,
+    phase: 'done',
+    features: [
+      'Helix analysis tools and Azure Foundry provider support',
+      "Alert studio and editable installed alert rules",
+      'Curated alert packs and custom pack previews',
+      'Pack defaults for alert behavior, cooldown, and channels',
+      'Notification inbox, delivery channels, and health',
+    ],
+  },
+  {
+    id: 'operator',
+    title: "Operator experience",
+    description: 'Direct navigation and responsive controls across the application',
+    icon: Layers,
+    phase: 'done',
+    features: [
+      'Inline sidebar collections preserve original page routes',
+      'Searchable feature catalogue and direct sibling switching',
+      'Desktop sidebar resizing and wrap-safe navigation labels',
+      'Customizable dashboard and shared data displays',
+      'Local Docker and Helm deployment options',
+    ],
+  },
+  {
+    id: 'reliability',
+    title: "Reliability & data trust",
+    description: 'Active focus on telemetry correctness and operational recovery',
+    icon: Shield,
     phase: 'current',
     features: [
-      'Home Assistant MQTT auto-discovery',
-      'Calendar integration for trip planning',
-      'Weather-adjusted range predictions',
-      'IFTTT and Zapier webhooks',
-      'Electricity rate API for cost optimization',
-      'Fleet Telemetry deployment wizard',
+      'Improve stale-stream detection and resubscription recovery',
+      'Close gaps between available signals and surfaced data',
+      'Strengthen unit consistency between live and historical views',
+      'Clarify failure states and recovery guidance for operators',
     ],
   },
   {
-    title: 'Enhanced Visualization',
-    description: 'Interactive replays, custom dashboards, and advanced maps',
-    icon: Star,
-    phase: 'next',
-    features: [
-      'Interactive trip replay with elevation profile',
-      'Charging station map overlay',
-      'Fleet heatmap showing high-traffic corridors',
-      'Custom dashboard builder (drag-and-drop widgets)',
-      'Signal-level real-time graphs for Fleet Telemetry',
-      'Streaming vs polling cost comparison dashboard',
-    ],
-  },
-  {
-    title: 'Helix & Predictive Analytics',
-    description: 'Machine learning models for predictive insights',
+    id: 'helixQuality',
+    title: "Helix quality & cost controls",
+    description: 'Improve grounded answers without making AI mandatory',
     icon: Brain,
     phase: 'next',
     features: [
-      'Predictive battery degradation modeling',
-      'Optimal charging schedule recommendations',
-      'Driving pattern analysis and coaching',
-      'Anomaly detection for vehicle health',
-      'Energy cost forecasting',
-      'Range prediction based on weather + route + driving style',
+      'Improve retrieval quality and citation surfaces',
+      'Make per-feature model cost controls easier to inspect',
+      'Explain AI spend anomalies before they become surprises',
+      'Expand typed tools for high-value operator questions',
     ],
   },
   {
-    title: 'Enterprise & Scale',
-    description: 'Multi-tenant support, advanced security, and horizontal scaling',
-    icon: Cloud,
-    phase: 'future',
+    id: 'recovery',
+    title: 'Recovery & Documentation',
+    description: 'Make self-hosted operations easier to validate and restore',
+    icon: Wrench,
+    phase: 'next',
     features: [
-      'Multi-tenant fleet management',
-      'Role-based access control (RBAC)',
-      'SSO / SAML authentication',
-      'Horizontal scaling with load balancing',
-      'Compliance reporting (SOC 2, GDPR)',
-      'White-label customization',
-      'API rate limiting per tenant',
-      'Audit log export and retention policies',
+      'Rehearse restores and document recovery evidence',
+      'Reduce backup size and simplify restore workflows',
+      'Keep deployment guidance in sync with supported setups',
+      'Extend meaningful service-level health checks',
     ],
   },
   {
-    title: 'Mobile App',
-    description: 'Native mobile experience for iOS and Android',
-    icon: Smartphone,
-    phase: 'future',
-    features: [
-      'Native iOS and Android apps (React Native)',
-      'Widgets for battery level and charging status',
-      'Background push notifications',
-      'Apple Watch / Wear OS companion',
-      'Offline mode with local data caching',
-      'Biometric authentication (Face ID / fingerprint)',
-      'Quick actions — lock, unlock, climate from home screen',
-    ],
-  },
-  {
-    title: 'Advanced Fleet Intelligence',
-    description: 'Fleet-wide insights, benchmarking, and operational optimization',
-    icon: BarChart3,
-    phase: 'future',
-    features: [
-      'Fleet-wide efficiency leaderboard and benchmarks',
-      'Total cost of ownership (TCO) calculator per vehicle',
-      'Maintenance prediction and service scheduling',
-      'Driver behavior scoring with gamification',
-      'Fleet utilization reports and idle vehicle detection',
-      'Carbon offset tracking and sustainability reports',
-      'Automated monthly/quarterly fleet digest emails',
-    ],
-  },
-  {
-    title: 'Smart Routing & Navigation',
-    description: 'Intelligent trip planning with charging stops and real-time conditions',
-    icon: Map,
-    phase: 'future',
-    features: [
-      'Multi-stop trip planner with optimal charging stops',
-      'Real-time Supercharger availability and queue times',
-      'Elevation-aware range estimation',
-      'Weather and traffic impact on range calculation',
-      'Charging cost comparison across networks (Tesla, ChargePoint, etc.)',
-      'Shareable trip plans with ETA and charging schedule',
-      'Historical route efficiency analysis',
-    ],
-  },
-  {
-    title: 'Security & Privacy',
-    description: 'Advanced security features and privacy controls',
-    icon: Shield,
-    phase: 'future',
-    features: [
-      'End-to-end encryption for all vehicle data',
-      'Geo-restricted access zones (block commands outside regions)',
-      'Valet mode monitoring with speed/area alerts',
-      'Theft detection with instant notifications and GPS tracking',
-      'Data anonymization for shared fleet analytics',
-      'Configurable data retention and auto-purge policies',
-      'Two-factor authentication for critical commands',
-    ],
-  },
-  {
-    title: 'Smart Home & EV Ecosystem',
-    description: 'Deep integration with home energy, solar, and smart devices',
+    id: 'ecosystem',
+    title: "Energy ecosystem",
+    description: 'Explore deeper integration with home energy and charging decisions',
     icon: Leaf,
     phase: 'future',
     features: [
-      'Tesla Powerwall and Solar Roof integration',
-      'Smart charging — charge when solar production is high',
-      'Time-of-use electricity rate optimization',
-      'Vehicle-to-home (V2H) energy flow monitoring',
-      'Smart home scene triggers (arrive home → lights on, garage open)',
-      'Amazon Alexa and Google Home voice commands',
-      'Apple HomeKit and Matter protocol support',
+      'Connect charging decisions to local solar production',
+      'Compare time-of-use tariffs with observed charging costs',
+      'Explore Powerwall and home-energy context',
+      'Evaluate additional charging-network data sources',
     ],
   },
   {
-    title: 'Community & Social',
-    description: 'Connect with other Tesla owners, share data, and compete',
-    icon: Users,
+    id: 'fleetInsights',
+    title: "Privacy-preserving fleet insights",
+    description: 'Explore useful comparisons without exposing individual journeys',
+    icon: BarChart3,
     phase: 'future',
     features: [
-      'Public efficiency leaderboards (opt-in)',
-      'Road trip sharing with photos and stats',
-      'Community charging station reviews and ratings',
-      'Fleet comparison — how does your car stack up?',
-      'Achievement badges (100k miles, 1000 charges, etc.)',
-      'Community-contributed alert rules marketplace',
-      'Regional Tesla meetup and event discovery',
+      'Aggregate fleet efficiency trends with clear provenance',
+      'Support opt-in comparison without publishing private trips',
+      'Explain how benchmarks are calculated',
+      'Keep data retention and sharing under operator control',
     ],
   },
   {
-    title: 'Developer Platform',
-    description: 'Open APIs, plugins, and extensibility for power users',
-    icon: Wrench,
+    id: 'interoperability',
+    title: 'Interoperability',
+    description: 'Evaluate integrations that serve self-hosted deployments',
+    icon: Plug,
     phase: 'future',
     features: [
-      'Public REST API with OAuth 2.0',
-      'GraphQL API for flexible data queries',
-      'Plugin system for custom dashboard widgets',
-      'Custom automation scripting (JavaScript/Python)',
-      'Webhook builder with visual flow editor',
-      'Community plugin marketplace',
-      'CLI tool for headless fleet management',
+      "Assess home assistant integration needs",
+      'Explore calendar context for trip planning',
+      'Document stable webhook and API extension points',
+      'Prioritize integrations based on operator demand',
     ],
   },
   {
-    title: 'Global & Multi-Brand',
-    description: 'Expand beyond Tesla to support all electric vehicles',
-    icon: Globe,
+    id: 'accessibleOps',
+    title: "Accessible operator workflows",
+    description: 'Continue refining navigation and dense screens on every display size',
+    icon: Smartphone,
     phase: 'future',
     features: [
-      'Rivian, Polestar, and BMW i integration',
-      'Ford Mustang Mach-E and F-150 Lightning support',
-      'Hyundai/Kia EV platform support',
-      'Multi-language localization (20+ languages)',
-      'Region-specific charging network integrations',
-      'Universal OBD-II dongle support for any EV',
-      'Cross-brand fleet management for mixed fleets',
+      'Improve the heaviest screens on compact displays',
+      'Refine keyboard navigation and reduced-motion behavior',
+      'Improve PWA installation guidance and offline messaging',
+      'Keep product documentation aligned with the application',
     ],
   },
 ];
 
 /* ------------------------------------------------------------------ */
+/*  PhaseChip — existing semantic Badge, retaining the phase label    */
+/* ------------------------------------------------------------------ */
+
+function PhaseChip({ phase, label }: { phase: RoadmapPhase; label: string }) {
+  return (
+    <Badge variant={PHASE_META[phase].badgeVariant} dot className="self-start">
+      {label}
+    </Badge>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /*  RoadmapCard                                                        */
 /* ------------------------------------------------------------------ */
 
-function RoadmapCard({ item, t }: { item: RoadmapEntry; t: (key: string, fallback: string) => string }) {
-  const phase = phaseConfig[item.phase];
+function RoadmapCard({ item }: { item: RoadmapEntry }) {
+  const { t } = useTranslation();
+  const meta = PHASE_META[item.phase];
+  const c = neonColorMap[meta.neon];
   const Icon = item.icon;
+  const StatusIcon = meta.statusIcon;
+  const features = item.features ?? [];
 
   return (
-    <GlassPanel className="p-5 h-full relative overflow-hidden">
-      <div
-        className="absolute top-0 right-0 w-32 h-32 rounded-full blur-[60px] opacity-5"
-        style={{ backgroundColor: phase.color }}
-      />
-      <div className="relative">
-        <div className="flex items-start justify-between mb-3">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl" style={{ backgroundColor: `${phase.color}15` }}>
-              <Icon className="h-5 w-5" style={{ color: phase.color }} />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">{item.title}</h3>
-              <p className="text-[10px] text-[var(--text-muted)]">{item.description}</p>
+    <GlassPanel className="h-full min-w-0 p-4 sm:p-5">
+      <div className="flex h-full min-w-0 flex-col">
+        {/* Wrap in the allocated card width, not only at a viewport breakpoint. */}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 basis-48 items-start gap-3">
+            <IconBox color={meta.neon} size="md">
+              <Icon className="h-5 w-5" aria-hidden="true" />
+            </IconBox>
+            <div className="min-w-0">
+              <PanelTitle className="whitespace-normal break-words">{t(`roadmap.entries.${item.id}.title`, item.title)}</PanelTitle>
+              <Text as="p" variant="caption" className="mt-0.5">{t(`roadmap.entries.${item.id}.description`, item.description)}</Text>
             </div>
           </div>
-          <Badge variant={phase.variant} size="sm">{t(`roadmap.phase.${item.phase}`, phase.label)}</Badge>
+          <PhaseChip phase={item.phase} label={t(meta.labelKey, meta.labelFallback)} />
         </div>
 
         <ul className="mt-4 space-y-1.5">
-          {item.features.map((f, i) => (
-            <li key={i} className="flex items-start gap-2 text-xs text-[var(--text-secondary)]">
-              {item.phase === 'done' ? (
-                <CheckCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-green-400" />
-              ) : item.phase === 'current' ? (
-                <Zap className="h-3.5 w-3.5 shrink-0 mt-0.5 text-cyan-400" />
-              ) : (
-                <Clock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--text-muted)]" />
-              )}
-              {f}
+          {features.map((feature, i) => (
+            <li key={i} className="flex items-start gap-2">
+              <StatusIcon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', c.text)} aria-hidden="true" />
+              <Text as="span" variant="bodySm">{t(`roadmap.entries.${item.id}.features.${i}`, feature)}</Text>
             </li>
           ))}
         </ul>
       </div>
     </GlassPanel>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  DeliveryProgress — segmented proportional bar + legend             */
+/* ------------------------------------------------------------------ */
+
+function DeliveryProgress({
+  counts,
+  total,
+  shipped,
+}: {
+  counts: Record<RoadmapPhase, number>;
+  total: number;
+  shipped: number;
+}) {
+  const { t } = useTranslation();
+  const segments = PHASE_ORDER.map((phase) => ({
+    phase,
+    count: counts[phase] ?? 0,
+    meta: PHASE_META[phase],
+  }));
+
+  return (
+    <GlassPanel className="p-4 sm:p-5">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:gap-8">
+        <div className="shrink-0 lg:w-56">
+          <SectionTitle>{t('roadmap.progress.title', 'Delivery progress')}</SectionTitle>
+          <div className="mt-1 flex items-baseline gap-2">
+            <Text as="span" variant="metricValue">{shipped}</Text>
+            <Text as="span" variant="caption">
+              {t('roadmap.progress.ofTotal', 'of {{total}} initiatives shipped', { total })}
+            </Text>
+          </div>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          {total === 0 ? (
+            // no-action: derived from the hardcoded roadmapItems array in this file — never empty without a source-code edit.
+            <EmptyState message={t('roadmap.progress.empty', 'No roadmap items to display yet.')} />
+          ) : (
+            <CompositionRail
+              size="md"
+              summary={t('roadmap.progress.barLabel', 'Roadmap initiatives by phase')}
+              segments={segments.map((segment) => ({
+                id: segment.phase,
+                label: t(segment.meta.labelKey, segment.meta.labelFallback),
+                detail: segment.count,
+                widthPercent: (segment.count / total) * 100,
+                hideFromTrack: segment.count <= 0,
+                fillClassName: neonColorMap[segment.meta.neon].dot,
+              }))}
+            />
+          )}
+        </div>
+      </div>
+    </GlassPanel>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  PhaseSection — labeled band + responsive card grid                 */
+/* ------------------------------------------------------------------ */
+
+function PhaseSection({
+  phase,
+  items,
+  delay,
+}: {
+  phase: RoadmapPhase;
+  items: RoadmapEntry[];
+  delay: number;
+}) {
+  const { t } = useTranslation();
+  const meta = PHASE_META[phase];
+  const PhaseIcon = meta.icon;
+  const list = items ?? [];
+
+  return (
+    <FadeIn delay={delay}>
+      <section aria-label={t(meta.labelKey, meta.labelFallback)} className="space-y-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <IconBox color={meta.neon} size="sm">
+            <PhaseIcon className="h-4 w-4" aria-hidden="true" />
+          </IconBox>
+          <SectionTitle>{t(meta.labelKey, meta.labelFallback)}</SectionTitle>
+          <Badge variant="neutral" size="sm" className="tabular-nums">
+            {list.length}
+          </Badge>
+          <Text as="p" variant="caption" className="w-full sm:w-auto">
+            {t(meta.descKey, meta.descFallback)}
+          </Text>
+        </div>
+
+        {phase === 'done' && (
+          <Text as="p" variant="caption">
+            {t('roadmap.brief.scope', 'Bundled roadmap entries, not live deployment or release telemetry.')}
+          </Text>
+        )}
+
+        {list.length === 0 ? (
+          <GlassPanel className="p-4 sm:p-5">
+            {/* no-action: derived from the hardcoded roadmapItems array in this file, filtered by phase. */}
+            <EmptyState message={t('roadmap.noItems', 'No items in this phase yet.')} />
+          </GlassPanel>
+        ) : (
+          <StaggerContainer className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 3xl:grid-cols-4">
+            {list.map((item) => (
+              <StaggerItem key={item.title} className="h-full">
+                <RoadmapCard item={item} />
+              </StaggerItem>
+            ))}
+          </StaggerContainer>
+        )}
+      </section>
+    </FadeIn>
   );
 }
 
@@ -361,66 +528,61 @@ export default function RoadmapPage() {
   const { t } = useTranslation();
   usePageTitle(t('roadmap.title', 'Roadmap'));
 
-  const phases: RoadmapPhase[] = ['done', 'current', 'next', 'future'];
+  const grouped = useMemo(() => {
+    const g: Record<RoadmapPhase, RoadmapEntry[]> = { done: [], current: [], next: [], future: [] };
+    for (const item of roadmapItems) g[item.phase].push(item);
+    return g;
+  }, []);
+
+  const counts = useMemo<Record<RoadmapPhase, number>>(
+    () => ({
+      done: grouped.done.length,
+      current: grouped.current.length,
+      next: grouped.next.length,
+      future: grouped.future.length,
+    }),
+    [grouped],
+  );
+
+  const total = roadmapItems.length;
+  const shipped = counts.done;
+  const featuresShipped = useMemo(
+    () => grouped.done.reduce((sum, item) => sum + (item.features?.length ?? 0), 0),
+    [grouped],
+  );
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('roadmap.title', 'Roadmap')}
       subtitle={t('roadmap.subtitle', "What's been built, what's in progress, and what's coming next")}
     >
-      {/* Phase progress bar */}
+      {/* 1 — KPI band: initiatives per phase + totals */}
       <FadeIn>
-        <GlassPanel className="p-4">
-          <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto">
-            {phases.map((phase, i) => {
-              const config = phaseConfig[phase];
-              const count = roadmapItems.filter((item) => item.phase === phase).length;
-              return (
-                <div key={phase} className="flex items-center gap-2 sm:gap-4 shrink-0">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: config.color }} />
-                    <span className="text-xs font-medium" style={{ color: config.color }}>
-                      {t(`roadmap.phase.${phase}`, config.label)}
-                    </span>
-                    <Badge variant={config.variant} size="sm">{count}</Badge>
-                  </div>
-                  {i < phases.length - 1 && (
-                    <div className="w-8 sm:w-16 h-px bg-[var(--glass-border)]" />
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </GlassPanel>
+        <SystemSummaryBrief
+          title={t('roadmap.overview', 'Roadmap overview')}
+          description={t('roadmap.note', 'This is a direction of travel, not a release schedule. Future work depends on operator needs and data correctness.')}
+          scope={t('roadmap.brief.scope', 'Bundled roadmap entries, not live deployment or release telemetry.')}
+          available
+          metrics={[
+            { metricId: 'count', occurrenceId: 'done', rawValue: counts.done, label: t('roadmap.phase.done', 'Completed') },
+            { metricId: 'count', occurrenceId: 'current', rawValue: counts.current, label: t('roadmap.phase.current', 'Active focus') },
+            { metricId: 'count', occurrenceId: 'next', rawValue: counts.next, label: t('roadmap.phase.next', 'Up next') },
+            { metricId: 'count', occurrenceId: 'future', rawValue: counts.future, label: t('roadmap.phase.future', 'Future') },
+            { metricId: 'count', occurrenceId: 'total', rawValue: total, label: t('roadmap.metric.total', 'Total initiatives') },
+            { metricId: 'count', occurrenceId: 'features', rawValue: featuresShipped, label: t('roadmap.metric.featuresShipped', 'Features shipped') },
+          ]}
+        />
       </FadeIn>
 
-      {/* Roadmap cards by phase */}
-      {phases.map((phase) => {
-        const items = roadmapItems.filter((item) => item.phase === phase);
-        if (items.length === 0) return null;
-        const config = phaseConfig[phase];
-        const PhaseIcon = PHASE_ICONS[phase];
-        return (
-          <div key={phase}>
-            <FadeIn>
-              <h2 className="text-lg font-bold mb-4 flex items-center gap-2" style={{ color: config.color }}>
-                <PhaseIcon className="h-5 w-5" />
-                {t(`roadmap.phase.${phase}`, config.label)}
-              </h2>
-            </FadeIn>
-            <StaggerContainer className={cn(
-              'grid gap-4',
-              items.length === 1 ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-2',
-            )}>
-              {items.map((item) => (
-                <StaggerItem key={item.title}>
-                  <RoadmapCard item={item} t={t} />
-                </StaggerItem>
-              ))}
-            </StaggerContainer>
-          </div>
-        );
-      })}
-    </PageContainer>
+      {/* 2 — Primary visual: delivery progress across phases */}
+      <FadeIn delay={0.1}>
+        <DeliveryProgress counts={counts} total={total} shipped={shipped} />
+      </FadeIn>
+
+      {/* 3 — Detail bands: one responsive card grid per phase */}
+      {PHASE_ORDER.map((phase, i) => (
+        <PhaseSection key={phase} phase={phase} items={grouped[phase]} delay={0.15 + i * 0.05} />
+      ))}
+    </PageLayout>
   );
 }

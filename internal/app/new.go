@@ -2,19 +2,26 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http/cookiejar"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	systemmodel "github.com/ev-dev-labs/teslasync/internal/models/system"
 	teslamodel "github.com/ev-dev-labs/teslasync/internal/models/tesla"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/rs/zerolog/log"
 
+	teslausage "github.com/ev-dev-labs/teslasync/internal/adapter/teslausage"
 	"github.com/ev-dev-labs/teslasync/internal/api"
+	apicomfort "github.com/ev-dev-labs/teslasync/internal/api/comfort"
+	apidatarepair "github.com/ev-dev-labs/teslasync/internal/api/datarepair"
 	apiopenapi "github.com/ev-dev-labs/teslasync/internal/api/openapi"
+	apistormguard "github.com/ev-dev-labs/teslasync/internal/api/stormguard"
 	apisystem "github.com/ev-dev-labs/teslasync/internal/api/system"
 	apitelem "github.com/ev-dev-labs/teslasync/internal/api/telemetry"
 	"github.com/ev-dev-labs/teslasync/internal/apilog"
@@ -31,7 +38,10 @@ import (
 	signaldb "github.com/ev-dev-labs/teslasync/internal/database/signal"
 	systemdb "github.com/ev-dev-labs/teslasync/internal/database/system"
 	telemetrydb "github.com/ev-dev-labs/teslasync/internal/database/telemetry"
+	teslabudgetdb "github.com/ev-dev-labs/teslasync/internal/database/teslabudget"
+	dbteslausage "github.com/ev-dev-labs/teslasync/internal/database/teslausage"
 	tripdb "github.com/ev-dev-labs/teslasync/internal/database/trip"
+	dbuser "github.com/ev-dev-labs/teslasync/internal/database/user"
 	vehicledb "github.com/ev-dev-labs/teslasync/internal/database/vehicle"
 	"github.com/ev-dev-labs/teslasync/internal/dataquality"
 	"github.com/ev-dev-labs/teslasync/internal/events"
@@ -40,6 +50,7 @@ import (
 	hadiscovery "github.com/ev-dev-labs/teslasync/internal/integrations/homeassistant"
 	embeddingsjobs "github.com/ev-dev-labs/teslasync/internal/jobs/embeddings"
 	"github.com/ev-dev-labs/teslasync/internal/metrics"
+	alertmodel "github.com/ev-dev-labs/teslasync/internal/models/alert"
 	"github.com/ev-dev-labs/teslasync/internal/mqtt"
 	"github.com/ev-dev-labs/teslasync/internal/notification"
 	"github.com/ev-dev-labs/teslasync/internal/platform/httputil"
@@ -85,16 +96,26 @@ func appBackgroundTracer() oteltrace.Tracer { return otel.Tracer(appBackgroundTr
 // tracer) before exiting.
 func New(ctx context.Context, cfg *config.Config, build BuildInfo) (*App, error) {
 	a := &App{
-		Cfg:             cfg,
-		Build:           build,
-		Health:          resilience.NewHealthMonitor(),
-		startupStart:    time.Now(),
-		prevHealthState: make(map[string]resilience.ComponentStatus),
+		Cfg:           cfg,
+		Build:         build,
+		Health:        resilience.NewHealthMonitor(),
+		startupStart:  time.Now(),
+		healthTracker: newComponentHealthTracker(componentNotifyCooldown),
 	}
 	a.Health.Register("database")
 	a.Health.Register("mqtt")
 	a.Health.Register("tesla_api")
 	a.Health.Register("worker")
+	// redis: only meaningfully checked when REDIS_ENABLED=true (see
+	// runHealthWatchdogTick) — registered unconditionally so it always
+	// shows up in /system/status, staying "unknown" (never "healthy")
+	// when Redis isn't configured, per the "don't pretend a component
+	// is healthy" rule.
+	a.Health.Register("redis")
+	// telemetry: pipeline/global Fleet Telemetry ingest freshness (NOT
+	// per-vehicle sleep-aware) — see runHealthWatchdogTick for the exact
+	// conservative semantics documented there.
+	a.Health.Register("telemetry")
 
 	a.initTracing(ctx)
 
@@ -110,19 +131,24 @@ func New(ctx context.Context, cfg *config.Config, build BuildInfo) (*App, error)
 	a.initCache()
 	a.initFlagStore(ctx)
 	a.initObservabilityPhase45(ctx)
-	a.initObservabilityPhase46(ctx)
+	a.initObservabilityPhase46()
 	a.initHomeAssistantPublisher(ctx)
 	a.initEventBus()
 	a.initEncryptor()
 	a.initTeslaClient()
 	a.initAPILogging()
 	a.initOutboundSinks()
+	a.eventAlerts = a.newEventAlertObserver()
 	a.initWebPush()
 	a.initStateReader()
 
+	if err := a.initLiveSignalStore(); err != nil {
+		return a, err
+	}
 	if err := a.initTelemetryHandler(ctx); err != nil {
 		return a, err
 	}
+	a.initChargingPlaceHistoryBackfill(ctx)
 
 	a.initWorker(ctx)
 	a.initNotificationWorker(ctx)
@@ -132,7 +158,10 @@ func New(ctx context.Context, cfg *config.Config, build BuildInfo) (*App, error)
 	a.initGasPriceWorker(ctx)
 	a.initUnitDriftValidator(ctx)
 	a.initAIBackgroundJobs(ctx)
+	a.initDataRepairScanner(ctx)
 	a.initHealthWatchdog(ctx)
+	a.initStormguard(ctx)
+	a.initComfort(ctx)
 	a.loadOpenAPISpec()
 
 	return a, nil
@@ -344,7 +373,7 @@ func (a *App) initObservabilityPhase45(ctx context.Context) {
 //
 // Each subsystem is independent: SLO load failure does NOT block
 // data-quality or synthetic; synthetic disabled does NOT block SLO.
-func (a *App) initObservabilityPhase46(ctx context.Context) {
+func (a *App) initObservabilityPhase46() {
 	// SLO catalog + tracker.
 	if path := a.Cfg.SLO.CatalogPath; path != "" {
 		if cat, err := slo.LoadCatalog(path); err != nil {
@@ -367,15 +396,26 @@ func (a *App) initObservabilityPhase46(ctx context.Context) {
 		a.DataQualityScorer = dataquality.NewScorerFromPool(a.DB.Pool, a.Cfg.DataQuality.WindowMins)
 	}
 
-	// Synthetic runner — built unconditionally so the admin board
-	// can report "synthetic monitoring not enabled" honestly when
-	// disabled. Started only when enabled to avoid background work.
+	// Synthetic runner — built only when enabled; a nil runner makes the
+	// admin observability endpoint report that synthetic monitoring is not
+	// configured. Startup is deferred until the public listener is bound.
 	if a.Cfg.Synthetic.Enabled {
 		probes := buildSyntheticProbes(a.Cfg.Synthetic.ProbeURLs)
+		if baseURL := strings.TrimSpace(a.Cfg.Synthetic.JourneyBaseURL); baseURL != "" {
+			journey, err := buildOperatorChainJourneyProbe(
+				baseURL,
+				time.Duration(a.Cfg.Synthetic.TimeoutSeconds)*time.Second,
+				a.Cfg.Auth.ForwardAuthHeader,
+			)
+			if err != nil {
+				log.Error().Err(err).Msg("synthetic operator journey initialization failed")
+			} else {
+				probes = append(probes, journey)
+			}
+		}
 		interval := time.Duration(a.Cfg.Synthetic.IntervalSeconds) * time.Second
 		timeout := time.Duration(a.Cfg.Synthetic.TimeoutSeconds) * time.Second
 		runner := synthetic.NewRunner(probes, interval, timeout)
-		runner.Start(ctx)
 		a.SyntheticRunner = runner
 		a.addCloser("synthetic-runner", func(_ context.Context) error {
 			runner.Stop()
@@ -393,9 +433,8 @@ func (a *App) initObservabilityPhase46(ctx context.Context) {
 
 // buildSyntheticProbes parses the comma-separated SYNTHETIC_PROBE_URLS
 // list into a set of HTTP probes. Each url becomes a probe named
-// "http_<index>" so the synthetic board has stable identifiers across
-// reorders; operators that want stable names should run the canary in
-// its own deployment with one probe per binary.
+// "http_<index>". Operators that want stable identifiers across URL
+// reordering should run one probe per deployment.
 func buildSyntheticProbes(raw string) []synthetic.Probe {
 	if raw == "" {
 		return nil
@@ -410,6 +449,33 @@ func buildSyntheticProbes(raw string) []synthetic.Probe {
 		probes = append(probes, synthetic.NewHTTPProbe(fmt.Sprintf("http_%d", i), url))
 	}
 	return probes
+}
+
+// buildOperatorChainJourneyProbe wires the canonical critical-operator
+// journey (dashboard/fleet state -> vehicle inspect -> battery health
+// -> charging history) against baseURL. Step observations are exported
+// as bounded-cardinality Prometheus metrics via
+// metrics.ObserveSyntheticJourneyStep (labels: fixed journey + step
+// names only — never vehicle IDs or VINs).
+func buildOperatorChainJourneyProbe(baseURL string, timeout time.Duration, forwardAuthHeader string) (synthetic.Probe, error) {
+	const journeyName = "operator_chain"
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, fmt.Errorf("create synthetic journey cookie jar: %w", err)
+	}
+	client := httputil.NewClient(httputil.ClientConfig{
+		Name:    "synthetic-operator-chain",
+		Timeout: timeout,
+	})
+	client.Jar = jar
+	probe := synthetic.NewJourneyProbe(journeyName, baseURL, synthetic.OperatorChainJourneySteps(), client).
+		WithObserver(func(journey string, step synthetic.JourneyStepResult) {
+			metrics.ObserveSyntheticJourneyStep(journey, step.Name, step.OK, step.Skipped, step.DurationMs)
+		})
+	if forwardAuthHeader != "" {
+		probe.WithHeader(forwardAuthHeader, "teslasync-synthetic")
+	}
+	return probe, nil
 }
 
 // initHomeAssistantPublisher wires the HomeAssistant MQTT discovery
@@ -534,6 +600,20 @@ func (a *App) initEncryptor() {
 
 func (a *App) initTeslaClient() {
 	a.TeslaClient = tesla.NewClient(a.Cfg.Tesla)
+	a.TeslaClient.SetEndpointControlsReader(settingsdb.NewSettingsRepo(a.DB))
+	policy := tesla.NewBudgetPolicy(
+		a.Cfg.Tesla.DailyBudgetUSD,
+		a.Cfg.Tesla.CommandReserveUSD,
+	)
+	if policy.Enabled() {
+		a.TeslaClient.SetRequestBudget(teslabudgetdb.New(a.DB.Pool, policy))
+		log.Info().
+			Float64("daily_limit_usd", a.Cfg.Tesla.DailyBudgetUSD).
+			Float64("command_reserve_usd", a.Cfg.Tesla.CommandReserveUSD).
+			Msg("shared Tesla Fleet API request budget enabled")
+	} else {
+		log.Warn().Msg("Tesla Fleet API request budget disabled; outbound spend is unbounded")
+	}
 }
 
 func (a *App) initAPILogging() {
@@ -561,7 +641,7 @@ func (a *App) initAPILogging() {
 			HTTPMethod: method,
 			Endpoint:   url,
 			DurationMs: int32(durationMs),
-			Service:    "tesla-api",
+			Service:    teslausage.AuditService(a.TeslaClient.BaseURL(), url),
 		}
 		if statusCode > 0 {
 			sc := int16(statusCode)
@@ -642,17 +722,25 @@ func (a *App) initStateReader() {
 }
 
 // initTelemetryHandler runs only when cfg.FleetTelemetry.Enabled. It
-// constructs the SignalStore + LiveSignalStore + warmup, starts the
+// reuses the App's SignalStore + LiveSignalStore, performs warmup, starts the
 // signal_history flush + cleanup loops, recovers active sessions,
 // hydrates AlertEvaluator prevSignals, starts the FSM reconcile loop,
 // optionally wires the MongoDB raw-telemetry capture, and starts the
 // MQTT PipelineSubscriber, its writers, and side-effects observer.
-// Returns an error only for fatal misconfigurations
-// (invalid LIVE_SIGNAL_STORE_MODE, router.New writer-coverage failure,
-// MQTT pipeline construction failure when MQTT is configured).
+// Returns an error for fatal misconfigurations or when the required MQTT
+// ingest path cannot be established
+// (unavailable MQTT while Fleet Telemetry is enabled, an empty telemetry
+// topic base, or router/pipeline construction failure). Live mode validation
+// precedes this optional initialization in initLiveSignalStore.
 func (a *App) initTelemetryHandler(ctx context.Context) error {
 	if !a.Cfg.FleetTelemetry.Enabled {
 		return nil
+	}
+	if a.MQTT == nil {
+		return errors.New("fleet telemetry is enabled but MQTT is unavailable")
+	}
+	if strings.TrimSpace(a.Cfg.FleetTelemetry.TopicBase) == "" {
+		return errors.New("fleet telemetry is enabled but FLEET_TELEMETRY_TOPIC_BASE is empty")
 	}
 
 	a.TelemetryHandler = apitelem.NewHandler(
@@ -668,27 +756,8 @@ func (a *App) initTelemetryHandler(ctx context.Context) error {
 		a.Cfg.FleetTelemetry.StaleSessionTimeout,
 	)
 
-	a.SignalStore = sigsvc.New()
-	a.TelemetryHandler.SetSignalStore(a.SignalStore)
-	a.TelemetryHandler.FSMHandler().SetSignalStore(a.SignalStore)
-
-	var redisSignalCache *sigsvc.RedisSignalCache
-	if rdb := a.Cache.Underlying(); rdb != nil {
-		redisSignalCache = sigsvc.NewRedisSignalCache(rdb)
-		a.TelemetryHandler.SetRedisCache(redisSignalCache)
-		log.Info().Msg("redis signal cache enabled")
-	}
-
-	liveSignalStore, err := sigsvc.NewLiveSignalStore(a.SignalStore, redisSignalCache, a.Cfg.FleetTelemetry.LiveSignalStoreMode)
-	if err != nil {
-		return fmt.Errorf("invalid LIVE_SIGNAL_STORE_MODE %q: %w", a.Cfg.FleetTelemetry.LiveSignalStoreMode, err)
-	}
-	a.LiveSignalStore = liveSignalStore
-	a.TelemetryHandler.SetLiveSignalStore(liveSignalStore)
-	log.Info().
-		Str("mode", a.Cfg.FleetTelemetry.LiveSignalStoreMode).
-		Bool("redis_l2", redisSignalCache != nil).
-		Msg("live signal store initialized")
+	a.wireTelemetryLiveStores()
+	liveSignalStore := a.LiveSignalStore
 
 	vehicleRepo := vehicledb.NewVehicleRepo(a.DB)
 	vehicles, err := vehicleRepo.GetAll(ctx)
@@ -786,14 +855,27 @@ func (a *App) initTelemetryHandler(ctx context.Context) error {
 
 	a.TelemetryHandler.StartCleanup(ctx)
 
-	go a.TelemetryHandler.SessionTracker().BackfillAddresses(ctx)
+	if sessionTracker != nil {
+		go sessionTracker.BackfillAddresses(ctx)
+	}
 
-	if a.MQTT != nil && a.Cfg.FleetTelemetry.TopicBase != "" {
-		if err := a.initPipelineSubscriber(ctx, vehicleRepo); err != nil {
-			return err
-		}
+	if err := a.initPipelineSubscriber(ctx, vehicleRepo); err != nil {
+		return err
 	}
 	return nil
+}
+
+// initChargingPlaceHistoryBackfill runs independently of Fleet Telemetry.
+// Polling-only installations still have historical charging sessions that
+// need place attribution and current-rate estimates.
+func (a *App) initChargingPlaceHistoryBackfill(ctx context.Context) {
+	var sessionTracker *apitelem.TelemetrySessionTracker
+	if a.TelemetryHandler != nil {
+		sessionTracker = a.TelemetryHandler.SessionTracker()
+	} else {
+		sessionTracker = apitelem.NewTelemetrySessionTracker(a.DB, a.EventBus, nil, nil)
+	}
+	sessionTracker.StartChargingPlaceHistoryBackfill(ctx)
 }
 
 // initPipelineSubscriber wires the telemetry ingest stack:
@@ -851,7 +933,7 @@ func (a *App) initPipelineSubscriber(ctx context.Context, vehicleRepo *vehicledb
 	swUpdateRepo := systemdb.NewSoftwareUpdateRepo(a.DB)
 	swUpdateObserver := teslapipeline.NewSoftwareUpdateObserver(swUpdateRepo, pipelineLogger)
 
-	normPipeline := normalize.New(unitRepo, pipelineRouter, pipelineLogger, sideEffects, swUpdateObserver)
+	normPipeline := normalize.New(unitRepo, pipelineRouter, pipelineLogger, sideEffects, swUpdateObserver, a.eventAlerts)
 
 	a.TelemetryHandler.SetPipeline(normPipeline)
 
@@ -887,22 +969,31 @@ func (a *App) initPipelineSubscriber(ctx context.Context, vehicleRepo *vehicledb
 	dlqTopic := strings.TrimSuffix(a.Cfg.FleetTelemetry.TopicBase, "/") + "/dlq"
 
 	// subRef bridges the chicken-and-egg between the paho client (which
-	// must register an OnConnect handler BEFORE Connect) and the
-	// PipelineSubscriber (which owns the topic + Subscribe call but cannot
-	// be constructed until we have a connected client). On every
-	// post-Start reconnect, paho fires OnConnect → callback derefs subRef
-	// → PipelineSubscriber.OnBrokerReconnect re-issues SUBSCRIBE.
+	// must register OnConnect and DefaultPublishHandler BEFORE Connect)
+	// and PipelineSubscriber (which owns Subscribe). Connect is delayed
+	// until after subRef.Store so queued QoS 1 messages that EMQX delivers
+	// immediately after CONNACK enter HandlePublish instead of filling the
+	// AutoAckDisabled receive window with no handler.
 	//
-	// Without this, paho v1.5.0's default ResumeSubs=false leaves a
-	// reconnected client with no subscriptions whenever the broker drops
-	// the persistent session (EMQX session_expiry_interval elapsed,
-	// node restart on a non-replicated cluster, etc), silently halting
-	// the entire fleet-telemetry stream — observed in production as
-	// `subscriptions=0, delivered_msgs=0` with `connected=true` for days.
+	// On every post-Start reconnect, paho fires OnConnect → callback
+	// derefs subRef → PipelineSubscriber.OnBrokerReconnect re-issues
+	// SUBSCRIBE. Without this, paho v1.5.0's default ResumeSubs=false
+	// leaves a reconnected client with no subscriptions whenever the
+	// broker drops the persistent session.
 	var subRef atomic.Pointer[mqtt.PipelineSubscriber]
 	pipelineOnConnect := func(c pahomqtt.Client) {
 		if sub := subRef.Load(); sub != nil {
 			sub.OnBrokerReconnect(c)
+		}
+	}
+	pipelineOnConnectionLost := func(_ error) {
+		if sub := subRef.Load(); sub != nil {
+			sub.OnBrokerConnectionLost()
+		}
+	}
+	pipelineOnMessage := func(c pahomqtt.Client, msg pahomqtt.Message) {
+		if sub := subRef.Load(); sub != nil {
+			sub.HandlePublish(c, msg)
 		}
 	}
 
@@ -915,6 +1006,8 @@ func (a *App) initPipelineSubscriber(ctx context.Context, vehicleRepo *vehicledb
 		dlqTopic,
 		pipelineLogger,
 		pipelineOnConnect,
+		pipelineOnConnectionLost,
+		pipelineOnMessage,
 	)
 	if err != nil {
 		return fmt.Errorf("phase-42a: NewProductionPipelineMQTT failed; broker=%s dlq_topic=%s: %w",
@@ -973,22 +1066,29 @@ func (a *App) initPipelineSubscriber(ctx context.Context, vehicleRepo *vehicledb
 		dlq,
 		vinCache.Resolve,
 		mqtt.PipelineSubscriberConfig{
-			TopicBase:         a.Cfg.FleetTelemetry.TopicBase,
-			StreamingRecorder: a.TelemetryHandler,
+			TopicBase:                a.Cfg.FleetTelemetry.TopicBase,
+			BatchWindow:              time.Duration(a.Cfg.FleetTelemetry.BatchMs) * time.Millisecond,
+			BatchMaxMessages:         a.Cfg.FleetTelemetry.BatchMaxMessages,
+			PersistenceConcurrency:   a.Cfg.FleetTelemetry.PersistenceConcurrency,
+			PersistenceQueueCapacity: a.Cfg.FleetTelemetry.PersistenceQueueCapacity,
+			PersistenceTimeout:       a.Cfg.FleetTelemetry.PersistenceTimeout,
+			StreamingRecorder:        a.TelemetryHandler,
+			UsageRecorder:            dbteslausage.NewTeslaUsageRepo(a.DB),
 		},
 		pipelineLogger,
 	)
-	// Publish subRef BEFORE Start so any post-Start reconnect (or even a
-	// pathological mid-Start reconnect that fires the goroutine-scheduled
-	// OnConnect after subRef is published) routes through
-	// PipelineSubscriber.OnBrokerReconnect, which guards itself against
-	// pre-start invocations via the started/stopped flags.
+	// Publish subRef BEFORE Connect so CONNACK-time queued messages and
+	// OnConnect resubscribe both route through PipelineSubscriber.
 	subRef.Store(pipelineSubscriber)
+	if err := mqtt.ConnectProductionPipelineMQTT(ctx, pahoClient, a.Cfg.MQTT.BrokerURL()); err != nil {
+		pipelineSubscriber.Stop()
+		return fmt.Errorf("phase-42a: ConnectProductionPipelineMQTT failed; broker=%s: %w",
+			a.Cfg.MQTT.BrokerURL(), err)
+	}
 	if err := pipelineSubscriber.Start(); err != nil {
-		log.Warn().Err(err).
-			Str("topic_base", a.Cfg.FleetTelemetry.TopicBase).
-			Msg("phase-42a: PipelineSubscriber failed to start")
-		return nil
+		pipelineSubscriber.Stop()
+		return fmt.Errorf("phase-42a: PipelineSubscriber failed to start for topic base %q: %w",
+			a.Cfg.FleetTelemetry.TopicBase, err)
 	}
 	a.pipelineSubscriber = pipelineSubscriber
 	a.addCloser("pipeline-subscriber", func(_ context.Context) error {
@@ -1056,7 +1156,7 @@ func (a *App) initWorker(ctx context.Context) {
 		log.Info().
 			Dur("fallback_poll_interval", a.Cfg.FleetTelemetry.FallbackPollInterval).
 			Dur("stale_timeout", a.Cfg.FleetTelemetry.StaleTimeout).
-			Msg("fleet telemetry primary mode — worker will only poll non-streaming vehicles as fallback")
+			Msg("fleet telemetry primary mode — when automatic polling is enabled, non-streaming vehicles use fallback polling")
 	}
 
 	log.Info().
@@ -1067,7 +1167,7 @@ func (a *App) initWorker(ctx context.Context) {
 	resilience.SafeGoLoop(ctx, "vehicle-poller", func(loopCtx context.Context) {
 		a.Worker.Start(loopCtx)
 	})
-	log.Info().Msg("vehicle poller started (resilient mode)")
+	log.Info().Msg("Fleet API worker started; automatic polling requires explicit enablement, token refresh continues")
 	a.Health.RecordSuccess("worker")
 }
 
@@ -1093,7 +1193,13 @@ func (a *App) initSignalHistoryCleanup(ctx context.Context) {
 		return
 	}
 	if a.Cfg.Retention.SignalHistoryRetentionDays <= 0 {
-		log.Info().Msg("signal_history TTL cleanup DISABLED (SIGNAL_HISTORY_RETENTION_DAYS not set)")
+		log.Warn().Msg("signal_log retention cleanup disabled; storage growth is unbounded")
+		return
+	}
+	if !a.Cfg.Retention.SignalHistoryRetentionAcknowledged {
+		log.Warn().
+			Int("retention_days", a.Cfg.Retention.SignalHistoryRetentionDays).
+			Msg("signal_log retention cleanup awaiting explicit backup acknowledgement")
 		return
 	}
 	go func() {
@@ -1110,7 +1216,7 @@ func (a *App) initSignalHistoryCleanup(ctx context.Context) {
 			}
 		}
 	}()
-	log.Info().Int("retention_days", a.Cfg.Retention.SignalHistoryRetentionDays).Msg("signal_history TTL cleanup scheduled")
+	log.Info().Int("retention_days", a.Cfg.Retention.SignalHistoryRetentionDays).Msg("signal_log retention cleanup scheduled")
 }
 
 // signalHistoryCleaner is the minimal contract runSignalHistoryCleanupTick
@@ -1121,9 +1227,9 @@ type signalHistoryCleaner interface {
 }
 
 func runSignalHistoryCleanupTick(ctx context.Context, writer signalHistoryCleaner, retentionDays int) {
-	tickCtx, span := appBackgroundTracer().Start(ctx, "signal_history.cleanup_tick",
+	tickCtx, span := appBackgroundTracer().Start(ctx, "signal_log.cleanup_tick",
 		oteltrace.WithSpanKind(oteltrace.SpanKindInternal),
-		oteltrace.WithAttributes(attribute.Int("signal_history.retention_days", retentionDays)),
+		oteltrace.WithAttributes(attribute.Int("signal_log.retention_days", retentionDays)),
 	)
 	defer span.End()
 	writer.Cleanup(tickCtx, retentionDays)
@@ -1268,8 +1374,85 @@ func runEmbeddingsTTLTick(ctx context.Context, db *database.DB, settingsRepo *se
 	}
 }
 
+const dataRepairScanInterval = 15 * time.Minute
+
+type dataRepairScanner interface {
+	Scan(context.Context, apidatarepair.ScanOptions) (apidatarepair.ScanResult, error)
+}
+
+func (a *App) initDataRepairScanner(ctx context.Context) {
+	if a.DB == nil {
+		return
+	}
+	a.DataRepairScanner = apidatarepair.NewScanner(a.DB)
+	resilience.SafeGoLoop(ctx, "data-repair-scanner", func(loopCtx context.Context) {
+		runDataRepairScanTick(loopCtx, a.DataRepairScanner, "initial")
+
+		ticker := time.NewTicker(dataRepairScanInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				runDataRepairScanTick(loopCtx, a.DataRepairScanner, "periodic")
+			}
+		}
+	})
+	log.Info().Dur("interval", dataRepairScanInterval).Msg("data-repair integrity scanner scheduled")
+}
+
+func runDataRepairScanTick(ctx context.Context, scanner dataRepairScanner, reason string) {
+	tickCtx, span := appBackgroundTracer().Start(ctx, "data_repair.scan_tick",
+		oteltrace.WithSpanKind(oteltrace.SpanKindInternal),
+		oteltrace.WithAttributes(attribute.String("data_repair.reason", reason)),
+	)
+	defer span.End()
+
+	result, err := scanner.Scan(tickCtx, apidatarepair.ScanOptions{
+		Trigger:     systemmodel.RepairScanTriggerScheduled,
+		InitiatedBy: "system",
+	})
+	span.SetAttributes(
+		attribute.Int("data_repair.discovered", result.Discovered),
+		attribute.Int("data_repair.refreshed", result.Refreshed),
+		attribute.Bool("data_repair.truncated", result.Truncated),
+		attribute.String("data_repair.status", string(result.Status)),
+	)
+	if errors.Is(err, apidatarepair.ErrScanAlreadyRunning) {
+		log.Debug().Str("reason", reason).Msg("data-repair scan skipped because another scan is running")
+		return
+	}
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "data-repair scan failed")
+		log.Warn().
+			Err(err).
+			Str("trace_id", span.SpanContext().TraceID().String()).
+			Str("reason", reason).
+			Msg("data-repair integrity scan failed")
+		return
+	}
+	log.Info().
+		Int("discovered", result.Discovered).
+		Int("refreshed", result.Refreshed).
+		Bool("truncated", result.Truncated).
+		Str("reason", reason).
+		Msg("data-repair integrity scan completed")
+}
+
 func (a *App) initHealthWatchdog(ctx context.Context) {
 	a.notifRepo = dbnotif.NewNotificationRepo(a.DB)
+	a.prefRepo = dbnotif.NewNotificationPreferenceRepo(a.DB)
+	a.onboardingRepo = dbuser.NewOnboardingRepo(a.DB)
+	a.onboardingStateRepo = dbuser.NewOnboardingStateRepo(a.DB)
+	a.healthNotifications = newComponentNotificationCache(a.notifRepo, a.prefRepo)
+	if a.eventAlerts != nil {
+		a.eventAlerts.refreshSystemRules(ctx)
+	}
+	if err := a.healthNotifications.Refresh(ctx); err != nil {
+		log.Warn().Err(err).Msg("health watchdog: initial notification target cache load failed")
+	}
 	resilience.SafeGo("health-watchdog", func() {
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
@@ -1284,66 +1467,131 @@ func (a *App) initHealthWatchdog(ctx context.Context) {
 	})
 }
 
+// initStormguard starts the hourly severe-weather guard pass: armed
+// vehicles get their home forecast assessed and, on a fresh warning with
+// the battery below target, a pre-charge limit bump. Skipped when core
+// dependencies are missing (dev without Tesla credentials); the
+// read-only status endpoint still serves.
+func (a *App) initStormguard(ctx context.Context) {
+	if a.DB == nil || a.TeslaClient == nil || a.StateReader == nil {
+		log.Warn().Msg("stormguard: missing DB/Tesla/state dependency — evaluator disabled")
+		return
+	}
+	h := apistormguard.NewHandler(
+		apistormguard.NewStore(a.DB),
+		apistormguard.NewClient(),
+		a.TeslaClient,
+		a.StateReader,
+		vehicledb.NewVehicleRepo(a.DB),
+	)
+	resilience.SafeGoLoop(ctx, "stormguard", func(loopCtx context.Context) {
+		h.Run(loopCtx, apistormguard.DefaultEvaluateInterval)
+	})
+	log.Info().Msg("stormguard evaluator started")
+}
+
+// initComfort starts the 5-minute calendar event watch: enabled vehicles
+// get their ICS feed polled and, when an offsite event falls inside the
+// lead window, a one-shot precondition. Skipped when core dependencies
+// are missing; the read-only next-event endpoint still serves.
+func (a *App) initComfort(ctx context.Context) {
+	if a.DB == nil || a.TeslaClient == nil {
+		log.Warn().Msg("comfort: missing DB/Tesla dependency — evaluator disabled")
+		return
+	}
+	h := apicomfort.NewHandler(
+		apicomfort.NewStore(a.DB),
+		apicomfort.NewFetcher(),
+		a.TeslaClient,
+		vehicledb.NewVehicleRepo(a.DB),
+	)
+	resilience.SafeGoLoop(ctx, "comfort", func(loopCtx context.Context) {
+		h.Run(loopCtx, apicomfort.DefaultEvaluateInterval)
+	})
+	log.Info().Msg("comfort evaluator started")
+}
+
+// workerDegradedThreshold mirrors resilience.HealthMonitor's own
+// consecutive-failure bar for StatusDegraded so the "worker" component
+// probe (Worker.HealthSnapshot) and the generic HealthMonitor agree on
+// what "degraded" means for a single vehicle.
+const workerDegradedThreshold = 3
+
+// telemetryPipelineStaleAfter is the conservative, GLOBAL (fleet-wide)
+// Fleet Telemetry ingest freshness threshold used by the "telemetry"
+// health component. It is intentionally NOT the same as
+// OnboardingRepo.Get's 24h onboarding-gate window.
+//
+// Semantics: this checks whether ANY vehicle in the fleet has written a
+// signal_log row within the window — not any single vehicle's expected
+// online/driving/charging state. A single sleeping vehicle in a
+// multi-vehicle fleet never trips this (any other vehicle reporting
+// resets it), and normal single-vehicle overnight sleep does not either
+// as long as it's under this window. A TOTAL, sustained fleet-wide
+// silence beyond this window is treated as a pipeline/ingest problem
+// (MQTT/Fleet Telemetry connectivity) rather than "the car is asleep".
+//
+// This is deliberately conservative per the explicit requirement to
+// avoid false alerts for sleeping vehicles — per-vehicle expected-
+// reporting state (online/driving/charging) is NOT implemented in this
+// slice; see .github/ARCHITECTURE.md and the task notes for why a
+// pipeline/global check is used instead.
+const telemetryPipelineStaleAfter = 6 * time.Hour
+
 func (a *App) runHealthWatchdogTick(ctx context.Context) {
 	tickCtx, span := appBackgroundTracer().Start(ctx, "health_watchdog.tick",
 		oteltrace.WithSpanKind(oteltrace.SpanKindInternal))
 	defer span.End()
 
-	checkCtx, checkCancel := context.WithTimeout(tickCtx, 5*time.Second)
-	if dbErr := a.DB.Health(checkCtx); dbErr != nil {
-		a.Health.RecordFailure("database", dbErr)
-		span.RecordError(dbErr)
-		log.Warn().Err(dbErr).Msg("database health check failed")
-	} else {
-		a.Health.RecordSuccess("database")
-	}
-	checkCancel()
-
-	if a.MQTT != nil {
-		if a.MQTT.IsConnected() {
-			a.Health.RecordSuccess("mqtt")
-		} else {
-			err := fmt.Errorf("MQTT broker not connected")
-			a.Health.RecordFailure("mqtt", err)
-			span.RecordError(err)
+	databaseHealthy := a.checkDatabaseHealth(tickCtx, span)
+	if databaseHealthy && a.healthNotifications != nil {
+		if err := a.healthNotifications.Refresh(tickCtx); err != nil {
+			log.Warn().Err(err).Msg("health watchdog: notification target cache refresh failed")
 		}
 	}
-
-	if a.TeslaClient.HasValidToken() {
-		a.Health.RecordSuccess("tesla_api")
+	if databaseHealthy && a.eventAlerts != nil {
+		a.eventAlerts.refreshSystemRules(tickCtx)
 	}
-
-	a.Health.RecordSuccess("worker")
+	a.checkMQTTHealth(span)
+	a.checkRedisHealth(tickCtx)
+	a.checkTeslaAuthHealth()
+	a.checkWorkerHealth()
+	a.checkTelemetryHealth(tickCtx)
 
 	components := a.Health.GetStatus()
+	setupComplete := a.onboardingCompleteForHealthNotifications(tickCtx)
 	degradedCount := 0
 	for name, comp := range components {
-		prev, seen := a.prevHealthState[name]
-		if !seen {
-			a.prevHealthState[name] = comp.Status
-			continue
-		}
-
-		if prev == resilience.StatusHealthy && comp.Status >= resilience.StatusDegraded {
-			severity := "warning"
-			if comp.Status == resilience.StatusUnhealthy {
-				severity = "critical"
+		initialOutageEligible := name != "tesla_api" || setupComplete
+		if evt, fire := a.healthTracker.Observe(name, *comp, initialOutageEligible); fire {
+			if a.eventAlerts != nil {
+				direction := "outage"
+				if evt.Severity == "info" {
+					direction = "recovery"
+				}
+				a.eventAlerts.fire(tickCtx, alertmodel.AlertRuleKindSystemComponent, name+":"+direction,
+					0, 0, "", name, direction, evt.Title, evt.Message, evt.EventType)
 			}
-			title := fmt.Sprintf("%s is %s", componentDisplayName(name), comp.Status.String())
-			message := fmt.Sprintf("Component %s has %d consecutive failures. Last error: %s", name, comp.ConsecFails, comp.LastError)
-			_ = severity
-			sendSystemNotification(tickCtx, a.notifRepo, a.MQTT, "⚠️ "+title, message)
-			log.Warn().Str("component", name).Str("status", comp.Status.String()).Str("severity", severity).Msg("system alert: component degraded")
+			icon := "⚠️"
+			if evt.Severity == "info" {
+				icon = "✅"
+			}
+			dispatchComponentNotification(tickCtx, a.healthNotifications, a.healthNotifications, mqttTransport(a.MQTT),
+				notification.PublishCtx, componentTransitionEvent{
+					Component: evt.Component,
+					EventType: evt.EventType,
+					Severity:  evt.Severity,
+					Title:     icon + " " + evt.Title,
+					Message:   evt.Message,
+				})
+			logEvt := log.Warn()
+			if evt.Severity == "info" {
+				logEvt = log.Info()
+			}
+			logEvt.Str("component", name).Str("status", comp.Status.String()).
+				Str("event_type", evt.EventType).Str("severity", evt.Severity).
+				Msg("system alert: component health transition")
 		}
-
-		if prev >= resilience.StatusDegraded && comp.Status == resilience.StatusHealthy {
-			title := fmt.Sprintf("%s recovered", componentDisplayName(name))
-			message := fmt.Sprintf("Component %s is healthy again", name)
-			sendSystemNotification(tickCtx, a.notifRepo, a.MQTT, "✅ "+title, message)
-			log.Info().Str("component", name).Msg("system alert: component recovered")
-		}
-
-		a.prevHealthState[name] = comp.Status
 		if comp.Status != resilience.StatusHealthy {
 			degradedCount++
 		}
@@ -1363,6 +1611,183 @@ func (a *App) runHealthWatchdogTick(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// mqttTransport returns the underlying paho client for the direct-
+// dispatch fallback path, or nil (a valid, nil-safe value for
+// notification.PublishCtx) when MQTT was never constructed.
+func mqttTransport(c *mqtt.Client) pahomqtt.Client {
+	if c == nil {
+		return nil
+	}
+	return c.Underlying()
+}
+
+// checkDatabaseHealth is unchanged from the pre-existing watchdog: a
+// bounded ping against the shared pgx pool.
+func (a *App) checkDatabaseHealth(tickCtx context.Context, span oteltrace.Span) bool {
+	checkCtx, cancel := context.WithTimeout(tickCtx, 5*time.Second)
+	defer cancel()
+	if dbErr := a.DB.Health(checkCtx); dbErr != nil {
+		a.Health.RecordFailure("database", dbErr)
+		span.RecordError(dbErr)
+		log.Warn().Err(dbErr).Msg("database health check failed")
+		return false
+	}
+	a.Health.RecordSuccess("database")
+	return true
+}
+
+// checkMQTTHealth records a failure every tick that MQTT is either
+// disconnected OR was never constructed at all (a.MQTT == nil, e.g. the
+// broker was unreachable through all of initMQTT's startup retries).
+// The pre-existing watchdog only checked `a.MQTT != nil`, so a
+// startup-time MQTT failure recorded exactly one failure and then never
+// got re-observed — ConsecFails could never cross the Degraded/
+// Unhealthy bar and no outage notification would ever fire for the
+// most common "MQTT down" case. Recording a failure every tick when nil
+// fixes that; the direct-dispatch fallback in dispatchComponentNotification
+// (via notification.PublishCtx) is exactly what makes the resulting
+// "MQTT is down" notification deliverable in that state.
+func (a *App) checkMQTTHealth(span oteltrace.Span) {
+	baseConnected := a.MQTT != nil && a.MQTT.IsConnected()
+	pipelineRequired := a.Cfg != nil && a.Cfg.FleetTelemetry.Enabled
+	pipelineHealthy := a.pipelineSubscriber != nil && a.pipelineSubscriber.IsHealthy()
+	if err := mqttHealthError(baseConnected, pipelineRequired, pipelineHealthy); err != nil {
+		a.Health.RecordFailure("mqtt", err)
+		span.RecordError(err)
+		return
+	}
+	a.Health.RecordSuccess("mqtt")
+}
+
+func mqttHealthError(baseConnected, pipelineRequired, pipelineHealthy bool) error {
+	if !baseConnected {
+		return fmt.Errorf("MQTT broker not connected")
+	}
+	if pipelineRequired && !pipelineHealthy {
+		return fmt.Errorf("Fleet Telemetry MQTT subscriber is not connected and subscribed")
+	}
+	return nil
+}
+
+func (a *App) onboardingCompleteForHealthNotifications(ctx context.Context) bool {
+	if a.onboardingStateRepo == nil {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	state, err := a.onboardingStateRepo.Get(checkCtx)
+	if err != nil {
+		log.Warn().Err(err).Msg("health watchdog: durable onboarding state query failed")
+		return false
+	}
+	return state.Completed
+}
+
+// checkRedisHealth only feeds the "redis" component when Redis is
+// actually configured (REDIS_ENABLED=true) — an install that never
+// enabled Redis must see "redis" stay unknown forever, never
+// "healthy" (there's nothing to be healthy about) and never "degraded"
+// (nothing broke). When Redis IS enabled, internal/cache.Store retains its
+// go-redis client through startup failures so this check both reports the
+// outage and observes recovery without an API restart.
+func (a *App) checkRedisHealth(tickCtx context.Context) {
+	if a.Cfg == nil || !a.Cfg.Redis.Enabled {
+		return
+	}
+	rdb := a.Cache.Underlying()
+	if rdb == nil {
+		a.Health.RecordFailure("redis", fmt.Errorf("redis enabled but not connected"))
+		return
+	}
+	pingCtx, cancel := context.WithTimeout(tickCtx, 3*time.Second)
+	defer cancel()
+	if err := rdb.Ping(pingCtx).Err(); err != nil {
+		a.Health.RecordFailure("redis", err)
+		return
+	}
+	a.Health.RecordSuccess("redis")
+}
+
+// checkTeslaAuthHealth is the fixed version of the pre-existing check:
+// the original watchdog only ever called RecordSuccess, never
+// RecordFailure, so an expired/missing Tesla token could never surface
+// as a degraded/unhealthy "tesla_api" component or trigger an outage
+// notification.
+func (a *App) checkTeslaAuthHealth() {
+	if a.TeslaClient == nil {
+		return
+	}
+	if a.TeslaClient.HasValidToken() {
+		a.Health.RecordSuccess("tesla_api")
+		return
+	}
+	a.Health.RecordFailure("tesla_api", fmt.Errorf("Tesla API token missing or expired"))
+}
+
+// checkWorkerHealth replaces the pre-existing unconditional
+// RecordSuccess("worker") with a real probe: Worker.HealthSnapshot
+// reports how many vehicles the worker has ever recorded a polling
+// outcome for and how many of those are currently degraded. tracked==0
+// (fresh install, or every known vehicle is fully covered by Fleet
+// Telemetry streaming so the worker never polls it) means "no signal
+// yet" — the check is skipped entirely rather than lying that the
+// worker is healthy. Failure requires EVERY tracked vehicle to be
+// degraded, so one flaky vehicle can't flip the whole component.
+func (a *App) checkWorkerHealth() {
+	if a.Worker == nil {
+		return
+	}
+	tracked, degraded := a.Worker.HealthSnapshot(workerDegradedThreshold)
+	if tracked == 0 {
+		return
+	}
+	if degraded == tracked {
+		a.Health.RecordFailure("worker", fmt.Errorf("%d/%d polled vehicles have %d+ consecutive failures", degraded, tracked, workerDegradedThreshold))
+		return
+	}
+	a.Health.RecordSuccess("worker")
+}
+
+// checkTelemetryHealth implements the conservative pipeline/global
+// Fleet Telemetry freshness check documented on
+// telemetryPipelineStaleAfter. It is skipped (no Record* call at all)
+// when Fleet Telemetry ingestion is disabled in config — signal_log is
+// populated ONLY by the Fleet Telemetry MQTT ingest path (see
+// .github/instructions/telemetry-pipeline.instructions.md); a
+// REST-polling-only deployment would otherwise see a permanent false
+// "telemetry down" alert since signal_log would never receive rows at
+// all — and when there are zero vehicles registered yet (an onboarding
+// concern, not a runtime health concern; see GET /onboarding/status).
+func (a *App) checkTelemetryHealth(tickCtx context.Context) {
+	if a.Cfg == nil || !a.Cfg.FleetTelemetry.Enabled || a.onboardingRepo == nil {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(tickCtx, 5*time.Second)
+	defer cancel()
+	status, err := a.onboardingRepo.Get(checkCtx)
+	if err != nil {
+		log.Warn().Err(err).Msg("telemetry health check: onboarding repo query failed")
+		return
+	}
+	if status.VehicleCount == 0 {
+		return
+	}
+	if status.LastSignalAt == nil {
+		// No signal has EVER been recorded for any vehicle yet even
+		// though vehicles exist and Fleet Telemetry is enabled — this is
+		// still "no signal yet" rather than "outage": a freshly synced
+		// vehicle may not have connected to Fleet Telemetry for the
+		// first time. Skip until the first signal ever lands.
+		return
+	}
+	if time.Since(*status.LastSignalAt) > telemetryPipelineStaleAfter {
+		a.Health.RecordFailure("telemetry", fmt.Errorf("no signal_log activity across %d vehicle(s) in over %s (last seen %s)",
+			status.VehicleCount, telemetryPipelineStaleAfter, status.LastSignalAt.Format(time.RFC3339)))
+		return
+	}
+	a.Health.RecordSuccess("telemetry")
 }
 
 func (a *App) loadOpenAPISpec() {

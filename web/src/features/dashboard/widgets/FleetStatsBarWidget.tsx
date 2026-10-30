@@ -1,89 +1,133 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Car, Wifi, Route, Zap } from 'lucide-react';
+import { Car } from 'lucide-react';
 import { EmptyState } from '@/components/feedback';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useFleetAnalytics } from '@/api/hooks/useAnalytics';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
 import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
 import type { WidgetProps } from './types';
-import { convertDistanceFromSI } from '@/lib/unitConversion';
+import { convertDistanceFromSI, type DistanceUnitPref } from '@/lib/unitConversion';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+import { combineDataStates } from '@/api/dataState';
+import { isFiniteNumber } from '@/lib/numberFormat';
+import { useRangeState } from '@/hooks/useRangeState';
+import { WidgetStatGrid, type StatGridItem } from './shared';
+
+/**
+ * Convert a fleet-analytics `total_distance_km` value to the user's display
+ * unit. `FleetAnalytics.total_distance_km` is SI **kilometres**, but the shared
+ * `convertDistanceFromSI` expects **metres** — so the value is scaled to metres
+ * first (the same meter-floor pattern used by `HeroGauges` and
+ * `YearSummaryCard`). Passing kilometres straight through previously
+ * under-reported fleet distance by 1000×. A non-finite payload collapses to 0
+ * so the tile never renders "NaN".
+ */
+export function toDistanceDisplay(totalDistanceKm: number, to: DistanceUnitPref): number {
+  if (!Number.isFinite(totalDistanceKm)) return 0;
+  return convertDistanceFromSI(totalDistanceKm * 1000, to);
+}
 
 export default function FleetStatsBarWidget({ size }: WidgetProps) {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { data: vehicles, isLoading: vehiclesLoading } = useVehicles();
-  const { data: analytics, isLoading: analyticsLoading, error, isFetching: analyticsFetching, isStale: analyticsStale, isError: analyticsIsError, dataUpdatedAt: analyticsUpdatedAt, refetch: refetchAnalytics } = useFleetAnalytics(30);
+  const { startInstant, endInstantExclusive } = useRangeState({ defaultPresetId: '30d' });
+  const vehiclesQuery = useVehicles();
+  const analyticsQuery = useFleetAnalytics({ start: startInstant, end: endInstantExclusive });
+  const { data: vehicles, isLoading: vehiclesLoading } = vehiclesQuery;
+  const {
+    data: analytics,
+    isLoading: analyticsLoading,
+    error,
+    isFetching: analyticsFetching,
+    isStale: analyticsStale,
+    isError: analyticsIsError,
+    dataUpdatedAt: analyticsUpdatedAt,
+    refetch: refetchAnalytics,
+  } = analyticsQuery;
+  const vehiclesState = useDataState(vehiclesQuery);
+  const analyticsState = useDataState(analyticsQuery, { provenance: 'historical' });
+  const combined = combineDataStates([vehiclesState, analyticsState]);
+  const retained = vehicles !== undefined || analytics !== undefined;
+  const refresh = () => {
+    void vehiclesQuery.refetch?.();
+    void refetchAnalytics();
+  };
+  const dataState = {
+    ...combined,
+    fatalError: retained ? null : analyticsState.fatalError ?? vehiclesState.fatalError,
+    hasData: retained,
+    data: retained ? { vehicles, analytics } : undefined,
+    retry: refresh,
+  };
   const { unitPrefs } = useUnits();
-  const toDistanceDisplay = (value: number) => convertDistanceFromSI(value, unitPrefs.distance);
-
   const distanceUnit = unitPrefs.distance;
-
   const isLoading = vehiclesLoading || analyticsLoading;
-
-  const stats = useMemo(() => {
-    const vehicleCount = vehicles?.length ?? 0;
-    const onlineCount = vehicles?.filter((v) => v.state === 'online').length ?? 0;
-    const totalDistance = toDistanceDisplay(analytics?.total_distance_km ?? 0);
-    const totalEnergy = analytics?.total_energy_kwh ?? 0;
-    return { vehicleCount, onlineCount, totalDistance, totalEnergy };
-  }, [vehicles, analytics, toDistanceDisplay]);
-
-  const isCompact = size.rows < 2;
-
-  const hasData = (vehicles && vehicles.length > 0) || analytics;
-
-  const items = useMemo<StatGridItem[]>(() => {
-    const onlinePct =
-      stats.vehicleCount > 0
-        ? `${fmtNumber((stats.onlineCount / stats.vehicleCount) * 100, 0)}%`
-        : undefined;
+  const hasData = (vehicles != null && vehicles.length > 0) || analytics != null;
+  const stats = useMemo<StatGridItem[]>(() => {
+    const vehicleList = vehicles ?? [];
+    const vehicleCount = vehicles == null ? null : vehicleList.length;
+    const onlineCount = vehicles == null
+      ? null
+      : vehicleList.filter((vehicle) => vehicle.state === 'online').length;
+    const asleepCount = vehicles == null
+      ? null
+      : vehicleList.filter((vehicle) => vehicle.state === 'asleep' || vehicle.state === 'offline').length;
 
     return [
       {
         label: t('widget.fleetStatsBar.vehicles', 'Vehicles'),
-        value: stats.vehicleCount,
-        icon: <Car className="h-3.5 w-3.5" />,
-        trendValue: `${stats.onlineCount} ${t('widget.fleetStatsBar.online', 'online')}`,
+        value: vehicleCount == null ? null : fmtInt(vehicleCount),
       },
       {
-        label: t('widget.fleetStatsBar.onlineNow', 'Online Now'),
-        value: stats.onlineCount,
-        icon: <Wifi className="h-3.5 w-3.5" />,
-        trendValue: onlinePct,
+        label: t('widget.fleetStatsBar.online', "online"),
+        value: onlineCount == null ? null : fmtInt(onlineCount),
+        sublabel: asleepCount != null && asleepCount > 0
+          ? t('widget.fleetStatsBar.asleepCount', '{{count}} asleep/offline', { count: asleepCount })
+          : undefined,
       },
       {
         label: t('widget.fleetStatsBar.distance30d', 'Distance (30d)'),
-        value: fmtNumber(stats.totalDistance, 1),
+        value: isFiniteNumber(analytics?.total_distance_km)
+          ? fmtNumber(toDistanceDisplay(analytics.total_distance_km, distanceUnit), 0)
+          : null,
         unit: distanceUnit,
-        icon: <Route className="h-3.5 w-3.5" />,
       },
       {
         label: t('widget.fleetStatsBar.energy30d', 'Energy (30d)'),
-        value: fmtNumber(stats.totalEnergy, 1),
+        value: isFiniteNumber(analytics?.total_energy_kwh)
+          ? fmtNumber(analytics.total_energy_kwh, 1)
+          : null,
         unit: 'kWh',
-        icon: <Zap className="h-3.5 w-3.5" />,
       },
     ];
-  }, [stats, t, distanceUnit]);
+  }, [vehicles, analytics, distanceUnit, t, fmtNumber, fmtInt]);
 
   return (
     <WidgetShell
-      title={t('widget.fleetStatsBar.title', 'Fleet Stats')}
-      icon={<Car className="h-3.5 w-3.5 text-cyan-400" />}
+      dataState={retained || isLoading || dataState.fatalError ? dataState : undefined}
+      title={t('widget.fleetStatsBar.title', 'Fleet stats')}
+      icon={<Car className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
       loading={isLoading}
       error={error ? String(error) : null}
       updatedAt={analyticsUpdatedAt}
       isFetching={analyticsFetching}
       isStale={analyticsStale}
       isError={analyticsIsError}
-      onRefresh={() => refetchAnalytics()}
+      onRefresh={refresh}
     >
       {hasData ? (
-        <WidgetStatGrid stats={items} compact={isCompact} cols={4} />
+        <section aria-label={t('widget.fleetStats.summary.title', 'Fleet operating totals')} data-testid="fleet-stats-bar">
+          <WidgetStatGrid
+            stats={stats}
+            cols={size.cols >= 4 ? 4 : 2}
+            maxPerRow={size.cols >= 4 ? 4 : 2}
+          />
+        </section>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<Car className="h-5 w-5" />}
           message={t('widget.fleetStatsBar.noData', 'No fleet data available')}
           className="py-4"

@@ -1,6 +1,11 @@
 import { Breadcrumbs } from './Breadcrumbs';
 import { useBreadcrumbs } from '@/hooks/useBreadcrumbs';
 import { useBreadcrumbOverrides } from './BreadcrumbOverridesContext';
+import { useTranslation } from 'react-i18next';
+import { useLocation } from 'react-router-dom';
+import { cn } from '@/lib/cn';
+import type { SectionGroup } from './sectionGroups';
+import { sidebarBreadcrumbs, type BreadcrumbSection } from './sidebar/sidebarBreadcrumbs';
 
 /**
  * Single canonical breadcrumb row mounted in the global Layout chrome.
@@ -8,12 +13,43 @@ import { useBreadcrumbOverrides } from './BreadcrumbOverridesContext';
  * Reads per-page label overrides from `BreadcrumbOverridesContext` (which
  * `<PageContainer>` populates via the `breadcrumbLabels` prop) and
  * resolves the full parent chain via `useBreadcrumbs`. `<Breadcrumbs>`
- * self-suppresses when the chain has <= 1 items so top-level pages
- * render an empty slot — the surrounding row keeps the "Ctrl+K to jump"
- * hint visible.
+ * renders every registered route, including a one-item chain for top-level
+ * pages. This component owns the complete top bar so routes that are not
+ * sidebar entries still receive the same breadcrumb row. The command-palette
+ * shortcut hint lives on the `<CommandPaletteTrigger>` kbd badge instead of
+ * floating here.
  */
-export function LayoutBreadcrumbs({ className }: { className?: string }) {
+interface LayoutBreadcrumbsProps {
+  className?: string;
+  variant?: 'page' | 'workspace';
+  sections?: readonly BreadcrumbSection[];
+  collections?: readonly SectionGroup[];
+}
+
+export function LayoutBreadcrumbs({
+  className,
+  variant = 'page',
+  sections,
+  collections,
+}: LayoutBreadcrumbsProps) {
+  const { t } = useTranslation();
   const overrides = useBreadcrumbOverrides();
-  const items = useBreadcrumbs(overrides);
-  return <Breadcrumbs items={items} className={className} />;
+  const routeItems = useBreadcrumbs(overrides);
+  const pathname = useLocation().pathname;
+  const items = sections && collections
+    ? sidebarBreadcrumbs(pathname, routeItems, sections, collections, (key, fallback) => t(key, fallback))
+    : routeItems;
+  if (items.length === 0) return null;
+  const workspace = variant === 'workspace';
+
+  return (
+    <div
+      className={cn(
+        'flex min-w-0 items-center',
+        workspace ? 'min-h-5' : 'mb-5 min-h-8',
+      )}
+    >
+      <Breadcrumbs items={items} className={className} />
+    </div>
+  );
 }

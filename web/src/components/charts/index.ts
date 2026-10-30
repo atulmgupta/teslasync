@@ -1,19 +1,56 @@
-export { RadialGauge } from './RadialGauge';
+export { LinearGauge } from './LinearGauge';
+export { BipolarBar, type BipolarBarProps } from './BipolarBar';
+export { ThresholdBar, type ThresholdBarProps, type ThresholdBand } from './ThresholdBar';
+export {
+  temperatureGaugeRange,
+  ambientTemperatureGaugeRange,
+  AMBIENT_TEMP_MIN_C,
+  AMBIENT_TEMP_MAX_C,
+  type TemperatureGaugeRange,
+} from './temperatureGaugeRange';
 export { MiniChart } from './MiniChart';
 export { SmallMultiplesChart, type SmallMultiplesChartProps } from './SmallMultiplesChart';
-export { ChartContainer } from './ChartContainer';
+export {
+  ChartContainer,
+  type ChartContainerProps,
+  type ChartDataColumn,
+  type ChartDataRow,
+  type ChartMetadata,
+} from './ChartContainer';
+export { EmbeddedChart, type EmbeddedChartProps } from './EmbeddedChart';
+export {
+  chartSizeHeights,
+  resolveChartHeights,
+  chartViewportStyle,
+  type ChartSize,
+  type ResolvedChartHeights,
+} from './chartSizing';
+export {
+  downsampleChartRows,
+  resolveChartPointBudget,
+  type ChartSamplingDisclosure,
+  type DownsampledChartRows,
+} from './chartSampling';
+export { useChartPointBudget } from './useChartPointBudget';
+export { useMeasuredAxisWidth, measureAxisLabelWidth } from './useMeasuredAxisWidth';
+export { projectSmallMultipleSeries } from './SmallMultiplesChart';
 export { ChartExportMenu, type ChartExportMenuProps } from './ChartExportMenu';
 export { AreaChartWrapper } from './AreaChartWrapper';
 export { Sparkline } from './Sparkline';
 export { ChartTooltip, ChartTooltipBase, type ChartTooltipProps } from './ChartTooltip';
-export { ChartGradient, ChartGradientBase } from './ChartGradient';
+export { ChartGradient, ChartGradientBase, type ChartGradientProps } from './ChartGradient';
 export { chartGrid, axisTick, axisTickSm, chartMargin, chartMarginLabeled, chartAnimation, safe, fmt, CHART_COLORS, NEON_COLORS } from './chartUtils';
 export { useThemeChartPalette, buildChartPalette, type ChartPalette } from '../../lib/colors';
 export { ElevationProfile, type ElevationDataPoint } from './ElevationProfile';
 export { renderAnnotationLines } from './ChartAnnotationLayer';
 export { AddAnnotationPopover } from './AddAnnotationPopover';
 export { AnnotationList } from './AnnotationList';
-export { AREA_DEFAULTS, areaGradient } from './chartDefaults';
+export {
+  AREA_DEFAULTS,
+  areaGradient,
+  chartAnimationProps,
+  DEFAULT_ANIMATION_MS,
+} from './chartDefaults';
 export { TimeMarker, type TimeMarkerProps } from './TimeMarker';
 // Shared brush, sync, legend, and tooltip primitives.
 // Persistent cursor sync builds on recharts' syncId.

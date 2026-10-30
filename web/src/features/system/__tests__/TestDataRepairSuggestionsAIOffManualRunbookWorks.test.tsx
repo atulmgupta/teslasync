@@ -22,9 +22,12 @@
 // show:
 //
 //   - The page title (Data Repair).
-//   - The four MetricCards (Total Stale, Stale Charging, Stale
-//     Drives, Status).
-//   - The two tab buttons (Charging Sessions, Drives).
+//   - After opening the deferred "Diagnostics" workspace tab: the four
+//     MetricCards (Suggested Repairs, Drive Boundaries, Charging
+//     Boundaries, Blocked) — renamed when the page moved from an
+//     age-based stale list to an evidence-based diagnosis.
+//   - Both stale worklist panels (Charging Sessions, Drives) rendered
+//     side-by-side inside that diagnostics workspace.
 //   - The deterministic empty-state when the inventory is empty.
 //
 // The HTTP POST /api/v1/ai/system/data-repair/draft 404-in-off-
@@ -39,7 +42,7 @@
 // positional pattern against the file path.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
@@ -174,7 +177,7 @@ describe('TestDataRepairSuggestionsAIOffManualRunbookWorks (data-repair-suggesti
   it('TestDataRepairSuggestionsAIOffManualRunbookWorks: DataRepairPage in off mode shows the deterministic stale-session manual-runbook surface (baseline intact, ADR-015 §I3)', async () => {
     // Baseline-coexistence proof: with ai_mode='off', DataRepairPage MUST
     // continue to render every deterministic surface — page title, metric
-    // cards, tab buttons — exactly as it would without the AI feature. The AI
+    // cards, both worklist panels — exactly as it would without the AI feature. The AI
     // suggestions section MUST be
     // absent from the DOM (ADR-015 §I5 + §I6).
     mockUseSettings.mockReturnValue(
@@ -185,9 +188,11 @@ describe('TestDataRepairSuggestionsAIOffManualRunbookWorks (data-repair-suggesti
     );
 
     // Empty inventory — exercises the deterministic "all clean"
-    // path. The page MUST show the metric cards + tab buttons
+    // path. The page MUST show the metric cards + both worklists
     // regardless of inventory size, so the assertion set is
-    // robust whether the user has stale rows or not.
+    // robust whether the user has stale rows or not. The same stub
+    // answers the suggestions diagnosis GET; the page null-guards the
+    // missing suggestion arrays.
     mockRequest.mockResolvedValue({
       stale_charging: [],
       stale_drives: [],
@@ -196,25 +201,33 @@ describe('TestDataRepairSuggestionsAIOffManualRunbookWorks (data-repair-suggesti
     renderDataRepairPage();
 
     // 1) Page title surfaces.
-    expect(await screen.findByText('Data Repair')).toBeInTheDocument();
+    expect(await screen.findByText('Data repair')).toBeInTheDocument();
 
-    // 2) Metric cards — all four labels present (await loading to
-    // finish; React Query resolves on its own scheduler tick).
-    // Total Stale appears only on the metric card; Stale Charging
-    // and Stale Drives appear on both metric card and tab buttons,
-    // so use getAllByText for those.
-    expect(
-      await screen.findByText(/Total Stale/i, undefined, { timeout: 3000 }),
-    ).toBeInTheDocument();
-    expect(screen.getAllByText(/Stale Charging/i).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Stale Drives/i).length).toBeGreaterThan(0);
+    // 1b) The deep-diagnostics workspace is deferred behind the Diagnostics
+    // tab (it lazy-loads and only then issues the suggestion/stale scans), so
+    // open it before asserting the deterministic surfaces it owns.
+    fireEvent.click(await screen.findByRole('tab', { name: 'Diagnostics' }));
 
-    // 3) Tab buttons — both present.
+    // 2) Metric cards — the deterministic KPI band is present (await
+    // loading to finish; React Query resolves on its own scheduler tick).
+    // "Suggested Repairs" appears only on the metric card; the boundary
+    // labels also appear as panel headings, so use getAllByText for those.
     expect(
-      screen.getByRole('button', { name: /Charging Sessions/i }),
+      await screen.findByText(/Suggested repairs/i, undefined, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/Drive boundaries/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Charging boundaries/i).length).toBeGreaterThan(0);
+
+    // 3) Both deterministic worklist panels — Charging Sessions +
+    // Drives — render as section headings inside the diagnostics
+    // workspace, side-by-side rather than behind a sub-tab switcher, so we
+    // assert the panel headings (exact accessible names avoid matching the
+    // "All charging sessions are complete" empty-state heading).
+    expect(
+      screen.getByRole('heading', { name: 'Charging sessions' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: /^Drives$/i }),
+      screen.getByRole('heading', { name: 'Drives' }),
     ).toBeInTheDocument();
 
     // 4) The AI suggestions surface MUST be absent from the DOM

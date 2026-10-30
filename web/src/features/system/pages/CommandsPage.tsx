@@ -1,124 +1,170 @@
 /**
- * CommandsPage — remote control center for Tesla fleet.
+ * Vehicle Command Center route.
  *
- * Renders fleet stats and a VehicleCommandCenter per vehicle.
- * Each command center handles search, favorites, collapsible categories,
- * and command execution via the config-driven command system.
+ * The page owns fleet selection and the route-level loading/error/empty
+ * experience. The selected-vehicle center owns live state, execution,
+ * categorized commands, safety guidance, and recent activity.
  */
 
-import { useQuery } from '@tanstack/react-query';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
-import { PageContainer } from '@/components/layout';
-import { GlassPanel } from '@/components/ui';
-import { MetricCard } from '@/components/data-display';
-import { EmptyState, Skeleton } from '@/components/feedback';
-import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
+import { useNavigate } from 'react-router-dom';
+import { History, Radio } from 'lucide-react';
+
+import { PageLayout } from '@/components/layout';
+import { StaleRefreshWarning } from '@/components/feedback';
+import { Badge, Button, GlassPanel, Heading, Icon, Text, IconButton } from '@/components/ui';
+import { FadeIn } from '@/components/motion';
+import { useVehicles } from '@/api/hooks/useVehicles';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { request } from '@/api/client';
-import { Car, Wifi, Power, Loader2, Activity, AlertTriangle, History } from 'lucide-react';
-import type { Vehicle, VehicleState } from '../commands';
-import { VehicleCommandCenter } from '../components/VehicleCommandCenter';
+import { useDataState } from '@/hooks/useDataState';
+import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import {
+  CommandCenterFallback,
+  VehicleCommandCenter,
+  type CommandCenterFallbackStatus,
+} from '../components/command-center';
 
 export default function CommandsPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   usePageTitle(t('commands.title', 'Commands'));
 
-  const { data: vehicles, isLoading } = useQuery({
-    queryKey: ['vehicles'],
-    queryFn: () => request<Vehicle[]>('/vehicles'),
-  });
+  /**
+   * `useSelectedVehicle` and this route-level query share the same TanStack
+   * key. The former provides persisted selection; the latter exposes the
+   * loading/error/refetch state needed for explicit route placeholders.
+   */
+  const vehiclesQuery = useVehicles();
+  const vehiclesState = useDataState(vehiclesQuery);
+  const { vehicleId, vehicle: selectedFromStore } = useSelectedVehicle();
+  const vehicles = vehiclesQuery.data ?? [];
 
-  const { data: statesMap, error: statesError } = useQuery({
-    queryKey: ['command-vehicle-states', vehicles?.map(v => v.id)],
-    queryFn: async () => {
-      if (!vehicles) return {};
-      const entries = await Promise.all(
-        vehicles.map(async v => {
-          try {
-            const data = await request<{ state: VehicleState }>(`/vehicles/${v.id}/state`);
-            return [v.id, data.state ?? null] as const;
-          } catch {
-            return [v.id, null] as const;
-          }
-        }),
-      );
-      return Object.fromEntries(entries) as Record<number, VehicleState | null>;
-    },
-    enabled: !!vehicles && vehicles.length > 0,
-    refetchInterval: 15_000,
-  });
+  /**
+   * Selection can briefly resolve before the hook's memo catches up after a
+   * picker change. Resolve from the current roster as a synchronous fallback
+   * so the hero never flashes an unrelated empty state.
+   */
+  const selectedVehicle =
+    selectedFromStore ??
+    (vehicleId != null
+      ? vehicles.find((vehicle) => vehicle.id === vehicleId) ?? null
+      : null) ??
+    vehicles[0] ??
+    null;
 
-  const states = statesMap ?? {};
-  const onlineCount = vehicles?.filter(v => v.state !== 'asleep' && v.state !== 'offline').length ?? 0;
+  // Roster state is historical; it cannot establish current reachability.
+  const lastKnownActiveCount = useMemo(
+    () =>
+      vehicles.filter(
+        (vehicle) =>
+          vehicle.state !== 'asleep' && vehicle.state !== 'offline',
+      ).length,
+    [vehicles],
+  );
+
+  const fallbackStatus: CommandCenterFallbackStatus = vehiclesState.fatalError
+    ? 'error'
+    : !vehiclesState.hasData
+      ? 'loading'
+      : 'empty';
+  const initialRefreshBlocked =
+    !vehiclesState.hasData && vehiclesState.isRefreshBlocked;
+  const refreshPausedTitle = t('dataSources.status.paused', 'Refresh paused');
 
   return (
-    <PageContainer
-      title={t('commands.pageTitle', 'Vehicle Commands')}
-      subtitle={t('commands.subtitle', 'Remote control center for your Tesla fleet')}
-      loading={isLoading}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <Link
-            to="/command-history"
-            className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+    <PageLayout
+      title={t('commands.pageTitle', 'Vehicle command center')}
+      subtitle={t(
+        'commands.subtitle',
+        'Review vehicle readiness, send remote actions, and verify recent outcomes.',
+      )}
+      metadataActions={
+        vehicles.length > 0 && (
+          <Badge
+            variant="neutral"
+            size="lg"
+            className="min-h-11"
           >
-            <History className="h-3.5 w-3.5" />
-            {t('commands.viewHistory', 'View History')}
-          </Link>
-          {vehicles && vehicles.length > 0 && (
-            <span className="text-xs text-[var(--text-muted)]">
-              <span className="text-emerald-300 font-medium">{onlineCount}</span>/{vehicles.length} {t('online')}
-            </span>
-          )}
+            <Icon icon={Radio} size="sm" />
+            {t(
+              'commands.lastKnownActiveCount',
+              '{{active}}/{{total}} last reported active',
+              {
+                active: lastKnownActiveCount,
+                total: vehicles.length,
+              },
+            )}
+          </Badge>
+        )
+      }
+      secondaryActions={
+        <div className="flex w-full flex-wrap items-end gap-2 sm:w-auto sm:justify-end">
+          <IconButton icon={<Icon icon={History} />} label={t('commands.viewHistory', 'View history')} onClick={() => navigate('/command-history')} />
         </div>
       }
     >
-      {/* Stats */}
+      <StaleRefreshWarning
+        state={vehiclesState}
+        title={vehiclesState.isRefreshBlocked ? refreshPausedTitle : undefined}
+        message={vehiclesState.isRefreshBlocked
+          ? t(
+              'dataSources.staleMessage',
+              'Previously loaded data remains visible while affected sources recover.',
+            )
+          : undefined}
+      />
       <FadeIn>
-        {vehicles && vehicles.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <MetricCard label={t('Vehicles')} value={vehicles.length} icon={<Car className="h-4 w-4" />} color="cyan" />
-            <MetricCard label={t('Online')} value={onlineCount} icon={<Wifi className="h-4 w-4" />} color="green" />
-            <MetricCard label={t('Asleep')} value={(vehicles?.length ?? 0) - onlineCount} icon={<Power className="h-4 w-4" />} color="amber" />
-            <MetricCard label={t('Refresh')} value="15s" icon={<Loader2 className="h-4 w-4" />} color="purple" />
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-            icon={<Activity className="h-8 w-8 opacity-20" />}
-            message={t('common.noData', 'No data available')}
-            className="py-8"
-          />
-        )}
+        <section
+          aria-label={t(
+            'commands.centerRegion',
+            'Selected vehicle command center',
+          )}
+        >
+          {selectedVehicle ? (
+            <VehicleCommandCenter
+              key={selectedVehicle.id}
+              vehicle={selectedVehicle}
+            />
+          ) : initialRefreshBlocked ? (
+            <div className="space-y-4 sm:space-y-5" data-testid="command-center-paused">
+              {[
+                t('commands.hero.title', 'Selected vehicle'),
+                t('commands.readiness.title', 'Command readiness'),
+                t('commands.workspace.title', 'Command workspace'),
+              ].map((title, index) => (
+                <GlassPanel key={title} className="space-y-4 p-4 sm:p-5">
+                  <Heading level="section">{title}</Heading>
+                  <Text as="p" color="secondary" role={index === 0 ? 'status' : undefined}>
+                    {index === 0
+                      ? refreshPausedTitle
+                      : t(
+                          'dataSources.unavailableMessage',
+                          'No requested source has returned usable data yet.',
+                        )}
+                  </Text>
+                  {index === 0 && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="min-h-11"
+                      onClick={() => void vehiclesQuery.refetch()}
+                    >
+                      {t('error.retry', 'Retry')}
+                    </Button>
+                  )}
+                </GlassPanel>
+              ))}
+            </div>
+          ) : (
+            <CommandCenterFallback
+              status={fallbackStatus}
+              error={vehiclesState.fatalError}
+              onRetry={() => void vehiclesQuery.refetch()}
+            />
+          )}
+        </section>
       </FadeIn>
-
-      {statesError && (
-        <GlassPanel className="p-3 flex items-center gap-2 bg-neon-red/5 border-neon-red/20">
-          <AlertTriangle className="h-4 w-4 text-neon-red" />
-          <span className="text-xs text-rose-300">
-            {t('commands.statesError', 'Failed to load vehicle states')}: {(statesError as Error).message}
-          </span>
-        </GlassPanel>
-      )}
-
-      {/* Vehicle Command Centers */}
-      {isLoading ? (
-        <div className="space-y-6">{[1, 2].map(i => <Skeleton key={i} className="h-72" />)}</div>
-      ) : vehicles && vehicles.length > 0 ? (
-        <StaggerContainer className="space-y-6">
-          {vehicles.map(v => (
-            <StaggerItem key={v.id}>
-              <VehicleCommandCenter vehicle={v} state={states[v.id] ?? null} />
-            </StaggerItem>
-          ))}
-        </StaggerContainer>
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Car className="h-8 w-8" />}
-          title={t('commands.noVehicles', 'No vehicles found')}
-          message={t('commands.connectFleet', 'Connect your Tesla account and sync your fleet to start sending commands.')}
-        />
-      )}
-    </PageContainer>
+    </PageLayout>
   );
 }

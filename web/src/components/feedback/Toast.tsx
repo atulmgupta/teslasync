@@ -1,9 +1,9 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
+import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react'
+import { motion, AnimatePresence } from '@/components/motion'
 import { Link } from 'react-router-dom'
 import { X, CheckCircle, AlertCircle, Info, AlertTriangle } from 'lucide-react'
-import clsx from 'clsx'
 import { useMotionPreference } from '@/hooks/useMotionPreference'
+import { cn } from '@/lib/cn'
 
 /**
  * Toast — transient mutation feedback (auto-dismisses after 4s).
@@ -128,7 +128,7 @@ const ariaRole: Record<ToastType, 'alert' | 'status'> = {
 let toastCounter = 0
 
 export function ToastProvider({ children }: { children: ReactNode }) {
-  const [toasts, setToasts] = useState<Toast[]>([])
+  const [toasts, setToasts] = useState<(Toast & { expiresAt: number | null })[]>([])
   const { reduce } = useMotionPreference()
 
   const dismiss = useCallback((id: string) => {
@@ -138,11 +138,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const addToast = useCallback((opts: Omit<Toast, 'id'>) => {
     const id = `toast-${++toastCounter}`
     const duration = opts.duration ?? 4000
-    setToasts(prev => [...prev.slice(-4), { ...opts, id }])
-    if (duration > 0) {
-      setTimeout(() => dismiss(id), duration)
-    }
-  }, [dismiss])
+    const expiresAt = duration > 0 ? Date.now() + duration : null
+    setToasts(prev => [...prev.slice(-4), { ...opts, id, expiresAt }])
+  }, [])
+
+  useEffect(() => {
+    // Preserve original deadlines when another toast changes the visible list.
+    const timers = toasts.flatMap(t => t.expiresAt === null ? [] : [
+      setTimeout(() => dismiss(t.id), Math.max(0, t.expiresAt - Date.now())),
+    ])
+    return () => timers.forEach(timer => clearTimeout(timer))
+  }, [dismiss, toasts])
 
   const value: ToastContextValue = {
     toast: addToast,
@@ -157,7 +163,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={value}>
       {children}
       <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-[100] flex flex-col gap-3 pointer-events-none safe-bottom" style={{ maxWidth: 'min(380px, calc(100vw - 2rem))' }}>
-        <AnimatePresence mode="popLayout">
+        <AnimatePresence mode="sync">
           {toasts.map(t => {
             const s = styles[t.type]
             return (
@@ -171,7 +177,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={reduce ? { opacity: 0 } : { opacity: 0, x: 80, scale: 0.95 }}
                 transition={reduce ? { duration: 0 } : { type: 'spring', bounce: 0.2, duration: 0.4 }}
-                className={clsx(
+                className={cn(
                   'pointer-events-auto rounded-xl border backdrop-blur-xl p-4 bg-white/[0.03]',
                   // Windows High Contrast / forced-colors mode.
                   // Toast borders are tinted alpha (e.g. `border-emerald-500/30`)
@@ -185,7 +191,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 )}
               >
                 <div className="flex items-start gap-3">
-                  <div className={clsx('mt-0.5 flex-shrink-0', s.icon)} aria-hidden="true">
+                  <div className={cn('mt-0.5 flex-shrink-0', s.icon)} aria-hidden="true">
                     {icons[t.type]}
                   </div>
                   <div className="flex-1 min-w-0">
@@ -196,7 +202,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                         <Link
                           to={t.action.to}
                           onClick={() => dismiss(t.id)}
-                          className={clsx(
+                          className={cn(
                             'mt-2 inline-flex items-center gap-1 text-xs font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent rounded',
                             s.icon,
                           )}
@@ -210,7 +216,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                             t.action!.onClick!()
                             dismiss(t.id)
                           }}
-                          className={clsx(
+                          className={cn(
                             'mt-2 inline-flex items-center gap-1 text-xs font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-transparent rounded',
                             s.icon,
                           )}

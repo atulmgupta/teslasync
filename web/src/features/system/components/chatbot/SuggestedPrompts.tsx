@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Sparkles } from 'lucide-react';
-import { Button } from '@/components/ui';
+import { Button, Icon } from '@/components/ui';
 
 /**
  * Static, in-process source of suggestion chips shown on an empty
@@ -18,20 +18,24 @@ export interface ChatSuggestion {
 export function getChatSuggestions(): ChatSuggestion[] {
   return [
     {
-      i18nKey: 'chatbot.suggestion.fleetYesterday',
-      defaultValue: 'What did my fleet do yesterday?',
+      i18nKey: 'chatbot.suggestion.readiness',
+      defaultValue:
+        'Give me a fleet readiness briefing using battery, alerts, and recent charging.',
     },
     {
-      i18nKey: 'chatbot.suggestion.chargingCost30d',
-      defaultValue: 'Charging cost last 30 days',
+      i18nKey: 'chatbot.suggestion.attention',
+      defaultValue:
+        'Which vehicle needs attention first, and what evidence supports it?',
     },
     {
-      i18nKey: 'chatbot.suggestion.socDropping',
-      defaultValue: 'Why is my SoC dropping faster this week?',
+      i18nKey: 'chatbot.suggestion.crossDomain',
+      defaultValue:
+        'Compare recent driving efficiency and charging patterns across my vehicles.',
     },
     {
-      i18nKey: 'chatbot.suggestion.efficientDrive',
-      defaultValue: 'Show me the most efficient drive this month',
+      i18nKey: 'chatbot.suggestion.knowledge',
+      defaultValue:
+        'How do I configure alerts in TeslaSync? Cite the relevant documentation.',
     },
   ];
 }
@@ -60,15 +64,22 @@ export function SuggestedPrompts({ onPick }: SuggestedPromptsProps) {
       aria-label={t('chatbot.aria.suggestions', 'Suggested prompts')}
     >
       {suggestions.map((s) => {
-        const text = t(s.i18nKey, s.defaultValue);
+        // Guarantee a non-empty accessible name: the sparkle icon is
+        // decorative (aria-hidden), so an empty/whitespace translation would
+        // otherwise leave the chip with no name. Fall back to the English
+        // default in that case for both the label and the picked value.
+        const translated = t(s.i18nKey, s.defaultValue);
+        const text = translated.trim() ? translated : s.defaultValue;
         return (
-          <li key={s.i18nKey}>
+          <li key={s.i18nKey} className="min-w-0 max-w-full">
             <Button
+              type="button"
               variant="ghost"
               size="sm"
+              wrapLabel
               onClick={() => onPick(text)}
-              icon={<Sparkles className="h-3.5 w-3.5" />}
-              className="rounded-full border border-[var(--border-subtle)] hover:border-purple-500/30 hover:text-purple-300"
+              icon={<Icon icon={Sparkles} size="sm" />}
+              className="min-h-11 min-w-11 md:min-h-9 md:min-w-0 rounded-full border border-[var(--border-subtle)] hover:border-[var(--control-border-hover)]"
             >
               {text}
             </Button>

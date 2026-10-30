@@ -10,19 +10,19 @@
  * disabled the page surfaces a persistent warning banner instead of
  * showing a useless "Replay" button.
  *
- * The audit log is dual-rendered: scoped to the open entry inside its
- * drawer, AND globally on the bottom panel of the page so a freshly
- * arrived operator can see the recent replay activity at a glance.
+ * The page is a full-width bento: a responsive KPI band, a hero row
+ * pairing the dead-letter entries table with a failure-reason breakdown,
+ * and a full-width global replay-audit log beneath so a freshly arrived
+ * operator can see recent replay activity at a glance.
  */
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertOctagon, History } from 'lucide-react';
+import { AlertOctagon, BarChart3, History } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, ConfirmDialog } from '@/components/ui';
-import { PanelTitle } from '@/components/ui/Typography';
+import { PageLayout, LayoutCard } from '@/components/layout';
+import { ConfirmDialog, Icon } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
-import { AlertBanner, SectionErrorBoundary } from '@/components/feedback';
+import { AlertBanner, QueryError, SectionErrorBoundary } from '@/components/feedback';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import {
   useDLQAudit,
@@ -31,17 +31,21 @@ import {
   useDLQReplay,
 } from '@/api/hooks/useDLQ';
 import type { DLQEntrySummary } from '@/types/admin-diagnostics';
+import { deriveDataState } from '@/api/dataState';
+import { useDataState } from '@/hooks/useDataState';
+import { typography } from '@/lib/tokens';
 
 import {
   AuditPanel,
   EntriesTable,
   EntryDrawer,
-  StatusHeader,
+  ReasonBreakdown,
 } from '../components/dlq-inspector';
+import { DLQOperationalBrief } from '../components/statstrip-ingest-dlq-redis/DLQOperationalBrief';
 
 export default function DLQInspectorPage() {
   const { t } = useTranslation();
-  usePageTitle(t('admin.dlq.pageTitle', 'DLQ Inspector'));
+  usePageTitle(t('admin.dlq.pageTitle', 'DLQ inspector'));
 
   // Selected DLQ summary row drives both the drawer and the scoped
   // audit fetch. Keeping it in page state (rather than a route param)
@@ -55,27 +59,37 @@ export default function DLQInspectorPage() {
   const entry = useDLQEntry(selected?.id, !!selected);
   const audit = useDLQAudit(null, 50);
   const replay = useDLQReplay();
+  const listState = deriveDataState(list);
+  const auditState = deriveDataState(audit);
+  const entryState = useDataState(entry);
+  const entryReplayReady = selected !== null
+    && entryState.data?.id === selected.id
+    && entryState.data.replayable
+    && typeof entryState.data.inner_payload_b64 === 'string'
+    && entryState.status === 'ok'
+    && !entryState.isRefreshing
+    && !entryState.isRefreshBlocked
+    && list.data?.replay_enabled === true;
 
   const handleInspect = (row: DLQEntrySummary) => {
     setSelected(row);
   };
 
   const handleAskReplay = () => {
-    if (selected) setPendingReplay(selected);
+    if (selected && entryReplayReady) setPendingReplay(selected);
   };
 
   const handleConfirmReplay = async () => {
     if (!pendingReplay) return;
+    if (!entryReplayReady || entryState.data?.id !== pendingReplay.id) {
+      setPendingReplay(null);
+      return;
+    }
     try {
       const result = await replay.mutateAsync({ id: pendingReplay.id });
       // Server may return 200 OK with result="disabled" via a future
       // soft-flag — keep the banner branch in case that arrives.
-      if (result.result === 'disabled') {
-        setReplayDisabledBanner(true);
-      } else {
-        setReplayDisabledBanner(false);
-      }
-      setPendingReplay(null);
+      setReplayDisabledBanner(result.result === 'disabled');
       // Close the drawer on a successful publish so the audit row that
       // just landed in the global panel is the first thing the operator
       // sees.
@@ -85,82 +99,120 @@ export default function DLQInspectorPage() {
     } catch (err) {
       // Hard-disabled at env level surfaces as a 403 — show the page
       // banner so the operator has more room than a toast affords.
+      // Every other error (404 not_found / 409 unparseable / 502
+      // publish_failed / 5xx) is surfaced by the mutation's built-in
+      // toast (`useMutationToast`).
       const status = (err as { status?: number }).status;
       if (status === 403) {
         setReplayDisabledBanner(true);
-        setPendingReplay(null);
       }
-      // Every other error is already handled by the mutation's
-      // built-in toast (`useMutationToast`).
+    } finally {
+      // Always dismiss the confirm dialog once the replay settles. Without
+      // this, a non-403 failure left the dialog open but out of its loading
+      // state — a dead-end the operator could only escape by cancelling.
+      // The toast (or the 403 banner) now carries the outcome instead.
+      setPendingReplay(null);
     }
   };
 
   return (
-    <PageContainer
-      title={t('admin.dlq.pageTitle', 'DLQ Inspector')}
+    <PageLayout
+      title={t('admin.dlq.pageTitle', 'DLQ inspector')}
       subtitle={t(
         'admin.dlq.subtitle',
         'Dead-letter queue — inspect failed ingests and replay them back to their source topic.',
       )}
-      query={list}
+      query={[list, audit]}
+      dataSources={[
+        { id: 'dlq-list', label: t('admin.dlq.panels.entries', 'Dead-letter entries'), query: list },
+        { id: 'dlq-audit', label: t('admin.dlq.panels.audit', 'Recent replay activity'), query: audit },
+      ]}
     >
-      <FadeIn>
-        <div className="space-y-6">
-          {replayDisabledBanner && (
-            <AlertBanner
-              variant="warning"
-              title={t('admin.dlq.banners.replayBlockedTitle', 'Replay blocked')}
-              onClose={() => setReplayDisabledBanner(false)}
-            >
-              {t(
-                'admin.dlq.banners.replayBlockedMessage',
-                'The server rejected the replay because DLQ_REPLAY_ENABLED is not set. Restart the worker with this env var to enable replays.',
-              )}
-            </AlertBanner>
-          )}
+      <div className="space-y-6">
+        {replayDisabledBanner && (
+          <AlertBanner
+            variant="warning"
+            title={t('admin.dlq.banners.replayBlockedTitle', 'Replay blocked')}
+            onClose={() => setReplayDisabledBanner(false)}
+          >
+            {t(
+              'admin.dlq.banners.replayBlockedMessage',
+              'The server rejected the replay because DLQ_REPLAY_ENABLED is not set. Restart the worker with this env var to enable replays.',
+            )}
+          </AlertBanner>
+        )}
 
+        {/* 1 — KPI band: full-width responsive metric grid (2 → 3 → 6 cols) */}
+        <FadeIn>
           <SectionErrorBoundary name="dlq-status">
-            <StatusHeader data={list.data} loading={list.isLoading} />
+            <DLQOperationalBrief
+              data={list.data}
+              loading={listState.status === 'initial'}
+              retained={listState.hasData && list.isError}
+              error={listState.fatalError}
+            />
           </SectionErrorBoundary>
+        </FadeIn>
 
+        {/* 2 — Hero bento: entries table (spans 2 cols) + reason breakdown */}
+        <FadeIn delay={0.1}>
           <SectionErrorBoundary name="dlq-entries">
-            <GlassPanel className="p-6">
-              <div className="mb-4 flex items-center gap-2">
-                <AlertOctagon className="h-5 w-5 text-[var(--text-muted)]" />
-                <PanelTitle>
-                  {t('admin.dlq.panels.entries', 'Dead-letter entries')}
-                </PanelTitle>
+            <section className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5">
+              <div className="min-w-0 xl:col-span-2">
+                <LayoutCard
+                  title={t('admin.dlq.panels.entries', 'Dead-letter entries')}
+                  actions={<Icon icon={AlertOctagon} className={typography.color.muted} />}
+                >
+                  {listState.fatalError ? (
+                    <QueryError error={listState.fatalError} onRetry={() => list.refetch()} />
+                  ) : (
+                    <EntriesTable
+                      rows={list.data?.entries ?? []}
+                      loading={listState.status === 'initial'}
+                      onInspect={handleInspect}
+                    />
+                  )}
+                </LayoutCard>
               </div>
-              <EntriesTable
-                rows={list.data?.entries ?? []}
-                loading={list.isLoading}
-                onInspect={handleInspect}
-              />
-            </GlassPanel>
-          </SectionErrorBoundary>
 
-          <SectionErrorBoundary name="dlq-audit">
-            <GlassPanel className="p-6">
-              <div className="mb-4 flex items-center gap-2">
-                <History className="h-5 w-5 text-[var(--text-muted)]" />
-                <PanelTitle>
-                  {t('admin.dlq.panels.audit', 'Recent replay activity')}
-                </PanelTitle>
-              </div>
-              <AuditPanel
-                rows={audit.data?.rows ?? []}
-                loading={audit.isLoading}
-              />
-            </GlassPanel>
+              <LayoutCard
+                title={t('admin.dlq.panels.reasons', 'Failure reasons')}
+                actions={<Icon icon={BarChart3} className={typography.color.muted} />}
+              >
+                <ReasonBreakdown
+                  rows={list.data?.entries ?? []}
+                  loading={listState.status === 'initial'}
+                  error={listState.fatalError}
+                  onRetry={() => list.refetch()}
+                />
+              </LayoutCard>
+            </section>
           </SectionErrorBoundary>
-        </div>
-      </FadeIn>
+        </FadeIn>
+
+        {/* 3 — Detail band: full-width global replay-audit log */}
+        <FadeIn delay={0.2}>
+          <SectionErrorBoundary name="dlq-audit">
+            <LayoutCard
+              title={t('admin.dlq.panels.audit', 'Recent replay activity')}
+              actions={<Icon icon={History} className={typography.color.muted} />}
+            >
+              {auditState.fatalError ? (
+                <QueryError error={auditState.fatalError} onRetry={() => audit.refetch()} />
+              ) : (
+                <AuditPanel rows={audit.data?.rows ?? []} loading={auditState.status === 'initial'} />
+              )}
+            </LayoutCard>
+          </SectionErrorBoundary>
+        </FadeIn>
+      </div>
 
       <EntryDrawer
         open={selected !== null}
         summary={selected}
-        full={entry.data}
-        loading={entry.isLoading}
+        full={entryState.data}
+        loading={entryState.status === 'initial'}
+        state={entryState}
         replayEnabled={list.data?.replay_enabled ?? false}
         replayInFlight={replay.isPending}
         onClose={() => setSelected(null)}
@@ -173,15 +225,16 @@ export default function DLQInspectorPage() {
         message={t(
           'admin.dlq.confirm.message',
           'This will republish entry #{{id}} to its source topic. The action is logged and rate-limited.',
-          { id: pendingReplay?.id ?? 0 },
+          { id: pendingReplay?.id ?? '—' },
         )}
         confirmLabel={t('admin.dlq.confirm.confirm', 'Replay')}
         cancelLabel={t('common.cancel', 'Cancel')}
         variant="warning"
         loading={replay.isPending}
+        confirmDisabled={!entryReplayReady}
         onConfirm={handleConfirmReplay}
         onCancel={() => setPendingReplay(null)}
       />
-    </PageContainer>
+    </PageLayout>
   );
 }

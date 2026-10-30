@@ -1,7 +1,9 @@
+import { useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Star } from 'lucide-react';
 import { FadeIn } from '@/components/motion';
+import { Text } from '@/components/ui';
 import type { CommandDef } from '../commands';
 
 interface FavoritesBarProps {
@@ -12,23 +14,36 @@ interface FavoritesBarProps {
 
 export function FavoritesBar({ favorites, commands, renderTile }: FavoritesBarProps) {
   const { t } = useTranslation();
-  const favCmds = commands.filter(c => favorites.includes(c.id));
+
+  // Match favourite ids against the command list defensively: undefined or
+  // malformed props (e.g. a corrupt localStorage value) degrade to an empty
+  // bar instead of throwing on `.filter`/`.includes`. Memoised + Set-backed so
+  // an unrelated parent re-render doesn't re-scan every command. Command order
+  // is preserved (favourites do not reorder the grid).
+  const favCmds = useMemo(() => {
+    const favSet = new Set(Array.isArray(favorites) ? favorites : []);
+    const list = Array.isArray(commands) ? commands : [];
+    return list.filter(c => favSet.has(c.id));
+  }, [favorites, commands]);
+
   if (favCmds.length === 0) return null;
+
+  const heading = t('commands.cat.quickActions', 'Quick actions');
 
   return (
     <FadeIn>
-      <div>
+      <section aria-label={heading}>
         <div className="flex items-center gap-2 mb-2">
-          <Star className="h-4 w-4 text-neon-amber fill-neon-amber" />
-          <span className="text-xs uppercase tracking-wider text-[var(--text-secondary)] font-medium">
-            {t('commands.cat.quickActions', 'Quick Actions')}
-          </span>
-          <span className="text-[10px] text-[var(--text-muted)]">({favCmds.length})</span>
+          <Star className="h-4 w-4 text-neon-amber fill-neon-amber" aria-hidden="true" />
+          <Text size="xs" weight="medium" className="tracking-wider text-[var(--text-secondary)]">
+            {heading}
+          </Text>
+          <Text size="2xs" color="muted">({favCmds.length})</Text>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3">
           {favCmds.map(cmd => renderTile(cmd))}
         </div>
-      </div>
+      </section>
     </FadeIn>
   );
 }

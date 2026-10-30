@@ -1,10 +1,30 @@
-import { Spinner } from './Spinner';
+import { cn } from '@/lib/cn';
+import { PageLoadSkeleton } from './PageLoadSkeleton';
 
-/** Full-page spinning loader, suitable as a React Suspense fallback. */
-export function PageLoader() {
+export interface PageLoaderProps {
+  /**
+   * Accessible loading label for the page skeleton. Defaults to the shared,
+   * translated “Loading…” copy. Blank values fall back to the default.
+   */
+  label?: string;
+  /**
+   * Extra classes merged onto the wrapper — e.g. `min-h-screen` for a true
+   * full-viewport fallback.
+   */
+  className?: string;
+}
+
+/**
+ * Backward-compatible route fallback that now delegates to the layout-shaped
+ * page skeleton used by the application router.
+ */
+export function PageLoader({ label, className }: PageLoaderProps) {
   return (
-    <div className="flex items-center justify-center py-32">
-      <Spinner size="lg" />
+    <div
+      className={cn('py-8', className)}
+      data-testid="page-loader"
+    >
+      <PageLoadSkeleton label={label} />
     </div>
-  )
+  );
 }

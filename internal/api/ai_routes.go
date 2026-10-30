@@ -23,12 +23,15 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/ev-dev-labs/teslasync/internal/ai/dispatch"
 	"github.com/ev-dev-labs/teslasync/internal/ai/guard"
 	"github.com/ev-dev-labs/teslasync/internal/ai/provider"
+	"github.com/ev-dev-labs/teslasync/internal/api/httpx"
 	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/httprate"
 	"github.com/rs/zerolog/log"
 )
 
@@ -61,60 +64,63 @@ import (
 // mountAIRoutes signature on every carve — only the router.go field
 // assignment changes, which already conflicts on every carve.
 type AIHandlers struct {
-	Chatbot                                http.Handler
-	Digest                                 http.Handler
-	YIR                                    http.Handler
-	Anomaly                                http.Handler
-	Alert                                  http.Handler
-	Automation                             http.Handler
-	Search                                 http.Handler
-	DriveCoach                             http.Handler
-	ChargingDiagnosis                      http.Handler
-	RagHelp                                http.Handler
-	DriveSearch                            http.Handler
-	SpeedProfileInsights                   http.Handler
-	RouteEfficiencySuggestions             http.Handler
-	AutoTripName                           http.Handler
-	TripPlannerLLM                         http.Handler
-	SmartChargeSchedule                    http.Handler
-	BatteryHealth                          http.Handler
-	ChargingCurveClustering                http.Handler
-	CostForecastNarration                  http.Handler
-	VampireDrainExplanation                http.Handler
-	PreheatPrecoolRecommender              http.Handler
-	CabinTemperatureImpactNarrative        http.Handler
-	TirePressureTrendReasoning             http.Handler
-	AlertTuning                            http.Handler
-	InboxCategorize                        http.Handler
-	CrossRuleConflict                      http.Handler
-	AutoNameUnnamedLocations               http.Handler
-	SuggestNewGeofences                    http.Handler
-	GeofenceAwareAutomation                http.Handler
-	LearnedAnomalyBaselines                http.Handler
-	RangePrediction                        http.Handler
-	MLChargingCurveClustering              http.Handler
-	PeriodCompareNarration                 http.Handler
-	LifetimeStatsQA                        http.Handler
-	IncidentTimelineSummarizer             http.Handler
-	DataRepairSuggestions                  http.Handler
-	SignalExplorerNlFilter                 http.Handler
-	LogTraceSummarization                  http.Handler
-	FeedbackQueueTriage                    http.Handler
-	MqttSseInspectorExplanations           http.Handler
-	StateMachineDebuggerNarrator           http.Handler
-	PredictiveMaintenance                  http.Handler
-	TCONarration                           http.Handler
-	SoftwareUpdateChangelogSummarizer      http.Handler
-	PiiRedactionSharedExports              http.Handler
-	QuietHoursSuggestion                   http.Handler
-	SafetySettingExplainer                 http.Handler
-	VoiceMode                              http.Handler
-	WatchFaceNLResponse                    http.Handler
-	NLSqlPlayground                        http.Handler
-	NLGrafanaPanel                         http.Handler
-	NLDashboardComposer                    http.Handler
-	TripPostcardShareCardImageGeneration   http.Handler
-	VehiclePaintPreview                    http.Handler
+	Chatbot                              http.Handler
+	Digest                               http.Handler
+	YIR                                  http.Handler
+	Anomaly                              http.Handler
+	Alert                                http.Handler
+	AlertMessageTemplate                 http.Handler
+	AlertPacks                           http.Handler
+	Automation                           http.Handler
+	Search                               http.Handler
+	DriveCoach                           http.Handler
+	ChargingDiagnosis                    http.Handler
+	RagHelp                              http.Handler
+	DriveSearch                          http.Handler
+	SpeedProfileInsights                 http.Handler
+	RouteEfficiencySuggestions           http.Handler
+	AutoTripName                         http.Handler
+	TripPlannerLLM                       http.Handler
+	SmartChargeSchedule                  http.Handler
+	BatteryHealth                        http.Handler
+	ChargingCurveClustering              http.Handler
+	CostForecastNarration                http.Handler
+	VampireDrainExplanation              http.Handler
+	PreheatPrecoolRecommender            http.Handler
+	CabinTemperatureImpactNarrative      http.Handler
+	TirePressureTrendReasoning           http.Handler
+	AlertTuning                          http.Handler
+	InboxCategorize                      http.Handler
+	CrossRuleConflict                    http.Handler
+	AutoNameUnnamedLocations             http.Handler
+	SuggestNewGeofences                  http.Handler
+	GeofenceAwareAutomation              http.Handler
+	LearnedAnomalyBaselines              http.Handler
+	RangePrediction                      http.Handler
+	MLChargingCurveClustering            http.Handler
+	PeriodCompareNarration               http.Handler
+	LifetimeStatsQA                      http.Handler
+	IncidentTimelineSummarizer           http.Handler
+	DataRepairSuggestions                http.Handler
+	SignalExplorerNlFilter               http.Handler
+	LogTraceSummarization                http.Handler
+	FeedbackQueueTriage                  http.Handler
+	MqttSseInspectorExplanations         http.Handler
+	StateMachineDebuggerNarrator         http.Handler
+	PredictiveMaintenance                http.Handler
+	TCONarration                         http.Handler
+	SoftwareUpdateChangelogSummarizer    http.Handler
+	PiiRedactionSharedExports            http.Handler
+	QuietHoursSuggestion                 http.Handler
+	SafetySettingExplainer               http.Handler
+	VoiceMode                            http.Handler
+	WatchFaceNLResponse                  http.Handler
+	NLSqlPlayground                      http.Handler
+	NLGrafanaPanel                       http.Handler
+	NLDashboardComposer                  http.Handler
+	WidgetDashboardComposer              http.Handler
+	TripPostcardShareCardImageGeneration http.Handler
+	VehiclePaintPreview                  http.Handler
 }
 
 func mountAIRoutes(
@@ -388,7 +394,7 @@ func mountAIRoutes(
 		// stale charging session OR ONE stale drive from the
 		// in-scope inventory loaded server-side. PROPOSE-ONLY:
 		// the user reviews the typed proposal in the AI side
-		// panel and clicks the canonical Save / Close / Discard
+		// panel and clicks the canonical Save / Close / Quarantine
 		// button on the baseline /system/data-repair edit form;
 		// the LLM never writes. Same stub-fallback pattern as the
 		// other AI handlers — a nil handler is possible during
@@ -763,6 +769,9 @@ func mountAIRoutes(
 			nlDashboardComposerHandler = h.NLDashboardComposer.ServeHTTP
 		}
 		r.Post("/power/dashboard/draft", g.Wrap("nl-dashboard-composer", nlDashboardComposerHandler))
+		if h.WidgetDashboardComposer != nil {
+			r.Post("/dashboard/widgets/draft", g.Wrap("nl-dashboard-composer", h.WidgetDashboardComposer.ServeHTTP))
+		}
 
 		// trip-postcard-share-card-image-generation (Phase-50 / 0060,
 		// GEN1 slice) drafts a typed share-card image-prompt + a
@@ -921,6 +930,19 @@ func mountAIRoutes(
 			alertTuningHandler = h.AlertTuning.ServeHTTP
 		}
 		r.Post("/alerts/rules/{ruleID}/tune/draft", g.Wrap("alert-tuning-suggestions", alertTuningHandler))
+
+		var alertMessageTemplateHandler http.HandlerFunc = aiAlertMessageTemplateStubHandler
+		if h.AlertMessageTemplate != nil {
+			alertMessageTemplateHandler = h.AlertMessageTemplate.ServeHTTP
+		}
+		r.Post("/alerts/message-template/draft", g.Wrap("alert-message-template-suggestion", alertMessageTemplateHandler))
+		r.With(httprate.LimitByIP(10, time.Minute)).Post("/alerts/packs/draft", g.Wrap("alert-pack-builder", func(w http.ResponseWriter, r *http.Request) {
+			if h.AlertPacks == nil {
+				httpx.WriteError(w, http.StatusServiceUnavailable, "alert pack advisor unavailable")
+				return
+			}
+			h.AlertPacks.ServeHTTP(w, r)
+		}))
 
 		// inbox-auto-categorization (Phase-50 / A2, slice 0035).
 		// Opt-in LLM that reads recent notification_log rows
@@ -1311,6 +1333,10 @@ func aiAnomalyStubHandler(w http.ResponseWriter, _ *http.Request) {
 // is held by the guard, not the stub.
 func aiAlertStubHandler(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotImplemented, "ai alert builder is not yet implemented")
+}
+
+func aiAlertMessageTemplateStubHandler(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusNotImplemented, "ai alert message template suggestion is not yet implemented")
 }
 
 // aiAutomationStubHandler mirrors aiAlertStubHandler for the N2 slice

@@ -1,10 +1,13 @@
-import { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import { getApiBase } from '@/lib/resilience'
+import { authHeaders } from '@/lib/serverConnection'
 import { request } from '@/api/client'
 import { broadcast, subscribe } from '@/lib/broadcast'
+import { themePresets, themeCategories } from './themePresets'
 
 export type ThemeId = 'neon-cyan' | 'tesla-red' | 'matrix-green' | 'royal-purple' | 'solar-amber' | 'custom'
-export type ModeId = 'dark' | 'light' | 'oled' | 'midnight' | 'auto' | 'sunset' | 'nord'
+// Core modes are always present; `string` allows the 130+ generated display-mode presets.
+export type ModeId = 'dark' | 'light' | 'oled' | 'midnight' | 'auto' | 'sunset' | 'nord' | (string & {})
 
 export interface ColorTheme {
   id: ThemeId
@@ -28,6 +31,8 @@ export interface ModeTheme {
   textSecondary: string
   textMuted: string
   colorScheme: 'dark' | 'light'
+  /** Grouping label for the display-mode picker (e.g. 'Editor', 'Core'). */
+  category?: string
 }
 
 function hexToRGB(hex: string): string {
@@ -37,10 +42,107 @@ function hexToRGB(hex: string): string {
   return `${r}, ${g}, ${b}`
 }
 
+/**
+ * High-contrast foreground (near-black or white) for text/icons sitting on a
+ * solid accent fill. Bright accents (neon cyan, matrix green, solar amber) get
+ * dark text; dark accents (tesla red, royal purple) get white — so primary
+ * buttons stay readable whichever accent the user picks.
+ */
+function parseHexColor(hex: string): [number, number, number] | null {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex)
+  if (!match) return null
+  return [
+    Number.parseInt(match[1].slice(0, 2), 16),
+    Number.parseInt(match[1].slice(2, 4), 16),
+    Number.parseInt(match[1].slice(4, 6), 16),
+  ]
+}
+
+function relativeLuminance(hex: string): number | null {
+  const rgb = parseHexColor(hex)
+  if (!rgb) return null
+  const [r, g, b] = rgb.map((channel) => {
+    const value = channel / 255
+    return value <= 0.04045
+      ? value / 12.92
+      : ((value + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const foregroundLuminance = relativeLuminance(foreground)
+  const backgroundLuminance = relativeLuminance(background)
+  if (foregroundLuminance == null || backgroundLuminance == null) return 0
+  const lighter = Math.max(foregroundLuminance, backgroundLuminance)
+  const darker = Math.min(foregroundLuminance, backgroundLuminance)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+function readableForeground(hex: string): string {
+  const darkForeground = '#0b0d12'
+  if (contrastRatio(darkForeground, hex) >= 4.5) return darkForeground
+  if (contrastRatio('#ffffff', hex) >= 4.5) return '#ffffff'
+  // Mid-tones may meet neither threshold: take the stronger of the two rather
+  // than ever altering the accent itself.
+  return contrastRatio(darkForeground, hex) >= contrastRatio('#ffffff', hex) ? darkForeground : '#ffffff'
+}
+
+function mixHex(from: string, to: string, amount: number): string {
+  const start = parseHexColor(from)
+  const end = parseHexColor(to)
+  if (!start || !end) return to
+  const channels = start.map((channel, index) =>
+    Math.round(channel + (end[index] - channel) * amount),
+  )
+  return `#${channels.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`
+}
+
+function accessibleMutedForeground(mode: ModeTheme): string {
+  const surfaces = [mode.bg, mode.surface1, mode.surface2, mode.surface3]
+  const meetsContrast = (color: string) =>
+    surfaces.every((surface) => contrastRatio(color, surface) >= 4.5)
+  if (meetsContrast(mode.textMuted)) return mode.textMuted
+
+  const target = meetsContrast(mode.textPrimary)
+    ? mode.textPrimary
+    : mode.colorScheme === 'dark'
+      ? '#ffffff'
+      : '#000000'
+  for (let step = 1; step <= 20; step += 1) {
+    const candidate = mixHex(mode.textMuted, target, step / 20)
+    if (meetsContrast(candidate)) return candidate
+  }
+  return target
+}
+
+/** Saved palettes remain raw; only CSS presentation is restrained. */
+function presentationMode(mode: ModeTheme): ModeTheme {
+  const base = builtinModes[mode.colorScheme]
+  const highContrast = mode.id === 'hc-dark' || mode.id === 'hc-light'
+  const surface = (raw: string, neutral: string) =>
+    highContrast || ['dark', 'light', 'auto', 'oled'].includes(mode.id) ? raw : mixHex(raw, neutral, 0.85)
+  return {
+    ...mode,
+    bg: surface(mode.bg, base.bg),
+    surface1: mode.id === 'light' ? '#fafbfc' : surface(mode.surface1, base.surface1),
+    surface2: surface(mode.surface2, base.surface2),
+    surface3: surface(mode.surface3, base.surface3),
+    textPrimary: highContrast ? mode.textPrimary : base.textPrimary,
+    textSecondary: highContrast ? mode.textSecondary : base.textSecondary,
+    textMuted: highContrast ? mode.textMuted : mode.colorScheme === 'dark' ? '#8490a2' : '#64748b',
+  }
+}
+
 const defaultCustomPrimary = '#00b4d8'
 const defaultCustomAccent = '#e63946'
 
 function loadCustomColors(): { primary: string; accent: string } {
+  // Module scope runs in Node during Playwright collection (and SSR): fall
+  // back to defaults when there is no DOM storage.
+  if (typeof localStorage === 'undefined') {
+    return { primary: defaultCustomPrimary, accent: defaultCustomAccent }
+  }
   const p = localStorage.getItem('teslasync-custom-primary') || defaultCustomPrimary
   const a = localStorage.getItem('teslasync-custom-accent') || defaultCustomAccent
   return { primary: p, accent: a }
@@ -59,12 +161,14 @@ function buildCustomTheme(primary: string, accent: string): ColorTheme {
 
 const themes: Record<ThemeId, ColorTheme> = {
   'neon-cyan': {
+    // Keep the legacy id for persisted settings/API compatibility, but use a
+    // restrained product-blue palette as the default brand treatment.
     id: 'neon-cyan',
-    name: 'Neon Cyan',
-    primary: '#00f0ff',
-    primaryRGB: '0, 240, 255',
-    accent: '#4f46e5',
-    accentRGB: '79, 70, 229',
+    name: 'Signal Blue',
+    primary: '#3b82f6',
+    primaryRGB: '59, 130, 246',
+    accent: '#06b6d4',
+    accentRGB: '6, 182, 212',
   },
   'tesla-red': {
     id: 'tesla-red',
@@ -101,19 +205,19 @@ const themes: Record<ThemeId, ColorTheme> = {
   'custom': buildCustomTheme(loadCustomColors().primary, loadCustomColors().accent),
 }
 
-const modes: Record<ModeId, ModeTheme> = {
+const builtinModes: Record<string, ModeTheme> = {
   dark: {
     id: 'dark',
     name: 'Dark',
-    bg: '#0a0a0f',
-    surface1: '#0f1019',
-    surface2: '#151621',
-    surface3: '#1a1b2e',
-    glassBg: 'rgba(255, 255, 255, 0.04)',
+    bg: '#0b0d12',
+    surface1: '#11151c',
+    surface2: '#171c25',
+    surface3: '#202733',
+    glassBg: 'rgba(255, 255, 255, 0.025)',
     glassBorder: 'rgba(255, 255, 255, 0.08)',
-    textPrimary: '#ffffff',
-    textSecondary: '#9ca3af',
-    textMuted: '#6b7280',
+    textPrimary: '#f4f7fb',
+    textSecondary: '#aab4c3',
+    textMuted: '#758195',
     colorScheme: 'dark',
   },
   light: {
@@ -127,7 +231,7 @@ const modes: Record<ModeId, ModeTheme> = {
     glassBorder: 'rgba(0, 0, 0, 0.08)',
     textPrimary: '#0f172a',
     textSecondary: '#475569',
-    textMuted: '#94a3b8',
+    textMuted: '#64748b',
     colorScheme: 'light',
   },
   oled: {
@@ -161,15 +265,15 @@ const modes: Record<ModeId, ModeTheme> = {
   auto: {
     id: 'auto',
     name: 'Auto (System)',
-    bg: '#0a0a0f',
-    surface1: '#0f1019',
-    surface2: '#151621',
-    surface3: '#1a1b2e',
-    glassBg: 'rgba(255, 255, 255, 0.04)',
+    bg: '#0b0d12',
+    surface1: '#11151c',
+    surface2: '#171c25',
+    surface3: '#202733',
+    glassBg: 'rgba(255, 255, 255, 0.025)',
     glassBorder: 'rgba(255, 255, 255, 0.08)',
-    textPrimary: '#ffffff',
-    textSecondary: '#9ca3af',
-    textMuted: '#6b7280',
+    textPrimary: '#f4f7fb',
+    textSecondary: '#aab4c3',
+    textMuted: '#758195',
     colorScheme: 'dark',
   },
   sunset: {
@@ -202,6 +306,17 @@ const modes: Record<ModeId, ModeTheme> = {
   },
 }
 
+// Merge the 130+ generated presets with the core built-ins. Built-ins win any id
+// collision (they carry hand-tuned palettes); every core mode is tagged 'Core'.
+for (const m of Object.values(builtinModes)) m.category = 'Core'
+const presetModes: Record<string, ModeTheme> = Object.fromEntries(
+  themePresets.map(p => [p.id, p]),
+)
+const modes: Record<string, ModeTheme> = { ...presetModes, ...builtinModes }
+
+/** Category display order for the picker: Core first, then generated families. */
+export const modeCategoryOrder: string[] = ['Core', ...themeCategories]
+
 interface ThemeContextValue {
   themeId: ThemeId
   modeId: ModeId
@@ -222,26 +337,56 @@ export function useTheme() {
   return ctx
 }
 
-function applyThemeCSS(theme: ColorTheme, mode: ModeTheme) {
+/**
+ * The primary/accent tokens are exactly the hex the user selected (preset or
+ * custom): never darkened, lightened, snapped to a palette or contrast-shifted.
+ * Contrast is handled only by choosing the text/icon colour drawn on top
+ * (`--theme-on-primary` / `--theme-on-accent`).
+ */
+function applyThemeCSS(theme: ColorTheme, savedMode: ModeTheme) {
+  const mode = presentationMode(savedMode)
+  const primary = theme.primary.toLowerCase()
+  const accent = theme.accent.toLowerCase()
   const root = document.documentElement
-  root.style.setProperty('--theme-primary', theme.primary)
-  root.style.setProperty('--theme-primary-rgb', theme.primaryRGB)
-  root.style.setProperty('--theme-accent', theme.accent)
-  root.style.setProperty('--theme-accent-rgb', theme.accentRGB)
+  root.style.setProperty('--theme-primary', primary)
+  root.style.setProperty('--theme-primary-rgb', hexToRGB(primary))
+  root.style.setProperty('--theme-accent', accent)
+  root.style.setProperty('--theme-accent-rgb', hexToRGB(accent))
+  // Contrasting foreground for solid accent fills (primary buttons, FAB, etc.)
+  // so text/icons stay legible whichever accent the user picks.
+  root.style.setProperty('--theme-on-primary', readableForeground(primary))
+  root.style.setProperty('--theme-on-accent', readableForeground(accent))
   root.style.setProperty('--bg', mode.bg)
+  root.style.setProperty('--bg-app', mode.bg)
   root.style.setProperty('--surface-1', mode.surface1)
   root.style.setProperty('--surface-2', mode.surface2)
   root.style.setProperty('--surface-3', mode.surface3)
-  root.style.setProperty('--glass-bg', mode.glassBg)
-  root.style.setProperty('--glass-border', mode.glassBorder)
+  root.style.setProperty('--glass-bg', mode.surface1)
+  root.style.setProperty('--glass-border', 'var(--border-default)')
   root.style.setProperty('--text-primary', mode.textPrimary)
   root.style.setProperty('--text-secondary', mode.textSecondary)
-  root.style.setProperty('--text-muted', mode.textMuted)
+  root.style.setProperty('--text-muted', accessibleMutedForeground(mode))
   root.style.setProperty('color-scheme', mode.colorScheme)
   document.body.style.background = mode.bg
   // Keep Tailwind dark: utilities aligned with the selected app theme, not the static index.html default.
   root.classList.toggle('dark', mode.colorScheme === 'dark')
   root.classList.toggle('light-mode', mode.colorScheme === 'light')
+}
+
+/**
+ * System `prefers-color-scheme: dark` lookup that never throws. `matchMedia`
+ * is unavailable in some embedded webviews, SSR passes, and test environments;
+ * when it is missing we fall back to the app's dark-first default so `auto`
+ * mode still resolves to a sensible palette instead of crashing the provider
+ * on its very first render.
+ */
+function prefersDarkScheme(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+  } catch {
+    return true
+  }
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
@@ -262,7 +407,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // Uses raw fetch intentionally — ThemeProvider mounts before auth context
   // is available, so request() (which handles 401 token refresh) may not work.
   useEffect(() => {
-    fetch(`${getApiBase()}/api/v1/settings`)
+    fetch(`${getApiBase()}/api/v1/settings`, { headers: authHeaders() })
       .then(r => r.ok ? r.json() : null)
       .then(settings => {
         if (!settings) return
@@ -284,19 +429,23 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       .finally(() => setInitialized(true))
   }, [])
 
-  const currentThemes = { ...themes, custom: buildCustomTheme(customColors.primary, customColors.accent) }
+  const currentThemes = useMemo(
+    () => ({ ...themes, custom: buildCustomTheme(customColors.primary, customColors.accent) }),
+    [customColors.primary, customColors.accent],
+  )
   const theme = currentThemes[themeId]
 
   // Auto mode: resolve to light or dark based on system preference
-  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches)
+  const [systemDark, setSystemDark] = useState(prefersDarkScheme)
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches)
     mq.addEventListener('change', handler)
     return () => mq.removeEventListener('change', handler)
   }, [])
 
-  const resolvedMode = modeId === 'auto' ? (systemDark ? modes.dark : modes.light) : modes[modeId]
+  const resolvedMode = modeId === 'auto' ? (systemDark ? modes.dark : modes.light) : (modes[modeId] ?? modes.dark)
   const mode = resolvedMode
 
   useEffect(() => {
@@ -317,18 +466,19 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }).catch(() => {})
   }, [initialized])
 
-  const setTheme = (id: ThemeId) => {
+  const setTheme = useCallback((id: ThemeId) => {
     setThemeId(id)
     saveThemeToBackend(id, modeId, customColors.primary, customColors.accent)
     broadcast({ type: 'theme.changed', themeId: id, modeId })
-  }
-  const setMode = (id: ModeId) => {
+  }, [saveThemeToBackend, modeId, customColors.primary, customColors.accent])
+
+  const setMode = useCallback((id: ModeId) => {
     setModeId(id)
     saveThemeToBackend(themeId, id, customColors.primary, customColors.accent)
     broadcast({ type: 'theme.changed', themeId, modeId: id })
-  }
+  }, [saveThemeToBackend, themeId, customColors.primary, customColors.accent])
 
-  const setCustomColors = (primary: string, accent: string) => {
+  const setCustomColors = useCallback((primary: string, accent: string) => {
     localStorage.setItem('teslasync-custom-primary', primary)
     localStorage.setItem('teslasync-custom-accent', accent)
     setCustomColorsState({ primary, accent })
@@ -336,7 +486,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     saveThemeToBackend('custom', modeId, primary, accent)
     broadcast({ type: 'theme.customColors', primary, accent })
     broadcast({ type: 'theme.changed', themeId: 'custom', modeId })
-  }
+  }, [saveThemeToBackend, modeId])
 
   // Cross-tab theme sync: mirror changes from other tabs without rebroadcasting
   // or re-persisting, which would loop and duplicate backend writes.
@@ -355,10 +505,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const value = useMemo<ThemeContextValue>(
+    () => ({ themeId, modeId, theme, mode, setTheme, setMode, setCustomColors, themes: currentThemes, modes }),
+    [themeId, modeId, theme, mode, setTheme, setMode, setCustomColors, currentThemes],
+  )
+
   return (
-    <ThemeContext.Provider value={{ themeId, modeId, theme, mode, setTheme, setMode, setCustomColors, themes: currentThemes, modes }}>
+    <ThemeContext.Provider value={value}>
       {children}
     </ThemeContext.Provider>
   )
 }
-

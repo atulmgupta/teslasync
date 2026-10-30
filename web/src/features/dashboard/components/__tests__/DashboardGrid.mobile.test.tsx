@@ -38,12 +38,12 @@ class MockResizeObserver {
   disconnect() {}
 }
 
-// jsdom's `offsetWidth` is always 0 — useContainerWidth's first
+// jsdom's `clientWidth` is always 0 — useContainerWidth's first
 // `measureWidth()` call would otherwise stomp the initial-width guess
 // down to 0, forcing the component into the smallest breakpoint.
 // Mirror `window.innerWidth` so layout-time measurements match the
 // viewport configured by each test.
-let originalOffsetWidth: PropertyDescriptor | undefined;
+let originalClientWidth: PropertyDescriptor | undefined;
 
 const baseLayouts: RGLLayouts = {
   lg: [
@@ -72,6 +72,8 @@ const dashboard: SavedDashboard = {
     { id: 'wid-2', widgetId: 'vehicle-hero-card' },
   ],
   layouts: baseLayouts,
+  createdAt: '2026-10-03T00:00:00Z',
+  updatedAt: '2026-10-03T00:00:00Z',
 };
 
 function renderGrid() {
@@ -94,8 +96,8 @@ function renderGrid() {
 
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', MockResizeObserver);
-  originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
-  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+  originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
     configurable: true,
     get() { return window.innerWidth; },
   });
@@ -104,11 +106,11 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  if (originalOffsetWidth) {
-    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', originalOffsetWidth);
+  if (originalClientWidth) {
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', originalClientWidth);
   } else {
     // @ts-expect-error — restore jsdom default (no descriptor)
-    delete HTMLElement.prototype.offsetWidth;
+    delete HTMLElement.prototype.clientWidth;
   }
 });
 
@@ -164,6 +166,7 @@ describe('DashboardGrid — mobile flex stack', () => {
       expect(c.className).toMatch(/min-h-\[12rem\]/);
       expect(c.className).toMatch(/flex/);
       expect(c.className).toMatch(/flex-col/);
+      expect(c.querySelector('.widget-panel')).toHaveClass('flex', 'flex-col', 'flex-1');
     });
   });
 });

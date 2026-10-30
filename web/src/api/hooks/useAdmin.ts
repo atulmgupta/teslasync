@@ -1,24 +1,48 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { request } from '../client';
+import { request, SudoCanceledError } from '../client';
 import { useMutationToast } from './_toastHelpers';
 import { safeArray } from '@/lib/safeArray';
 import { INTERVALS } from '@/lib/constants';
+import { scopedPath } from '@/api/scope';
 import type {
   APIKey, APICallLog, APICallLogStats, BackupConfig, BackupRun,
   SystemHealth, AuditLogEntry, SecurityEvent, DBStats, MigrationStatus,
   ConnectionPool, ExportJob, VehicleState, StateTransition,
   WebErrorsSummary, MaintenanceState, MaintenanceUpdateInput,
+  RuntimeStatusSnapshot,
 } from '@/types/admin';
+import type { ExtendedHealthResponse } from '@/api/types';
+import { getAPICallLogs, getAPICallLogStats, getErrorStats } from '@/api/devtools';
+import type { APICallLogParams } from '@/api/devtools';
+
+export type APICallLogFilters = Pick<
+  APICallLogParams,
+  'method' | 'status' | 'endpoint' | 'service' | 'client' | 'key' | 'start' | 'endExclusive'
+>;
 
 export const adminKeys = {
   apiKeys: ['api-keys'] as const,
   apiLogs: (page: number) => ['api-logs', page] as const,
   apiLogStats: ['api-log-stats'] as const,
+  apiCallLogs: (page: number, filters: APICallLogFilters = {}, pageSize = 25) => [
+    'api-logs', page, filters.method || '', filters.status || '',
+    filters.endpoint || '', filters.service || '', filters.client || '',
+    filters.key || '', filters.start, filters.endExclusive, pageSize,
+  ] as const,
+  apiCallLogStats: (start?: string, endExclusive?: string) =>
+    ['api-log-stats', start, endExclusive] as const,
+  systemErrorStats: ['system-error-stats'] as const,
   backupConfigs: ['backup-configs'] as const,
   backupRuns: ['backup-runs'] as const,
   systemHealth: ['system-health'] as const,
+  extendedHealth: ['system-status', 'extended-health'] as const,
+  runtimeStatus: ['runtime-status'] as const,
   auditLogs: ['audit-logs'] as const,
-  securityEvents: (vehicleId: string) => ['security-events', vehicleId] as const,
+  securityEvents: (vehicleId: string, start?: string, endExclusive?: string) =>
+    start === undefined && endExclusive === undefined
+      ? ['security-events', vehicleId] as const
+      : ['security-events', vehicleId, start, endExclusive] as const,
+  latestSecurityEvent: (vehicleId: string) => ['security-latest', vehicleId] as const,
   dbStats: ['db-stats'] as const,
   migrations: ['migrations'] as const,
   connectionPool: ['connection-pool'] as const,
@@ -41,12 +65,14 @@ export function useCreateApiKey() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: (data: { name: string; permissions: string }) =>
+    mutationFn: (data: { name: string; permissions: string; app_token?: boolean }) =>
       request<APIKey & { key: string }>('/api-keys', {
         method: 'POST',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       }),
+    networkMode: 'always',
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: adminKeys.apiKeys });
       success('toast.admin.apiKey.create.success', 'API key created');
@@ -59,12 +85,19 @@ export function useDeleteApiKey() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: (id: string) => request<void>(`/api-keys/${id}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => request<void>(`/api-keys/${id}`, {
+      method: 'DELETE',
+      requiresLiveMode: true,
+    }),
+    networkMode: 'always',
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: adminKeys.apiKeys });
       success('toast.admin.apiKey.delete.success', 'API key deleted');
     },
-    onError: (e) => error(e, 'toast.admin.apiKey.delete.error', 'Failed to delete API key'),
+    onError: (e) => {
+      if (e instanceof SudoCanceledError) return;
+      error(e, 'toast.admin.apiKey.delete.error', 'Failed to delete API key');
+    },
   });
 }
 
@@ -72,12 +105,19 @@ export function useRevokeApiKey() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: (id: string) => request<void>(`/api-keys/${id}/revoke`, { method: 'POST' }),
+    mutationFn: (id: string) => request<void>(`/api-keys/${id}/revoke`, {
+      method: 'POST',
+      requiresLiveMode: true,
+    }),
+    networkMode: 'always',
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: adminKeys.apiKeys });
       success('toast.admin.apiKey.revoke.success', 'API key revoked');
     },
-    onError: (e) => error(e, 'toast.admin.apiKey.revoke.error', 'Failed to revoke API key'),
+    onError: (e) => {
+      if (e instanceof SudoCanceledError) return;
+      error(e, 'toast.admin.apiKey.revoke.error', 'Failed to revoke API key');
+    },
   });
 }
 
@@ -93,6 +133,35 @@ export function useApiLogStats() {
   return useQuery({
     queryKey: adminKeys.apiLogStats,
     queryFn: ({ signal }) => request<APICallLogStats>('/api-logs/stats', { signal }),
+    refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+/** Envelope-based evidence queries preserve the page's existing cache and polling semantics. */
+export function useAPICallLogs(page: number, filters: APICallLogFilters = {}, pageSize = 25) {
+  return useQuery({
+    queryKey: adminKeys.apiCallLogs(page, filters, pageSize),
+    queryFn: ({ signal }) => getAPICallLogs({
+      limit: pageSize,
+      offset: page * pageSize,
+      ...filters,
+    }, { signal }),
+    refetchInterval: INTERVALS.FAST,
+  });
+}
+
+export function useAPICallLogStats(start?: string, endExclusive?: string) {
+  return useQuery({
+    queryKey: adminKeys.apiCallLogStats(start, endExclusive),
+    queryFn: ({ signal }) => getAPICallLogStats(start, endExclusive, { signal }),
+    refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+export function useSystemErrorStats() {
+  return useQuery({
+    queryKey: adminKeys.systemErrorStats,
+    queryFn: ({ signal }) => getErrorStats({ signal }),
     refetchInterval: INTERVALS.STANDARD,
   });
 }
@@ -117,7 +186,34 @@ export function useBackupRuns() {
 export function useSystemHealth() {
   return useQuery({
     queryKey: adminKeys.systemHealth,
-    queryFn: ({ signal }) => request<SystemHealth>('/system/health', { signal }),
+    queryFn: ({ signal }) =>
+      request<SystemHealth>('/system/health', {
+        signal,
+        acceptedStatuses: [503],
+      }),
+    refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+export function useExtendedSystemHealth(options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: adminKeys.extendedHealth,
+    queryFn: ({ signal }) =>
+      request<ExtendedHealthResponse>('/system/health', {
+        signal,
+        acceptedStatuses: [503],
+      }),
+    enabled: options?.enabled ?? true,
+    refetchInterval: options?.enabled === false ? false : INTERVALS.STANDARD,
+  });
+}
+
+/** In-memory component status snapshot. Always returns HTTP 200, including
+ * degraded/down states, so global reliability UI can render the failure body. */
+export function useRuntimeStatus() {
+  return useQuery({
+    queryKey: adminKeys.runtimeStatus,
+    queryFn: ({ signal }) => request<RuntimeStatusSnapshot>('/status/', { signal }),
     refetchInterval: INTERVALS.STANDARD,
   });
 }
@@ -153,6 +249,7 @@ export function useUpdateMaintenance() {
     mutationFn: (input: MaintenanceUpdateInput) =>
       request<MaintenanceState>('/admin/maintenance', {
         method: 'POST',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: input.mode,
@@ -160,6 +257,7 @@ export function useUpdateMaintenance() {
           until: input.until ?? null,
         }),
       }),
+    networkMode: 'always',
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: adminKeys.maintenance });
       qc.invalidateQueries({ queryKey: adminKeys.systemHealth });
@@ -193,10 +291,21 @@ export function useWebErrorsSummary() {
   });
 }
 
-export function useSecurityEvents(vehicleId: string) {
+export function useLatestSecurityEvent(vehicleId: string) {
   return useQuery({
-    queryKey: adminKeys.securityEvents(vehicleId),
-    queryFn: ({ signal }) => request<SecurityEvent[]>(`/security?vehicle_id=${vehicleId}`, { signal }),
+    queryKey: adminKeys.latestSecurityEvent(vehicleId),
+    queryFn: ({ signal }) =>
+      request<SecurityEvent>(scopedPath('/security/latest', { vehicleId }), { signal }),
+    enabled: !!vehicleId,
+    refetchInterval: 5000,
+  });
+}
+
+export function useSecurityEvents(vehicleId: string, start?: string, endExclusive?: string) {
+  return useQuery({
+    queryKey: adminKeys.securityEvents(vehicleId, start, endExclusive),
+    queryFn: ({ signal }) =>
+      request<SecurityEvent[]>(scopedPath('/security', { vehicleId, start, end: endExclusive }), { signal }),
     enabled: !!vehicleId,
     select: safeArray,
   });
@@ -244,6 +353,9 @@ export function useCreateExport() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       }),
+    // Reporting writes remain valid in historical mode, but they must fail
+    // immediately while offline instead of replaying after reconnect.
+    networkMode: 'always',
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: adminKeys.exportJobs });
       success('toast.admin.export.create.success', 'Export job created');
@@ -255,7 +367,8 @@ export function useCreateExport() {
 export function useVehicleStateMachine(vehicleId: string) {
   return useQuery({
     queryKey: adminKeys.vehicleState(vehicleId),
-    queryFn: ({ signal }) => request<VehicleState>(`/vehicles/${vehicleId}/state`, { signal }),
+    queryFn: ({ signal }) =>
+      request<VehicleState>(`/vehicles/${encodeURIComponent(vehicleId)}/state`, { signal }),
     enabled: !!vehicleId,
     refetchInterval: INTERVALS.CRITICAL,
   });
@@ -275,7 +388,11 @@ export function useVehicleStateMachine(vehicleId: string) {
 export function useStateTimeline(vehicleId: string, days = 7) {
   return useQuery({
     queryKey: [...adminKeys.stateTimeline(vehicleId), days],
-    queryFn: ({ signal }) => request<{ transitions: StateTransition[] }>(`/vehicle-states/timeline?vehicle_id=${vehicleId}&days=${days}`, { signal }),
+    queryFn: ({ signal }) =>
+      request<{ transitions: StateTransition[] }>(
+        `/vehicle-states/timeline?vehicle_id=${encodeURIComponent(vehicleId)}&days=${days}`,
+        { signal },
+      ),
     enabled: !!vehicleId,
     refetchInterval: INTERVALS.FAST,
   });

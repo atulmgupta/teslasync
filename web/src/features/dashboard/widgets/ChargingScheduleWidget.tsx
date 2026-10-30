@@ -1,17 +1,22 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
-import { Calendar, Clock, BatteryFull, Zap } from 'lucide-react';
+import { Calendar } from 'lucide-react';
 import { Badge } from '@/components/ui';
-import { Timeline } from '@/components/data-display';
+import { SourceContent } from '@/components/layout';
 import { EmptyState } from '@/components/feedback';
 import { useVehicles, useVehicleState } from '@/api/hooks/useVehicles';
 import { request } from '@/api/client';
+import { combineDataStates, deriveDataState, knownNumber } from '@/api/dataState';
+import type { StatMetric } from '@/components/data-display';
 import { useDateFormat } from '@/hooks/useDateFormat';
 import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid } from './shared';
+import { DashboardSourceBrief } from '../components/operationalbrief-all/DashboardSourceBrief';
 import type { WidgetProps } from './types';
+import { sourceBoundaryState } from '../components/continuation-dashboard-1/sourceBoundary';
 
-interface ScheduleSignals {
+export interface ScheduleSignals {
   mode: string | null;
   pending: boolean;
   startTime: string | null;
@@ -19,31 +24,41 @@ interface ScheduleSignals {
   chargeLimit: number | null;
 }
 
-function parseScheduleSignals(
+/**
+ * Coerce a raw signal value into a trimmed, non-empty string — otherwise
+ * `null`. Guards the widget against blank / whitespace-only mode & time
+ * strings that would otherwise flip `hasScheduleData` to true and render an
+ * empty badge or an unparseable time.
+ */
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+export function parseScheduleSignals(
   signals: Record<string, { value: unknown; timestamp: string }>,
 ): ScheduleSignals {
   const raw = (key: string) => signals[key]?.value ?? null;
-  const mode = raw('ScheduledChargingMode');
   const pending = raw('ScheduledChargingPending');
-  const startTime = raw('ScheduledChargingStartTime');
-  const departureTime = raw('ScheduledDepartureTime');
   const chargeLimit = raw('ChargeLimitSoc');
 
   return {
-    mode: typeof mode === 'string' ? mode : null,
+    mode: asNonEmptyString(raw('ScheduledChargingMode')),
     pending: pending === true || pending === 'true',
-    startTime: typeof startTime === 'string' ? startTime : null,
-    departureTime: typeof departureTime === 'string' ? departureTime : null,
-    chargeLimit: typeof chargeLimit === 'number' ? chargeLimit : null,
+    startTime: asNonEmptyString(raw('ScheduledChargingStartTime')),
+    departureTime: asNonEmptyString(raw('ScheduledDepartureTime')),
+    chargeLimit:
+      typeof chargeLimit === 'number' && Number.isFinite(chargeLimit) ? chargeLimit : null,
   };
 }
 
-function modeLabel(mode: string | null, t: (k: string, f: string) => string): string {
+export function modeLabel(mode: string | null, t: (k: string, f: string) => string): string {
   switch (mode) {
     case 'StartAt':
-      return t('widget.chargingSchedule.modeStartAt', 'Start At');
+      return t('widget.chargingSchedule.modeStartAt', 'Start at');
     case 'DepartBy':
-      return t('widget.chargingSchedule.modeDepartBy', 'Depart By');
+      return t('widget.chargingSchedule.modeDepartBy', 'Depart by');
     case 'Off':
       return t('widget.chargingSchedule.modeOff', 'Off');
     default:
@@ -51,7 +66,7 @@ function modeLabel(mode: string | null, t: (k: string, f: string) => string): st
   }
 }
 
-function modeBadgeVariant(mode: string | null): 'success' | 'warning' | 'neutral' {
+export function modeBadgeVariant(mode: string | null): 'success' | 'warning' | 'neutral' {
   switch (mode) {
     case 'StartAt':
     case 'DepartBy':
@@ -69,9 +84,10 @@ export default function ChargingScheduleWidget({ vehicleId, size }: WidgetProps)
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
-  const { data: stateData, isLoading: stateLoading } = useVehicleState(id);
+  const stateQuery = useVehicleState(id);
+  const { data: stateData, isLoading: stateLoading } = stateQuery;
 
-  const { data: liveSignals, isLoading: signalsLoading, isFetching: signalsFetching, isStale: signalsStale, isError: signalsError, dataUpdatedAt: signalsUpdatedAt, refetch: refetchSignals } = useQuery({
+  const signalsQuery = useQuery({
     queryKey: ['signals', id, 'live-schedule'],
     queryFn: async () => {
       const res = await request<{
@@ -82,6 +98,7 @@ export default function ChargingScheduleWidget({ vehicleId, size }: WidgetProps)
     enabled: id > 0,
     staleTime: 30_000,
   });
+  const { data: liveSignals, isLoading: signalsLoading, isFetching: signalsFetching, isStale: signalsStale, isError: signalsError, dataUpdatedAt: signalsUpdatedAt, refetch: refetchSignals } = signalsQuery;
 
   const schedule = useMemo(
     () => parseScheduleSignals(liveSignals ?? {}),
@@ -89,76 +106,112 @@ export default function ChargingScheduleWidget({ vehicleId, size }: WidgetProps)
   );
 
   const state = stateData?.state;
-  const isLoading = stateLoading || signalsLoading;
+  const isLoading = !liveSignals && (stateLoading || signalsLoading);
   const isCompact = size.cols <= 1 && size.rows <= 1;
   const isTall = size.rows >= 2;
 
   const hasScheduleData =
-    schedule.mode != null || schedule.startTime != null || schedule.chargeLimit != null;
+    schedule.mode != null || schedule.startTime != null || schedule.departureTime != null || schedule.chargeLimit != null || schedule.pending;
+  const scheduleState = deriveDataState({
+    ...signalsQuery,
+    data: liveSignals ?? (!id || (!signalsLoading && !signalsError && !signalsQuery.error) ? null : undefined),
+  }, { provenance: 'live' });
+  const vehicleState = deriveDataState({
+    ...stateQuery,
+    data: stateData ?? (!id || (!stateLoading && !stateQuery.isError && !stateQuery.error) ? null : undefined),
+  }, { provenance: stateData?.live ? 'live' : 'cached' });
+  const handleRefresh = useCallback(() => {
+    void refetchSignals();
+    void stateQuery.refetch?.();
+  }, [refetchSignals, stateQuery]);
 
-  const chargeLimit = schedule.chargeLimit ?? (state?.battery_level != null ? undefined : null);
+  const hasData = scheduleState.hasData || vehicleState.hasData;
+  const dataState = !isCompact && isTall
+    ? {
+        ...combineDataStates([scheduleState, vehicleState]),
+        data: hasData ? { schedule: scheduleState.data, vehicle: vehicleState.data } : undefined,
+        hasData,
+        retry: handleRefresh,
+      }
+    : scheduleState;
+  const blockingError = dataState.fatalError?.message ?? null;
 
-  const timelineItems = useMemo(() => {
-    const items: { icon?: React.ReactNode; title: string; subtitle?: string; time: string; color?: string }[] = [];
+  const emptyState = (
+    <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+      icon={<Calendar className="h-5 w-5" aria-hidden="true" />}
+      message={t('widget.chargingSchedule.noData', 'No schedule data')}
+      className="py-4"
+    />
+  );
 
-    if (schedule.startTime) {
-      items.push({
-        icon: <Zap className="h-3 w-3" />,
-        title: t('widget.chargingSchedule.startCharging', 'Start Charging'),
-        subtitle: schedule.pending
-          ? t('widget.chargingSchedule.pending', 'Pending')
-          : undefined,
-        time: formatScheduleTime(schedule.startTime),
-        color: '#22c55e',
-      });
-    }
+  const scheduleStats = [
+    {
+      label: t('widget.chargingSchedule.starts', 'Starts'),
+      value: schedule.startTime ? formatScheduleTime(schedule.startTime) : null,
+    },
+    {
+      label: t('widget.chargingSchedule.departure', 'Depart'),
+      value: schedule.departureTime ? formatScheduleTime(schedule.departureTime) : null,
+    },
+    {
+      label: t('widget.chargingSchedule.limit', 'Limit'),
+      value: schedule.chargeLimit != null ? `${schedule.chargeLimit}%` : null,
+    },
+  ];
 
-    if (schedule.departureTime) {
-      items.push({
-        icon: <Clock className="h-3 w-3" />,
-        title: t('widget.chargingSchedule.departure', 'Departure'),
-        time: formatScheduleTime(schedule.departureTime),
-        color: '#3b82f6',
-      });
-    }
-
-    if (chargeLimit != null) {
-      items.push({
-        icon: <BatteryFull className="h-3 w-3" />,
-        title: t('widget.chargingSchedule.targetLimit', 'Target Limit'),
-        time: `${chargeLimit}%`,
-        color: '#f59e0b',
-      });
-    }
-
-    return items;
-  }, [schedule, chargeLimit, t]);
+  const vehicleMetrics: StatMetric[] = [
+    {
+      metricId: 'percent',
+      occurrenceId: 'charging-schedule-current-level',
+      rawValue: knownNumber(state?.battery_level),
+      label: t('widget.chargingSchedule.currentLevel', 'Current level'),
+      description: t('widget.chargingSchedule.currentLevelDescription', 'Returned battery percentage; a measured zero is not a missing reading.'),
+      display: { notation: 'source' },
+    },
+    {
+      metricId: 'status',
+      occurrenceId: 'charging-schedule-actual-status',
+      rawValue: state?.is_charging === true
+        ? t('widget.charging', 'Charging')
+        : state?.is_charging === false ? t('widget.notCharging', 'Not charging') : null,
+      label: t('widget.chargingSchedule.status', 'Status'),
+      description: t('widget.chargingSchedule.actualStatusDescription', 'Actual charging state from the vehicle snapshot, not the scheduled mode or pending flag; an absent boolean remains unknown.'),
+    },
+  ];
+  const vehicleDetails = (
+    <DashboardSourceBrief
+      metrics={vehicleMetrics}
+      state={vehicleState}
+      eyebrow={t('widget.summaryEyebrow', 'Dashboard source summary')}
+      title={t('widget.chargingSchedule.contextTitle', 'Returned vehicle charging context')}
+      description={t('widget.chargingSchedule.contextDescription', 'Battery level and actual charging state use the independently loaded vehicle snapshot; they do not establish schedule-source freshness.')}
+      scope={t('widget.chargingSchedule.contextScope', 'Vehicle {{id}} · returned state snapshot; scheduled times, mode, pending status and target limit belong to the separate live-schedule source.', { id })}
+      testId="dashboard-charging-schedule-context-brief"
+    />
+  );
 
   if (isCompact) {
     return (
       <WidgetShell
+        title={t('widget.chargingSchedule.title', 'Charging schedule')}
         loading={isLoading}
+        error={blockingError}
+        dataState={dataState}
         updatedAt={signalsUpdatedAt}
         isFetching={signalsFetching}
         isStale={signalsStale}
         isError={signalsError}
-        onRefresh={() => refetchSignals()}
+        onRefresh={handleRefresh}
       >
         {hasScheduleData ? (
-          <div className="h-full flex flex-col items-center justify-center gap-1">
-            <span className="text-2xl font-bold text-[var(--text-primary)]">
-              {schedule.chargeLimit != null ? `${schedule.chargeLimit}%` : '—'}
-            </span>
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {t('widget.chargingSchedule.limit', 'Charge Limit')}
-            </span>
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-            icon={<Calendar className="h-5 w-5" />}
-            message={t('widget.chargingSchedule.noData', 'No schedule data')}
-            className="py-4"
+          <WidgetBigNumber
+            value={schedule.chargeLimit != null ? `${schedule.chargeLimit}%` : null}
+            label={t('widget.chargingSchedule.limit', 'Charge limit')}
+            align="center"
+            animated={false}
           />
+        ) : (
+          emptyState
         )}
       </WidgetShell>
     );
@@ -166,19 +219,29 @@ export default function ChargingScheduleWidget({ vehicleId, size }: WidgetProps)
 
   return (
     <WidgetShell
-      title={t('widget.chargingSchedule.title', 'Charging Schedule')}
-      icon={<Calendar className="h-3.5 w-3.5 text-cyan-400" />}
+      title={t('widget.chargingSchedule.title', 'Charging schedule')}
+      icon={<Calendar className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />}
       loading={isLoading}
+      error={blockingError}
+      dataState={dataState}
       updatedAt={signalsUpdatedAt}
       isFetching={signalsFetching}
       isStale={signalsStale}
       isError={signalsError}
-      onRefresh={() => refetchSignals()}
+      onRefresh={handleRefresh}
     >
-      {hasScheduleData ? (
         <div className="h-full flex flex-col gap-3">
-          {/* Mode badge */}
-          <div className="flex items-center gap-2">
+          <SourceContent
+            state={sourceBoundaryState(scheduleState, hasScheduleData)}
+            label={t('widget.chargingSchedule.title', 'Charging schedule')}
+            emptyMessage={t('widget.chargingSchedule.noData', 'No schedule data')}
+            emptyContent={emptyState}
+            errorMessage={t('widget.chargingSchedule.scheduleUnavailable', 'Charging schedule unavailable')}
+            error={scheduleState.fatalError}
+            retainedMessage={t('widget.chargingSchedule.scheduleRetained', 'Previously loaded charging schedule remains visible while this source recovers.')}
+            errorRecovery={{ onRetry: () => { void refetchSignals(); } }}
+          >
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Badge variant={modeBadgeVariant(schedule.mode)} size="sm" dot>
               {modeLabel(schedule.mode, t)}
             </Badge>
@@ -188,47 +251,27 @@ export default function ChargingScheduleWidget({ vehicleId, size }: WidgetProps)
               </Badge>
             )}
           </div>
-
-          {/* Visual timeline */}
-          {timelineItems.length > 0 ? (
-            <Timeline items={timelineItems} className="text-sm" />
-          ) : (
-            <div className="text-xs text-[var(--text-muted)]">
-              {t('widget.chargingSchedule.noTimes', 'No scheduled times set')}
-            </div>
-          )}
+          <WidgetStatGrid stats={scheduleStats} cols={3} />
+          </SourceContent>
 
           {/* Extra detail row when tall */}
-          {isTall && state && (
-            <div className="mt-auto pt-2 border-t border-white/[0.06] grid grid-cols-2 gap-2">
-              <div>
-                <p className="text-[10px] text-[var(--text-muted)]">
-                  {t('widget.chargingSchedule.currentLevel', 'Current Level')}
-                </p>
-                <p className="text-sm font-semibold text-[var(--text-primary)]">
-                  {state.battery_level ?? 0}%
-                </p>
-              </div>
-              <div>
-                <p className="text-[10px] text-[var(--text-muted)]">
-                  {t('widget.chargingSchedule.status', 'Status')}
-                </p>
-                <p className="text-sm font-semibold text-[var(--text-primary)]">
-                  {state.is_charging
-                    ? t('widget.charging', 'Charging')
-                    : t('widget.notCharging', 'Not Charging')}
-                </p>
-              </div>
+          {isTall && (
+            <div className="mt-auto border-t border-[var(--border-subtle)] pt-2">
+              <SourceContent
+                state={sourceBoundaryState(vehicleState, state != null)}
+                label={t('widget.chargingSchedule.currentLevel', 'Current level')}
+                emptyMessage={t('widget.chargingSchedule.vehicleUnavailable', 'Vehicle charging state unavailable')}
+                emptyContent={vehicleDetails}
+                errorMessage={t('widget.chargingSchedule.vehicleUnavailable', 'Vehicle charging state unavailable')}
+                error={vehicleState.fatalError}
+                retainedMessage={t('widget.chargingSchedule.vehicleRetained', 'Previously loaded vehicle charging state remains visible while this source recovers.')}
+                errorRecovery={{ onRetry: () => { void stateQuery.refetch(); } }}
+              >
+              {vehicleDetails}
+              </SourceContent>
             </div>
           )}
         </div>
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Calendar className="h-5 w-5" />}
-          message={t('widget.chargingSchedule.noData', 'No schedule data')}
-          className="py-4"
-        />
-      )}
     </WidgetShell>
   );
 }

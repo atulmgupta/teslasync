@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/ev-dev-labs/teslasync/internal/signal"
+	"github.com/ev-dev-labs/teslasync/internal/signal/agreement"
 )
 
 // fakeLiveSignalStore is a lightweight implementation of
@@ -31,6 +32,10 @@ func (f *fakeLiveSignalStore) Update(_ context.Context, _ int64, _ map[string]in
 }
 
 func (f *fakeLiveSignalStore) UpdateNonBlocking(_ context.Context, _ int64, _ map[string]interface{}) error {
+	return nil
+}
+
+func (f *fakeLiveSignalStore) UpdateValuesNonBlocking(_ context.Context, _ int64, _ map[string]*signal.Value) error {
 	return nil
 }
 
@@ -57,6 +62,27 @@ func (f *fakeLiveSignalStore) LocalVehicleIDs() []int64 { return nil }
 
 var _ signal.LiveSignalStore = (*fakeLiveSignalStore)(nil)
 
+type fakeTransportAgreementReader struct {
+	samples   []agreement.Sample
+	truncated bool
+	err       error
+	from      time.Time
+	to        time.Time
+	limit     int
+}
+
+func (f *fakeTransportAgreementReader) AgreementEvidence(
+	_ context.Context,
+	_ int64,
+	from, to time.Time,
+	limit int,
+) ([]agreement.Sample, bool, error) {
+	f.from = from
+	f.to = to
+	f.limit = limit
+	return f.samples, f.truncated, f.err
+}
+
 // signalRequestWithVehicleID wires {vehicleID} onto the chi route context so
 // chi.URLParam returns it inside the handler — same pattern the alert handler
 // tests use.
@@ -69,8 +95,98 @@ func signalRequestWithVehicleID(t *testing.T, method, target, vehicleID string) 
 	return req
 }
 
+func TestTransportAgreementReturnsMeasuredSourceTimeEvidence(t *testing.T) {
+	t.Parallel()
+	sourceAt := time.Date(2026, 8, 27, 12, 0, 0, 0, time.UTC)
+	value := 27.7
+	repo := &fakeTransportAgreementReader{
+		samples: []agreement.Sample{
+			{
+				Field:           "VehicleSpeed",
+				Origin:          agreement.OriginHTTP,
+				SourceEmittedAt: sourceAt,
+				Value:           agreement.Value{Kind: 6, Float: &value},
+			},
+			{
+				Field:           "VehicleSpeed",
+				Origin:          agreement.OriginMQTT,
+				SourceEmittedAt: sourceAt.Add(time.Second),
+				Value:           agreement.Value{Kind: 6, Float: &value},
+			},
+		},
+	}
+	handler := &Handler{transportAgreement: repo}
+	req := signalRequestWithVehicleID(
+		t,
+		http.MethodGet,
+		"/signals/7/transport-agreement?from=2026-08-27T00:00:00Z&to=2026-08-28T00:00:00Z",
+		"7",
+	)
+	recorder := httptest.NewRecorder()
+
+	handler.TransportAgreement(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response transportAgreementResponse
+	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.Status != agreement.StatusMeasured || response.ComparablePairs != 1 {
+		t.Fatalf("unexpected report: %+v", response.Report)
+	}
+	if response.AgreementPct == nil || *response.AgreementPct != 100 {
+		t.Fatalf("agreement_pct = %v, want 100", response.AgreementPct)
+	}
+	if !response.SourceTimeOnly || response.PairToleranceMS != 2000 {
+		t.Fatalf("provenance contract missing: %+v", response)
+	}
+	if repo.limit != transportAgreementRowLimit {
+		t.Fatalf("repo limit = %d, want %d", repo.limit, transportAgreementRowLimit)
+	}
+}
+
+func TestTransportAgreementRejectsInvalidRange(t *testing.T) {
+	t.Parallel()
+	handler := &Handler{transportAgreement: &fakeTransportAgreementReader{}}
+	req := signalRequestWithVehicleID(
+		t,
+		http.MethodGet,
+		"/signals/7/transport-agreement?from=2026-08-28T00:00:00Z&to=2026-08-27T00:00:00Z",
+		"7",
+	)
+	recorder := httptest.NewRecorder()
+
+	handler.TransportAgreement(recorder, req)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", recorder.Code)
+	}
+}
+
+func TestSignalHistoryPoint_ProvenanceFieldsRemainNullableInJSON(t *testing.T) {
+	body, err := json.Marshal(signalHistoryPoint{
+		Ts:    time.Date(2026, 8, 29, 10, 0, 0, 0, time.UTC),
+		Kind:  "Float",
+		Value: 12.5,
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	for _, key := range []string{"ingest_origin", "source_emitted_at", "received_at", "normalization_version"} {
+		if value, ok := decoded[key]; !ok || value != nil {
+			t.Errorf("%s = %v (present=%t), want explicit null", key, value, ok)
+		}
+	}
+}
+
 // TestLiveStateClassifiesSourceL1 verifies fresh values with non-zero
-// timestamps within the freshness window are reported as source="l1".
+// timestamps within the freshness window retain the legacy freshness code "l1".
 func TestLiveStateClassifiesSourceL1(t *testing.T) {
 	now := time.Now().UTC()
 	store := newFakeLiveSignalStore()
@@ -128,7 +244,7 @@ func TestLiveStateClassifiesSourceStale(t *testing.T) {
 }
 
 // TestLiveStateClassifiesSourceL2 verifies legacy zero-timestamp values
-// (Redis legacy scalars) are reported as source="l2".
+// are reported with the legacy unknown-freshness code "l2", not Redis provenance.
 func TestLiveStateClassifiesSourceL2(t *testing.T) {
 	store := newFakeLiveSignalStore()
 	store.snapshots[42] = map[string]*signal.Value{
@@ -340,5 +456,32 @@ func TestClassifyLiveSourceBoundary(t *testing.T) {
 	zeroTs := &signal.Value{Raw: float64(1)}
 	if got := classifyLiveSource(zeroTs, now); got != "l2" {
 		t.Fatalf("zero timestamp: source = %q, want l2", got)
+	}
+}
+
+func TestLiveEntryFreshnessDoesNotAttestPhysicalReadLayer(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tt := range []struct {
+		name string
+		at   time.Time
+		code string
+	}{
+		{"fresh observation", now.Add(-time.Second), "l1"},
+		{"stale observation", now.Add(-5 * time.Minute), "stale"},
+		{"unknown observation time", time.Time{}, "l2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := buildLiveEntry("BatteryLevel", &signal.Value{Raw: float64(73), Timestamp: tt.at}, now)
+			if entry["source"] != tt.code || entry["value"] != float64(73) {
+				t.Fatalf("freshness code/value changed: %v", entry)
+			}
+			if _, present := entry["read_layer"]; present {
+				t.Fatalf("physical layer must not be fabricated from freshness: %v", entry)
+			}
+			_, hasAge := entry["age_ms"]
+			if hasAge != !tt.at.IsZero() {
+				t.Fatalf("age presence = %t, want %t", hasAge, !tt.at.IsZero())
+			}
+		})
 	}
 }

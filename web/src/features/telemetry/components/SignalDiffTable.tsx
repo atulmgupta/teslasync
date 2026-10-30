@@ -1,10 +1,11 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { DataTable, PinButton, HelpTooltip, type Column } from '@/components/ui';
+import { Caption, Code, DataTable, PinButton, HelpTooltip, Text, type Column } from '@/components/ui';
 import { SourceLayerBadge, type SignalSource } from '@/components/data-display';
-import { fmtNumber } from '@/lib/numberFormat';
+import { fmtNumber, isFiniteNumber } from '@/lib/numberFormat';
 import { cn } from '@/lib/cn';
 import type { SignalDiffRow } from '@/api/hooks/useTelemetry';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 /**
  * Virtualized diff table for the SignalDiff page.
@@ -31,16 +32,10 @@ export interface SignalDiffTableProps {
   selectedSignals: string[];
   onSelectionChange: (signals: string[]) => void;
   pinnedSignals: Set<string>;
-  /** Callback for direct row pin click (when not delegated to the PinButton). */
-  onRowClick?: (row: SignalDiffRow) => void;
   className?: string;
 }
 
-function isFiniteNumber(n: unknown): n is number {
-  return typeof n === 'number' && Number.isFinite(n);
-}
-
-function asNumber(v: unknown): number | null {
+export function asNumber(v: unknown): number | null {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string') {
     const parsed = Number(v);
@@ -50,7 +45,7 @@ function asNumber(v: unknown): number | null {
   return null;
 }
 
-function formatRaw(v: unknown): string {
+export function formatRaw(v: unknown): string {
   if (v == null) return '—';
   if (typeof v === 'number') return Number.isFinite(v) ? fmtNumber(v) : '—';
   if (typeof v === 'boolean') return v ? 'true' : 'false';
@@ -62,7 +57,7 @@ function formatRaw(v: unknown): string {
   }
 }
 
-function deltaLabel(a: unknown, b: unknown): { kind: 'num' | 'change' | 'none'; delta?: number; pct?: number } {
+export function deltaLabel(a: unknown, b: unknown): { kind: 'num' | 'change' | 'none'; delta?: number; pct?: number } {
   const numA = asNumber(a);
   const numB = asNumber(b);
   if (isFiniteNumber(numA) && isFiniteNumber(numB)) {
@@ -84,10 +79,11 @@ export function SignalDiffTable({
   pinnedSignals,
   className,
 }: SignalDiffTableProps) {
+  const { fmtNumber, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation();
 
   const sortedRows = useMemo(() => {
-    return [...rows].sort((a, b) => {
+    return [...(rows ?? [])].sort((a, b) => {
       const aPin = pinnedSignals.has(a.name) ? 1 : 0;
       const bPin = pinnedSignals.has(b.name) ? 1 : 0;
       if (aPin !== bPin) return bPin - aPin;
@@ -107,6 +103,7 @@ export function SignalDiffTable({
             itemId={`signal:${row.name}`}
             context={`signal-diff:vehicle:${vehicleId}`}
             size="sm"
+            className="min-h-11 min-w-11 md:min-h-0 md:min-w-0"
           />
         ),
       },
@@ -115,64 +112,69 @@ export function SignalDiffTable({
         header: t('signalDiff.signal', 'Signal'),
         sortable: true,
         render: (row) => (
-          <span className="font-mono text-xs text-[var(--text-primary)]">{row.name}</span>
+          <Code className="break-all">{row.name}</Code>
         ),
       },
       {
         key: 'value_a',
+        align: 'right',
         header: t('signalDiff.valueA', 'Window A'),
         className: 'text-right',
         render: (row) => (
-          <span className="font-mono text-xs text-[var(--text-secondary)]">
+          <Text mono size="xs" color="secondary" className="whitespace-pre-wrap break-all">
             {formatRaw(row.value_a)}
-          </span>
+          </Text>
         ),
       },
       {
         key: 'value_b',
+        align: 'right',
         header: t('signalDiff.valueB', 'Window B'),
         className: 'text-right',
         render: (row) => (
-          <span className="font-mono text-xs text-[var(--text-primary)]">
+          <Text mono size="xs" color="primary" className="whitespace-pre-wrap break-all">
             {formatRaw(row.value_b)}
-          </span>
+          </Text>
         ),
       },
       {
         key: 'delta',
+        align: 'right',
         header: t('signalDiff.delta', 'Δ'),
         className: 'text-right w-28',
         sortable: true,
         render: (row) => {
           const lbl = deltaLabel(row.value_a, row.value_b);
           if (lbl.kind === 'none') {
-            return <span className="text-xs text-[var(--text-muted)]">—</span>;
+            return <Caption>—</Caption>;
           }
           if (lbl.kind === 'change') {
-            return <span className="text-xs text-amber-300">{t('signalDiff.deltaChanged', 'changed')}</span>;
+            return <Caption className="text-[var(--semantic-warning)]">{t('signalDiff.deltaChanged', 'changed')}</Caption>;
           }
           const positive = (lbl.delta ?? 0) > 0;
           const negative = (lbl.delta ?? 0) < 0;
           return (
-            <span
+            <Text
+              mono
+              size="xs"
               className={cn(
-                'font-mono text-xs',
-                positive && 'text-emerald-300',
-                negative && 'text-rose-300',
+                positive && 'text-[var(--semantic-success)]',
+                negative && 'text-[var(--semantic-danger)]',
                 !positive && !negative && 'text-[var(--text-muted)]',
               )}
             >
               {positive ? '+' : ''}
               {fmtNumber(lbl.delta ?? 0)}
               {lbl.pct != null
-                ? ` (${lbl.pct >= 0 ? '+' : ''}${fmtNumber(lbl.pct, 1)}%)`
+                ? ` (${lbl.pct >= 0 ? '+' : ''}${fmtNumber(lbl.pct)}%)`
                 : ''}
-            </span>
+            </Text>
           );
         },
       },
       {
         key: 'source_a',
+        align: 'center',
         header: t('signalDiff.sourceA', 'Src A'),
         className: 'w-16 text-center',
         render: (row) => (
@@ -181,6 +183,7 @@ export function SignalDiffTable({
       },
       {
         key: 'source_b',
+        align: 'center',
         header: t('signalDiff.sourceB', 'Src B'),
         className: 'w-16 text-center',
         render: (row) => (
@@ -188,7 +191,7 @@ export function SignalDiffTable({
         ),
       },
     ],
-    [t, vehicleId],
+    [t, vehicleId, fmtNumber, displayPrecision, displayLocale],
   );
 
   const emptyMessage = filterActive
@@ -197,22 +200,22 @@ export function SignalDiffTable({
 
   if (loading) {
     return (
-      <div className={cn('w-full rounded-md border border-[var(--border-subtle)] bg-white/[0.02] p-6', className)}>
-        <div className="text-center text-sm text-[var(--text-muted)]">
+      <div className={cn('min-w-0 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6', className)} role="status">
+        <Text as="div" variant="bodySm" className="text-center">
           {t('signalDiff.tableLoading', 'Loading…')}
-        </div>
+        </Text>
       </div>
     );
   }
 
   return (
-    <div className={cn('w-full', className)}>
+    <div className={cn('min-w-0 max-w-full w-full', className)}>
       {/* Legend explaining the technical columns. `Column.header` in the
           shared `<DataTable>` is `string`-only (cannot embed React nodes),
           so the per-column tooltips live here above the header row. */}
-      <div className="mb-2 flex flex-wrap items-center gap-3 px-1 text-[11px] text-[var(--text-muted)]">
+      <div className="mb-2 flex min-w-0 flex-wrap items-center gap-3 px-1 [&_button]:min-h-11 [&_button]:min-w-11 md:[&_button]:min-h-0 md:[&_button]:min-w-0">
         <span className="inline-flex items-center gap-1">
-          <span className="font-mono uppercase tracking-wide">{t('signalDiff.legend.delta', 'Δ')}</span>
+          <Text mono variant="caption">{t('signalDiff.legend.delta', 'Δ')}</Text>
           <HelpTooltip
             size="xs"
             i18nKey="help.signal.deltaCol"
@@ -221,9 +224,9 @@ export function SignalDiffTable({
           />
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="font-mono uppercase tracking-wide">
+          <Text mono variant="caption">
             {t('signalDiff.legend.source', 'Src A / Src B')}
-          </span>
+          </Text>
           <HelpTooltip
             size="xs"
             i18nKey="help.signal.sourceLayer"
@@ -235,11 +238,44 @@ export function SignalDiffTable({
       <DataTable<SignalDiffRow>
         tableId="signal-diff-table"
         columns={columns}
+        mobileColumns={['name', 'delta', 'value_b']}
+        mobilePresentation={{
+          roles: { name: 'title', value_b: 'primary', value_a: 'meta', delta: 'meta', source_a: 'meta' },
+          displayValue: (row, key) => {
+            if (key === 'name') return row.name;
+            if (key === 'value_a') return formatRaw(row.value_a);
+            if (key === 'value_b') return formatRaw(row.value_b);
+            if (key === 'source_a') return row.source_a ?? '—';
+            if (key === 'source_b') return row.source_b ?? '—';
+            if (key === 'delta') {
+              const label = deltaLabel(row.value_a, row.value_b);
+              if (label.kind === 'none') return '—';
+              if (label.kind === 'change') return t('signalDiff.deltaChanged', 'changed');
+              return `${(label.delta ?? 0) > 0 ? '+' : ''}${fmtNumber(label.delta ?? 0)}${
+                label.pct == null ? '' : ` (${label.pct >= 0 ? '+' : ''}${fmtNumber(label.pct)}%)`
+              }`;
+            }
+            return null;
+          },
+          inlineActions: (row) => (
+            <PinButton
+              itemType="widget"
+              itemId={`signal:${row.name}`}
+              context={`signal-diff:vehicle:${vehicleId}`}
+              size="sm"
+              className="min-h-11 min-w-11"
+            />
+          ),
+        }}
         data={sortedRows}
         keyExtractor={(row) => row.name}
         emptyMessage={emptyMessage}
         compact
         selectable="multi"
+        // Signal names are already human-readable and are the row key,
+        // but state it explicitly so the label survives a future
+        // change of `keyExtractor`.
+        rowLabel={(row) => row.name}
         selectedKeys={selectedSignals}
         onSelectionChange={(keys) => onSelectionChange(keys.map(String))}
         virtualized

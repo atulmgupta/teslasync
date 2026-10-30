@@ -1,42 +1,25 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Zap, Cpu, BatteryCharging } from 'lucide-react';
-
-import { PageContainer } from '@/components/layout';
-import { EmptyState } from '@/components/feedback';
-import { VehicleSelect, RangePicker } from '@/components/forms';
-
+import { PageLayout } from '@/components/layout';
+import { FadeIn } from '@/components/motion';
 import { useDrivetrainHealth, useDrives, useDrivingStats } from '@/api/hooks/useDriving';
 import { useMotorLatest, useMotorHistory } from '@/api/hooks/useVehicles';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useVehicleLive } from '@/hooks/useVehicleLive';
-import { useUnits } from '@/hooks/useUnits';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useDateFormat } from '@/hooks/useDateFormat';
-import { useUrlString, useUrlBatch } from '@/hooks/useUrlState';
-import { convertDistanceFromSI, convertTempFromSI, convertSpeedFromSI } from '@/lib/unitConversion';
-
+import { useRangeState } from '@/hooks/useRangeState';
+import { useDataState } from '@/hooks/useDataState';
 import {
-  HEALTH_SCORE,
-  type TempSensor,
-  type ChartDataPoint,
-  type MotorChartDataPoint,
-} from '../components/drivetrain-health/constants';
+  ThermalPanels, LiveMotorPanel, ChartPanels, HistoryRecords, DetailPanels, MethodologyPanel,
+} from '../components/drivetrain-health-modernization';
 import {
-  HealthOverview,
-  HealthGaugeGrid,
-  TemperatureGauges,
-  TemperatureMetricCards,
-  ThermalLoadPanel,
-  LiveMotorStatus,
-  StatorTempChart,
-  TorqueHistoryChart,
-  TemperatureTrendChart,
-  PowerOutputChart,
-  HealthRecommendations,
-  DetailCards,
-} from '../components/drivetrain-health';
+  sensorsFor, driveSeries, motorSeries, powerSummary,
+} from '../components/drivetrain-health-modernization/model';
+import { DrivetrainSummary } from '../components/operationalbrief-a-m/DrivetrainSummary';
 
+/** Orchestration only. Workspace controls remain owned by the actual app header;
+ * all original queries, defaults, polling and derived record ordering survive. */
 export default function DrivetrainHealthPage() {
   const { t } = useTranslation();
   const { formatTime, formatDateShort } = useDateFormat();
@@ -44,132 +27,97 @@ export default function DrivetrainHealthPage() {
 
   const { vehicleId } = useSelectedVehicle();
   const vehicleIdStr = vehicleId != null ? String(vehicleId) : undefined;
+  const { startInstant, endInstantExclusive } = useRangeState({
+    persistKey: 'drivetrain-health.range',
+  });
 
-  const defaultStartDate = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 30);
-    return d.toISOString().split('T')[0];
-  }, []);
-  const defaultEndDate = useMemo(() => new Date().toISOString().split('T')[0], []);
-  const [startDate] = useUrlString('from', defaultStartDate);
-  const [endDate] = useUrlString('to', defaultEndDate);
-  const setRangeBatch = useUrlBatch();
+  const driveWindow = { start: startInstant, end: endInstantExclusive };
+  // Keep the list's default cap and the chart's 30-row policy. Statistics are
+  // aggregated separately by the server across the entire selected range.
+  const healthQuery = useDrivetrainHealth(vehicleIdStr);
+  const drivesQuery = useDrives(vehicleIdStr, driveWindow);
+  const statsQuery = useDrivingStats(vehicleIdStr, driveWindow);
+  const motorLatestQuery = useMotorLatest(vehicleId ?? 0, 5_000);
+  const motorHistoryQuery = useMotorHistory(vehicleId ?? 0, 200);
+  const { state: liveState, connected } = useVehicleLive(vehicleId ?? undefined);
 
-  const { data: health, isLoading: healthLoading } = useDrivetrainHealth(vehicleIdStr);
-  const { data: drives } = useDrives(vehicleIdStr);
-  const { data: stats } = useDrivingStats(vehicleIdStr);
-  const { data: motorLatest } = useMotorLatest(vehicleId ?? 0, 5_000);
-  const { data: motorHistory } = useMotorHistory(vehicleId ?? 0, 200);
-  const { state: liveState } = useVehicleLive(vehicleId ?? undefined);
+  const healthState = useDataState(healthQuery, { provenance: 'inferred' });
+  const drivesState = useDataState(drivesQuery, { provenance: 'historical' });
+  const statsState = useDataState(statsQuery, { provenance: 'historical' });
+  const motorLatestState = useDataState(motorLatestQuery);
+  const motorHistoryState = useDataState(motorHistoryQuery, { provenance: 'historical' });
 
-  const { unitPrefs } = useUnits();
-  const toDistanceDisplay = (value: number) => convertDistanceFromSI(value, unitPrefs.distance);
-  const toSpeedDisplay = (value: number) => convertSpeedFromSI(value, unitPrefs.speed);
-  const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
+  const health = healthQuery.data;
+  const stats = statsQuery.data;
+  const sensors = useMemo(() => sensorsFor(health), [health]);
+  const chartData = useMemo(
+    () => driveSeries(drivesQuery.data, startInstant, endInstantExclusive, formatDateShort),
+    [drivesQuery.data, startInstant, endInstantExclusive, formatDateShort],
+  );
+  const drivesEmpty = drivesState.hasData && chartData.length === 0;
+  const statsEmpty = statsState.status === 'unavailable' || (statsQuery.isSuccess && stats == null);
+  const power = useMemo(() => powerSummary(chartData), [chartData]);
+  const motorChartData = useMemo(
+    () => motorSeries(motorHistoryQuery.data, formatTime),
+    [motorHistoryQuery.data, formatTime],
+  );
 
-  const overallHealth = health?.overallHealth ?? 'good';
-  const healthScore = HEALTH_SCORE[overallHealth];
-
-  const sensors: TempSensor[] = useMemo(() => {
-    if (!health) return [];
-    return [
-      { key: 'frontMotor', labelKey: 'drivetrain.frontMotor', defaultLabel: 'Front Motor', value: health.frontMotorTempC, maxTemp: 150, color: '#06b6d4', icon: <Zap className="h-4 w-4" /> },
-      { key: 'rearMotor', labelKey: 'drivetrain.rearMotor', defaultLabel: 'Rear Motor', value: health.rearMotorTempC, maxTemp: 150, color: '#8b5cf6', icon: <Zap className="h-4 w-4" /> },
-      { key: 'inverter', labelKey: 'drivetrain.inverter', defaultLabel: 'Inverter', value: health.inverterTempC, maxTemp: 120, color: '#f59e0b', icon: <Cpu className="h-4 w-4" /> },
-      { key: 'battery', labelKey: 'drivetrain.battery', defaultLabel: 'Battery', value: health.batteryTempC, maxTemp: 60, color: '#10b981', icon: <BatteryCharging className="h-4 w-4" /> },
-    ];
-  }, [health]);
-
-  const chartData: ChartDataPoint[] = useMemo(() => {
-    if (!drives?.length) return [];
-    // Filter drives to selected date range; chart shows the resulting series
-    // (capped at 30 points so the trend stays readable on small viewports).
-    const startMs = new Date(`${startDate}T00:00:00`).getTime();
-    const endMs = new Date(`${endDate}T23:59:59`).getTime();
-    return drives
-      .filter((d) => {
-        const t = new Date(d.startTs).getTime();
-        return Number.isFinite(t) && t >= startMs && t <= endMs;
-      })
-      .slice()
-      .sort((a, b) => new Date(a.startTs).getTime() - new Date(b.startTs).getTime())
-      .slice(-30)
-      .map((d) => ({
-        date: formatDateShort(d.startTs),
-        powerMax: (d.avgPowerW ?? 0) / 1000,
-        powerMin: 0,
-        outsideTemp: d.outsideTempAvgC ?? null,
-        distance: toDistanceDisplay(d.distanceM),
-      }));
-  }, [drives, startDate, endDate, toDistanceDisplay, formatDateShort]);
-
-  const tempTrendData = useMemo(() => chartData.filter((d) => d.outsideTemp !== null), [chartData]);
-
-  const avgPowerMax = useMemo(() => {
-    if (!chartData.length) return 0;
-    return chartData.reduce((acc, d) => acc + d.powerMax, 0) / chartData.length;
-  }, [chartData]);
-
-  const peakPower = useMemo(() => {
-    if (!chartData.length) return 0;
-    return Math.max(...chartData.map((d) => d.powerMax));
-  }, [chartData]);
-
-  const minRegenPower = useMemo(() => {
-    if (!chartData.length) return 0;
-    return Math.min(...chartData.map((d) => d.powerMin));
-  }, [chartData]);
-
-  const motorChartData: MotorChartDataPoint[] = useMemo(() => {
-    const history = motorHistory ?? [];
-    if (history.length === 0) return [];
-    return history.map((s) => ({
-      time: s.ts ? formatTime(s.ts) : '',
-      stator: s.motor_temp_c_front != null ? toTemperatureDisplay(s.motor_temp_c_front) : null,
-      statorRel: s.motor_temp_c_rear != null ? toTemperatureDisplay(s.motor_temp_c_rear) : null,
-      statorRer: s.inverter_temp_c != null ? toTemperatureDisplay(s.inverter_temp_c) : null,
-      torque: s.torque_nm_front ?? s.torque_nm_rear ?? null,
-      speed: null, // no direct power signal in motor pivot; field unused by charts
-      axle: s.motor_rpm_front ?? s.motor_rpm_rear ?? null,
-    }));
-  }, [motorHistory, toTemperatureDisplay, toSpeedDisplay, formatTime]);
-
+  // Never supply a page-wide loading/error/empty gate: an independent failed
+  // source keeps every neighbor and shell reachable. Refresh failures retain
+  // their own data and expose retry next to that source's content.
   return (
-    <PageContainer
+    <PageLayout
       title={t('drivetrain.title', 'Drivetrain Health')}
       subtitle={t('drivetrain.subtitle', 'Motor, inverter, and battery thermal status')}
-      loading={healthLoading}
-      error={null}
-      actions={
-        <div className="flex flex-wrap items-center gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start: startDate, end: endDate }}
-            onChange={(r) => setRangeBatch({ from: r.start, to: r.end })}
-            align="end"
-            triggerTestId="drivetrain-health-range-picker"
-          />
-        </div>
-      }
+      query={healthQuery}
+      busy={[healthQuery, drivesQuery, statsQuery, motorLatestQuery, motorHistoryQuery].some(query => query.isFetching)}
+      className="w-full min-w-0"
     >
-      {health ? (
-        <>
-          <HealthOverview overallHealth={overallHealth} healthScore={healthScore} motorStatus={health.motorStatus} />
-          <HealthGaugeGrid overallHealth={overallHealth} healthScore={healthScore} motorStatus={health.motorStatus} sensors={sensors} stats={stats} />
-          <TemperatureGauges sensors={sensors} />
-          <TemperatureMetricCards sensors={sensors} overallHealth={overallHealth} healthScore={healthScore} peakPower={peakPower} />
-          <ThermalLoadPanel sensors={sensors} peakPower={peakPower} avgPowerMax={avgPowerMax} stats={stats} />
-          {motorLatest && <LiveMotorStatus motorLatest={motorLatest} isolationResistance={liveState.isolationResistance} />}
-          <StatorTempChart data={motorChartData} />
-          <TorqueHistoryChart data={motorChartData} />
-          <TemperatureTrendChart data={tempTrendData} />
-          <PowerOutputChart data={chartData} />
-          <HealthRecommendations overallHealth={overallHealth} />
-          <DetailCards health={health} peakPower={peakPower} avgPowerMax={avgPowerMax} minRegenPower={minRegenPower} stats={stats} />
-        </>
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('drivetrain.noData', 'No drivetrain health data available yet')} />
-      )}
-    </PageContainer>
+      <FadeIn className="min-w-0 space-y-6">
+        {/* 1–3: overview, complete metric band, health gauge, motor details, stats. */}
+        <DrivetrainSummary
+          health={health} stats={stats} sensors={sensors} power={power}
+          healthState={healthState} statsState={statsState} drivesState={drivesState}
+          healthLoading={healthQuery.isLoading} statsLoading={statsQuery.isLoading}
+        />
+
+        {/* 4: both thermal sections; source-independent power/stats stay visible. */}
+        <ThermalPanels
+          sensors={sensors} power={power} stats={stats}
+          healthState={healthState} statsState={statsState} drivesState={drivesState}
+          loading={healthQuery.isLoading}
+          drivesLoading={drivesQuery.isLoading} drivesEmpty={drivesEmpty}
+          statsLoading={statsQuery.isLoading} statsEmpty={statsEmpty}
+        />
+
+        {/* 5: all thirteen motor readings and original isolation policy. */}
+        <LiveMotorPanel
+          motorLatest={motorLatestQuery.data} isolationResistance={liveState.isolationResistance}
+          state={motorLatestState} loading={motorLatestQuery.isLoading} connected={connected}
+        />
+
+        {/* 6: all four charts, original series IDs/legend preferences and actions. */}
+        <ChartPanels
+          motorRows={motorChartData} driveRows={chartData}
+          motorState={motorHistoryState} drivesState={drivesState}
+          motorLoading={motorHistoryQuery.isLoading} drivesLoading={drivesQuery.isLoading}
+        />
+        <HistoryRecords
+          motorRows={motorChartData} driveRows={chartData}
+          motorState={motorHistoryState} drivesState={drivesState}
+          motorLoading={motorHistoryQuery.isLoading} drivesLoading={drivesQuery.isLoading}
+        />
+
+        {/* 7: every original detail and exact specialist recommendation producer. */}
+        <DetailPanels
+          health={health} stats={stats} sensors={sensors} power={power}
+          healthState={healthState} drivesState={drivesState} statsState={statsState}
+          loading={healthQuery.isLoading}
+          drivesLoading={drivesQuery.isLoading} drivesEmpty={drivesEmpty}
+          statsLoading={statsQuery.isLoading} statsEmpty={statsEmpty}
+        />
+        <MethodologyPanel />
+      </FadeIn>
+    </PageLayout>
   );
 }

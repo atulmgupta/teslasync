@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getSettings } from '@/api/settings'
 import type { AppSettings } from '@/api/types'
@@ -6,6 +6,12 @@ import { setGlobalPrecision, setGlobalLocale } from '../lib/numberFormat'
 import { resolveLocale } from '../lib/locale'
 import { subscribe } from '../lib/broadcast'
 import { TOPICS } from '../lib/broadcastTopics'
+import { useDataState } from './useDataState'
+import { fmtNumber } from '@/lib/numberFormat'
+import {
+  formatDistance, formatSpeed, formatEnergy, formatPower,
+  type UnitPref,
+} from '@/lib/unitConversion'
 
 // Re-export per-channel notification sound preferences so callers can
 // import everything settings-related from `@/hooks/useSettings`. The
@@ -57,37 +63,90 @@ const defaults: AppSettings = {
   ai_cost_cap_cents: 0,
 }
 
+const publicUnitPrefs: UnitPref = {
+  distance: 'km', speed: 'km/h', temperature: '°C', pressure: 'bar',
+  energy: 'kWh', duration: 'h', power: 'kW', locale: 'en-US', precision: 2,
+}
+
+/**
+ * Public reports use an explicit display context, not authenticated settings,
+ * formatter globals, broadcast subscriptions or persisted recipient preferences.
+ */
+export function usePublicDisplayFormatting(context: UnitPref = publicUnitPrefs) {
+  const { distance, speed, temperature, pressure, energy, duration, power, locale, precision, emptyDisplay } = context
+  return useMemo(() => {
+    const unitPrefs: UnitPref = {
+      distance, speed, temperature, pressure, energy, duration, power,
+      locale: resolveLocale(locale ?? publicUnitPrefs.locale),
+      precision: sanitizePrecision(precision),
+      emptyDisplay,
+    }
+    return {
+      unitPrefs,
+      fmtNumber: (value: unknown, decimals = unitPrefs.precision) =>
+        fmtNumber(value, decimals, unitPrefs.locale),
+      formatDistance: (value: number | null | undefined, options?: Parameters<typeof formatDistance>[2]) =>
+        formatDistance(value, unitPrefs, options),
+      formatSpeed: (value: number | null | undefined, options?: Parameters<typeof formatSpeed>[2]) =>
+        formatSpeed(value, unitPrefs, options),
+      formatEnergy: (value: number | null | undefined, options?: Parameters<typeof formatEnergy>[2]) =>
+        formatEnergy(value, unitPrefs, options),
+      formatPower: (value: number | null | undefined, options?: Parameters<typeof formatPower>[2]) =>
+        formatPower(value, unitPrefs, options),
+    }
+  }, [distance, speed, temperature, pressure, energy, duration, power, locale, precision, emptyDisplay])
+}
+
+/**
+ * Clamp the backend `decimal_precision` to a value that is always safe to
+ * hand to `Number.prototype.toFixed` / `Intl.NumberFormat` — both throw a
+ * `RangeError` outside 0..20 or on a non-finite input. Mirrors the clamp
+ * inside `setGlobalPrecision` so the value returned to consumers never
+ * diverges from the one pushed into the module-level formatter globals.
+ */
+function sanitizePrecision(v: number | null | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 2
+  return Math.max(0, Math.min(20, Math.trunc(v)))
+}
+
 /**
  * React hook providing application settings.
  *
- * Fetches settings from the API (cached for 5 min) and returns settings state
+ * Fetches settings from the API (cached for 5 min, revalidated on mount) and returns settings state
  * plus non-conversion settings-derived flags/labels. Measurement display
  * conversion lives in `useUnits`; currency/cost formatting lives in
  * `useFormatting`.
  */
 export function useSettings() {
-  const { data: settings, refetch } = useQuery({
+  const query = useQuery({
     queryKey: ['settings'],
-    queryFn: getSettings,
+    queryFn: ({ signal }) => getSettings(signal),
     staleTime: 5 * 60 * 1000,
+    refetchOnMount: 'always',
     retry: 1,
   })
+  const { data: settings, refetch } = query
+  const settingsState = useDataState(query)
+  const settingsUnavailable = !settingsState.hasData || settings == null
 
-  const raw = settings ?? defaults
   // Backend may return `locale: ''` when the column has never been
   // written. `??` does NOT catch empty strings, so any consumer that
   // does `settings.locale ?? 'en-US'` (or passes it directly to
   // `Intl.NumberFormat`) would break. Normalise once, here, so every
-  // downstream consumer sees a valid BCP-47 tag.
-  const s: AppSettings = raw.locale && raw.locale.trim().length > 0
-    ? raw
-    : { ...raw, locale: defaults.locale }
-  const decimals = s.decimal_precision ?? 2
-  const locale = resolveLocale(s.locale)
-  const density: 'compact' | 'comfortable' | 'spacious' =
-    s.ui_density === 'compact' || s.ui_density === 'spacious' ? s.ui_density : 'comfortable'
+  // downstream consumer sees a valid BCP-47 tag. Memoised on the raw
+  // query object so `s` (and everything derived from it) keeps a stable
+  // reference across renders that don't change settings.
+  const s: AppSettings = useMemo(() => {
+    const raw = settings ?? defaults
+    return raw.locale && raw.locale.trim().length > 0
+      ? raw
+      : { ...raw, locale: defaults.locale }
+  }, [settings])
 
-    // Sync global precision/locale after render so formatters stay aligned with settings.
+  const decimals = sanitizePrecision(s.decimal_precision)
+  const locale = resolveLocale(s.locale)
+
+  // Sync global precision/locale after render so formatters stay aligned with settings.
   useEffect(() => {
     setGlobalPrecision(decimals)
     setGlobalLocale(locale)
@@ -101,20 +160,26 @@ export function useSettings() {
     })
   }, [refetch])
 
-  const isMiles = s.unit_of_length === 'mi'
-  const isFahrenheit = s.unit_of_temp === 'F'
-  const isPSI = (s.unit_of_pressure ?? 'bar') === 'psi'
-
-  const rangeType = s.preferred_range as 'rated' | 'ideal'
-
-  return {
-    settings: s,
-    isMiles,
-    isFahrenheit,
-    isPSI,
-    decimals,
-    locale,
-    density,
-    rangeType,
-  }
+  return useMemo(() => {
+    const density: 'compact' | 'comfortable' | 'spacious' =
+      s.ui_density === 'compact' || s.ui_density === 'spacious' ? s.ui_density : 'comfortable'
+    // `preferred_range` is a free-form string on the wire; validate it at
+    // the boundary instead of blind-casting so an empty/unknown value
+    // degrades to the 'rated' default rather than leaking an invalid union
+    // member to consumers (mirrors the `density` guard above).
+    const rangeType: 'rated' | 'ideal' = s.preferred_range === 'ideal' ? 'ideal' : 'rated'
+    return {
+      settings: s,
+      settingsState,
+      settingsUnavailable,
+      refetch,
+      isMiles: s.unit_of_length === 'mi',
+      isFahrenheit: s.unit_of_temp === 'F',
+      isPSI: (s.unit_of_pressure ?? 'bar') === 'psi',
+      decimals,
+      locale,
+      density,
+      rangeType,
+    }
+  }, [s, decimals, locale, settingsState, settingsUnavailable, refetch])
 }

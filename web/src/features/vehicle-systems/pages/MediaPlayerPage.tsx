@@ -1,54 +1,44 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useQuery } from '@tanstack/react-query';
+import type { TFunction } from 'i18next';
 import {
   Music, Disc3, Radio, Bluetooth, Podcast,
-  Headphones, Volume2, ListMusic, BarChart3, AlertCircle,
+  Headphones, Volume2, BarChart3, AlertCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { typography } from '@/lib/tokens';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel } from '@/components/ui/GlassPanel';
-import { Badge } from '@/components/ui/Badge';
-import { DataTable, type Column } from '@/components/ui/DataTable';
-import { RangePicker, VehicleSelect } from '@/components/forms';
-import { useRangeState } from '@/hooks/useRangeState';
-import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
-import { MetricCard } from '@/components/data-display/MetricCard';
-import { TimeStamp } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback/EmptyState';
-import { AlertBanner } from '@/components/feedback';
-import { getErrorMessage } from '@/lib/errorMessage';
-import { FadeIn } from '@/components/motion/FadeIn';
-import { RadialGauge } from '@/components/charts/RadialGauge';
-import { ChartTooltip } from '@/components/charts/ChartTooltip';
+import { CardGrid, PageLayout, LayoutCard } from '@/components/layout';
 import {
-  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
-  ResponsiveContainer, PieChart, Pie, Cell,
-  ChartGradient, chartGrid, axisTickSm, CHART_COLORS,
+  Badge, DataTable, Text, Caption, Icon, type Column,
+} from '@/components/ui';
+
+import { KVList, TimeStamp } from '@/components/data-display';
+import { EmptyState, AlertBanner, Skeleton, QueryError } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
+import {
+  LinearGauge, ChartTooltip, ChartGradient, chartGrid, axisTickSm, CHART_COLORS,
+  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  PieChart, Pie, Cell, EmbeddedChart,
 } from '@/components/charts';
+
+import { useMedia, useMediaHistory } from '@/api/hooks/useVehicleSystems';
+import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import { useRangeState } from '@/hooks/useRangeState';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { formatDateTime } from '@/lib/dateFormat';
-import { fmtInt, fmtNumber } from '@/lib/numberFormat';
-import { request } from '@/api/client';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { fmtNumber } from '@/lib/numberFormat';
+import { getErrorMessage } from '@/lib/errorMessage';
+import type { MediaSnapshot } from '@/api/types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { deriveDataState } from '@/api/dataState';
+import { VehicleSourceContent } from '../components/VehicleSourceContent';
+import { VehicleSourcePause } from '../components/VehicleSourcePause';
+import {
+  MediaSlot, MediaStats, finiteReading, playbackProgress,
+} from '../components/media-player-modernization';
 
 /* ── Types ─────────────────────────────────────────────────────── */
-
-interface MediaSnapshot {
-  id: number;
-  playback_status?: string;
-  playback_source?: string;
-  now_playing_title?: string;
-  now_playing_artist?: string;
-  now_playing_album?: string;
-  now_playing_station?: string;
-  now_playing_elapsed?: number;
-  now_playing_duration?: number;
-  audio_volume?: number;
-  audio_volume_max?: number;
-  audio_volume_increment?: number;
-  created_at: string;
-}
 
 interface SourceSlice {
   name: string;
@@ -58,136 +48,148 @@ interface SourceSlice {
 
 /* ── Constants ─────────────────────────────────────────────────── */
 
-const PRESET_IDS = ['today', '7d', '30d', '90d', 'mtd', 'ytd', 'all'];
+
+const VOLUME_FALLBACK_MAX = 11;
 
 /* ── Helpers ───────────────────────────────────────────────────── */
 
+function formatVolumeLevel(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? fmtNumber(value) : '—';
+}
+
+function reportedTitle(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+/** Milliseconds → `m:ss` play-time label. Non-finite/negative input clamps to
+ *  `0:00` so a malformed elapsed/duration never renders `-1:-01`. */
 function fmtPlayTime(ms: number): string {
-  const totalSec = Math.floor(ms / 1000);
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  const totalSec = Math.floor(safeMs / 1000);
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-function sourceIcon(source: string) {
+/** Source identity comes from the glyph and label, not decorative status hues. */
+function SourceIcon({ source }: { source: string }) {
   const s = (source ?? '').toLowerCase();
-  if (s.includes('spotify')) return <Disc3 className="h-4 w-4 text-green-400" />;
-  if (s.includes('bluetooth')) return <Bluetooth className="h-4 w-4 text-blue-400" />;
-  if (s.includes('radio') || s.includes('fm') || s.includes('am'))
-    return <Radio className="h-4 w-4 text-amber-400" />;
-  if (s.includes('podcast')) return <Podcast className="h-4 w-4 text-purple-400" />;
-  return <Headphones className="h-4 w-4 text-cyan-400" />;
+  const icon = s.includes('spotify') ? Disc3
+    : s.includes('bluetooth') ? Bluetooth
+    : s.includes('radio') || s.includes('fm') || s.includes('am') ? Radio
+    : s.includes('podcast') ? Podcast
+    : Headphones;
+  return <Icon icon={icon} className={typography.color.secondary} />;
 }
 
 function statusVariant(status: string): 'success' | 'warning' | 'neutral' {
-  const s = (status ?? '').toLowerCase();
-  if (s.includes('playing')) return 'success';
-  if (s.includes('paused')) return 'warning';
+  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (s === 'playing') return 'success';
+  if (s === 'paused') return 'warning';
   return 'neutral';
 }
 
-function statusLabel(status: string, t: (k: string) => string): string {
-  const s = (status ?? '').toLowerCase();
-  if (s.includes('playing')) return t('Playing');
-  if (s.includes('paused')) return t('Paused');
-  return t('Stopped');
+function statusLabel(status: string, t: TFunction): string {
+  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (!s) return t('media.modernization.unknownStatus', 'Unknown status');
+  if (s === 'playing') return t('media.status.playing', 'Playing');
+  if (s === 'paused') return t('media.status.paused', 'Paused');
+  if (s === 'stopped') return t('media.status.stopped', 'Stopped');
+  return status;
 }
 
 /* ── Component ─────────────────────────────────────────────────── */
 
 export default function MediaPlayerPage() {
+  const { fmtNumber, fmtInt, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
+  const { formatDateTime } = useDateFormat();
   const { t } = useTranslation();
-  usePageTitle(t('Media Player'));
+  usePageTitle(t('media.title', 'Media player'));
 
   const { vehicleId } = useSelectedVehicle();
-  const { start, end, setRange } = useRangeState({
+  const activeId = vehicleId != null ? String(vehicleId) : '';
+  const hasVehicle = activeId !== '';
+
+  const { startInstant, endInstantExclusive } = useRangeState({
     persistKey: 'media-player.range',
     defaultPresetId: '7d',
   });
-  const [tableSortKey, setTableSortKey] = useState('created_at');
+
+  const [tableSortKey, setTableSortKey] = useState<string>('created_at');
   const [tableSortDir, setTableSortDir] = useState<'asc' | 'desc'>('desc');
+  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<(string | number)[]>([]);
 
-  /* ── Queries ──────────────────────────────────────────────── */
+  /* ── Queries (via @/api/hooks) ────────────────────────────── */
 
-  const activeId = vehicleId != null ? String(vehicleId) : '';
-
-  const {
-    data: latest,
-    isLoading: latestLoading,
-    error: latestError,
-  } = useQuery({
-    queryKey: ['media', 'latest', activeId],
-    queryFn: () => request<MediaSnapshot>(`/media/latest?vehicle_id=${activeId}`),
-    enabled: !!activeId,
-    refetchInterval: 10_000,
+  const mediaQuery = useMedia(activeId);
+  const historyQuery = useMediaHistory(activeId, {
+    start: startInstant, end: endInstantExclusive,
   });
 
-  const { data: history, isLoading: historyLoading, error: historyError } = useQuery({
-    queryKey: ['media', 'history', activeId],
-    queryFn: () => request<MediaSnapshot[]>(`/media?vehicle_id=${activeId}&limit=500`),
-    enabled: !!activeId,
-  });
+  const latest = mediaQuery.data ?? null;
+  const history = historyQuery.data ?? [];
+  const mediaSource = deriveDataState({ ...mediaQuery, data: mediaQuery.data ?? undefined });
+  const historySource = deriveDataState(historyQuery, { provenance: 'historical' });
+  const anyError = mediaSource.fatalError ?? historySource.fatalError;
+  const mediaState = {
+    retained: mediaSource.refreshError != null || (mediaSource.hasData && mediaSource.isRefreshBlocked),
+    loading: mediaQuery.isLoading && !mediaSource.hasData,
+    fatal: mediaSource.fatalError != null,
+    available: mediaSource.hasData,
+  };
+  const historyState = {
+    retained: historySource.refreshError != null || (historySource.hasData && historySource.isRefreshBlocked),
+    loading: historyQuery.isLoading && !historySource.hasData,
+    fatal: historySource.fatalError != null,
+    available: historySource.hasData,
+  };
 
-  const anyError = [latestError, historyError].find(Boolean);
+  /* ── History inside the shared half-open interval ────────── */
 
-  const isLoading = latestLoading || historyLoading;
-
-  /* ── Filtered history ─────────────────────────────────────── */
-
-  const filtered = useMemo(() => {
-    if (!history?.length) return [];
-    const startMs = new Date(`${start}T00:00:00`).getTime();
-    const endMs = new Date(`${end}T23:59:59.999`).getTime();
+  const filtered = useMemo<MediaSnapshot[]>(() => {
+    if (!history.length) return [];
+    const startMs = Date.parse(startInstant);
+    const endMs = Date.parse(endInstantExclusive);
     return history.filter((s) => {
-      const t = new Date(s.created_at).getTime();
-      return t >= startMs && t <= endMs;
+      const ts = Date.parse(s.created_at ?? s.ts ?? '');
+      return Number.isFinite(ts) && ts >= startMs && ts < endMs;
     });
-  }, [history, start, end]);
-
-  /* ── Derived stats ────────────────────────────────────────── */
-
-  const stats = useMemo(() => {
-    if (!filtered.length)
-      return { uniqueTracks: 0, topSource: '--', avgVolume: 0 };
-
-    const titles = new Set(
-      filtered.map((s) => s.now_playing_title).filter(Boolean),
-    );
-
-    const sources = filtered.reduce<Record<string, number>>((acc, s) => {
-      if (s.playback_source)
-        acc[s.playback_source] = (acc[s.playback_source] ?? 0) + 1;
-      return acc;
-    }, {});
-
-    const topSource =
-      Object.entries(sources).sort((a, b) => b[1] - a[1])[0]?.[0] ?? '--';
-
-    const avgVol =
-      filtered.reduce((sum, s) => sum + (s.audio_volume ?? 0), 0) / filtered.length;
-
-    return { uniqueTracks: titles.size, topSource, avgVolume: avgVol };
-  }, [filtered]);
+  }, [history, startInstant, endInstantExclusive]);
 
   /* ── Volume chart data ────────────────────────────────────── */
 
   const volumeChartData = useMemo(() => {
     if (!filtered.length) return [];
-    const sorted = [...filtered].sort(
-      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-    );
-    return sorted.map((s) => ({
-      time: formatDateTime(s.created_at),
-      volume: s.audio_volume ?? 0,
-    }));
-  }, [filtered]);
+    // Drop snapshots without a volume reading (same predicate as the Avg
+    // Volume KPI above): charting a missing field as 0 drew phantom drops to
+    // silence that the KPI deliberately excludes.
+    return [...filtered]
+      .filter(
+        (s): s is MediaSnapshot & { audio_volume: number; created_at: string } =>
+          typeof s.created_at === 'string' && Number.isFinite(Date.parse(s.created_at))
+          && typeof s.audio_volume === 'number' && Number.isFinite(s.audio_volume),
+      )
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+      .map((s) => ({ time: formatDateTime(s.created_at), volume: s.audio_volume }));
+  }, [filtered, formatDateTime]);
+
+  /* ── Volume axis ceiling ──────────────────────────────────── */
+  // Derive the Y-axis max from the data actually being charted so historical
+  // peaks are never clipped when the latest snapshot is missing or reports a
+  // smaller max than a past reading. Always at least the fallback so a flat
+  // low-volume series still renders against a sensible scale.
+  const volumeAxisMax = useMemo(() => {
+    const dataMax = volumeChartData.reduce((m, d) => Math.max(m, d.volume ?? 0), 0);
+    const knownMax = Math.max(dataMax, finiteReading(latest?.audio_volume_max) ? latest.audio_volume_max : 0);
+    return knownMax > 0 ? knownMax : VOLUME_FALLBACK_MAX;
+  }, [volumeChartData, latest?.audio_volume_max]);
 
   /* ── Source distribution ──────────────────────────────────── */
 
   const sourceData = useMemo<SourceSlice[]>(() => {
     if (!filtered.length) return [];
     const counts = filtered.reduce<Record<string, number>>((acc, s) => {
-      const src = s.playback_source || 'Unknown';
+      const src = s.playback_source || t('media.unknownSource', 'Unknown');
       acc[src] = (acc[src] ?? 0) + 1;
       return acc;
     }, {});
@@ -198,7 +200,7 @@ export default function MediaPlayerPage() {
         value,
         color: CHART_COLORS[i % CHART_COLORS.length],
       }));
-  }, [filtered]);
+  }, [filtered, t]);
 
   /* ── Table columns ────────────────────────────────────────── */
 
@@ -206,56 +208,69 @@ export default function MediaPlayerPage() {
     () => [
       {
         key: 'created_at',
-        header: t('Time'),
+        header: t('media.col.time', 'Time'),
         sortable: true,
         render: (row) => (
-          <TimeStamp value={row.created_at} className="text-[var(--text-secondary)] text-xs whitespace-nowrap" />
+          <TimeStamp
+            value={row.created_at}
+            className={cn('whitespace-nowrap', typography.size.xs, typography.color.secondary)}
+          />
         ),
       },
       {
         key: 'now_playing_title',
-        header: t('Track'),
+        filterValue: (row) => reportedTitle(row.now_playing_title),
+        header: t('media.col.track', 'Track'),
         sortable: true,
         render: (row) => (
-          <span className="truncate max-w-[200px] block font-medium text-[var(--text-primary)]">
-            {row.now_playing_title || '--'}
-          </span>
+          <Text as="span" size="sm" weight="medium" color="primary" className="block max-w-[200px] truncate">
+            {reportedTitle(row.now_playing_title) ?? '—'}
+          </Text>
         ),
       },
       {
         key: 'now_playing_artist',
-        header: t('Artist'),
+        filterValue: (row) => row.now_playing_artist || null,
+        header: t('media.col.artist', 'Artist'),
         sortable: true,
         render: (row) => (
-          <span className="truncate max-w-[160px] block text-[var(--text-secondary)]">
-            {row.now_playing_artist || '--'}
-          </span>
+          <Text as="span" size="sm" color="secondary" className="block max-w-[160px] truncate">
+            {row.now_playing_artist || '—'}
+          </Text>
         ),
       },
       {
         key: 'playback_source',
-        header: t('Source'),
+        filterValue: (row) => row.playback_source || null,
+        header: t('media.col.source', 'Source'),
         sortable: true,
         render: (row) => (
           <span className="flex items-center gap-1.5">
-            {sourceIcon(row.playback_source ?? '')}
-            <span className="text-[var(--text-secondary)]">{row.playback_source || '--'}</span>
+            <SourceIcon source={row.playback_source ?? ''} />
+            <Text as="span" size="sm" color="secondary">
+              {row.playback_source || '—'}
+            </Text>
           </span>
         ),
       },
       {
         key: 'audio_volume',
-        header: t('Volume'),
+        align: 'right',
+        filterValue: (row) => row.audio_volume == null ? null : `${row.audio_volume}:${row.audio_volume_max ?? ''}`,
+        filterValueLabel: (_value, row) => row.audio_volume == null ? '—' : `${formatVolumeLevel(row.audio_volume)}/${formatVolumeLevel(row.audio_volume_max)}`,
+        header: t('media.col.volume', 'Volume'),
         sortable: true,
         render: (row) => (
-          <span className="text-cyan-400">
-            {row.audio_volume ?? '—'}/{row.audio_volume_max ?? '—'}
-          </span>
+          <Text as="span" variant="body" className="tabular-nums">
+            {formatVolumeLevel(row.audio_volume)}/{formatVolumeLevel(row.audio_volume_max)}
+          </Text>
         ),
       },
       {
         key: 'playback_status',
-        header: t('Status'),
+        filterValue: (row) => row.playback_status || null,
+        filterValueLabel: (_value, row) => statusLabel(row.playback_status ?? '', t),
+        header: t('media.col.status', 'Status'),
         sortable: true,
         render: (row) => (
           <Badge variant={statusVariant(row.playback_status ?? '')} size="sm">
@@ -264,10 +279,10 @@ export default function MediaPlayerPage() {
         ),
       },
     ],
-    [t],
+    [t, displayPrecision, displayLocale],
   );
 
-  /* ── Table sort handler ───────────────────────────────────── */
+  /* ── Sorting ──────────────────────────────────────────────── */
 
   const handleSort = (key: string) => {
     if (key === tableSortKey) {
@@ -287,292 +302,446 @@ export default function MediaPlayerPage() {
         return tableSortDir === 'asc' ? aVal - bVal : bVal - aVal;
       const aStr = String(aVal ?? '');
       const bStr = String(bVal ?? '');
-      return tableSortDir === 'asc'
-        ? aStr.localeCompare(bStr)
-        : bStr.localeCompare(aStr);
+      return tableSortDir === 'asc' ? aStr.localeCompare(bStr) : bStr.localeCompare(aStr);
     });
     return data;
   }, [filtered, tableSortKey, tableSortDir]);
 
-  /* ── Derived state ────────────────────────────────────────── */
+  /* ── Derived play state ───────────────────────────────────── */
 
-  const isPlaying = latest?.playback_status?.toLowerCase().includes('playing');
-  const progressPct =
-    latest?.now_playing_duration && latest.now_playing_duration > 0
-      ? ((latest.now_playing_elapsed ?? 0) / latest.now_playing_duration) * 100
-      : 0;
+  const progress = playbackProgress(latest);
+
+  const noVehicleState = (icon: ReactNode, message: string) => (
+    <EmptyState /* no-action: awaiting a vehicle selection — no recovery action */
+      icon={icon}
+      message={message}
+    />
+  );
 
   /* ── Render ───────────────────────────────────────────────── */
 
   return (
-    <PageContainer
-      title={t('Media Player')}
-      subtitle={t('Now playing, volume, and listening history')}
-      loading={isLoading}
-      error={latestError as Error | null}
-      actions={
-        <div className="flex flex-wrap items-center gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start, end }}
-            onChange={(r) => setRange(r)}
-            presetIds={PRESET_IDS}
-            align="end"
-            triggerTestId="media-player-range"
-          />
-        </div>
-      }
+    <PageLayout
+      title={t('media.title', 'Media player')}
+      subtitle={t('media.subtitle', 'Now playing, volume, and listening history')}
+      query={[mediaQuery, historyQuery]}
+      busy={mediaQuery.isFetching || historyQuery.isFetching}
     >
       {anyError && (
-        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" />}>
+        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" aria-hidden="true" />}>
           {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
         </AlertBanner>
       )}
+      {(mediaState.retained || historyState.retained) && (
+        <Caption role="status">
+          {mediaSource.refreshError || historySource.refreshError
+            ? t('media.modernization.retained', 'Refresh failed; previously loaded data remains visible for the affected source.')
+            : t('dataState.refreshBlocked.message', 'The device is offline, so this section is showing the last values it received.')}
+        </Caption>
+      )}
 
-      {/* ── Now Playing card ─────────────────────────────────── */}
+      {/* ── Row 1 — Now Playing hero + Volume gauge ──────────── */}
       <FadeIn>
-        <GlassPanel glow={isPlaying ? 'cyan' : 'none'} className="p-6">
-          <div className="flex items-start gap-6">
-            {/* Album art placeholder */}
-            <div
-              className={cn(
-                'flex h-28 w-28 shrink-0 items-center justify-center rounded-xl bg-gray-800/60',
-                isPlaying && 'animate-pulse',
-              )}
-            >
-              <Music className="h-12 w-12 text-cyan-400/60" />
-            </div>
-
-            {/* Track info */}
-            <div className="flex-1 min-w-0 space-y-2">
-              <div className="flex items-center gap-3">
-                <h2 className="text-xl font-bold text-[var(--text-primary)] truncate">
-                  {latest?.now_playing_title || t('No track')}
-                </h2>
-                {latest?.playback_status && (
-                  <Badge
-                    variant={statusVariant(latest.playback_status)}
-                    dot
-                  >
-                    {statusLabel(latest.playback_status, t)}
-                  </Badge>
-                )}
+        <section aria-label={t('media.nowPlayingSection', 'Now playing')}>
+        {hasVehicle && latest != null && (
+          <Caption className="mb-3 break-words">
+            {t('media.modernization.retrievedAt', 'Media retrieved at')}:{' '}
+            <TimeStamp value={mediaSource.updatedAt} format="absolute" />
+            {' · '}
+            {t('media.modernization.measurementTimeUnavailable', 'Measurement time unavailable; the latest media response does not include observation timestamps.')}
+          </Caption>
+        )}
+        <CardGrid label={t('media.nowPlayingSection', 'Now playing')} items={[
+          { id: 'media-now-playing', size: 'half', content: <MediaSlot>
+          {/* Now Playing — retained metadata in the shared packed layout */}
+          <LayoutCard title={t('media.nowPlaying', 'Now playing')}>
+            <VehicleSourceContent source={mediaSource} enabled={hasVehicle}
+              label={t('media.nowPlaying', 'Now playing')}>
+            {!hasVehicle ? (
+              noVehicleState(
+                <Music className="h-8 w-8" />,
+                t('media.selectVehicle', 'Select a vehicle to see what’s playing'),
+              )
+            ) : mediaSource.isRefreshBlocked && !mediaSource.hasData ? (
+              <VehicleSourcePause label={t('media.nowPlaying', 'Now playing')}
+                message={t('dataSources.status.pausedOffline', 'Paused offline')}
+                retained={false} onRetry={() => { mediaSource.retry?.(); }} />
+            ) : mediaQuery.isLoading && !latest ? (
+              <div className="flex items-start gap-4 sm:gap-6">
+                <div className="h-16 w-16 shrink-0 rounded-xl bg-[var(--surface-3)] sm:h-28 sm:w-28" aria-hidden="true" />
+                <div className="flex-1 space-y-3 py-1">
+                  <Skeleton width="60%" height={20} />
+                  <Skeleton width="40%" height={14} />
+                  <Skeleton width="30%" height={12} />
+                </div>
               </div>
-
-              <p className="text-sm text-[var(--text-secondary)] truncate">
-                {latest?.now_playing_artist || t('Unknown artist')}
-                {latest?.now_playing_album
-                  ? ` — ${latest.now_playing_album}`
-                  : ''}
-              </p>
-
-              {latest?.now_playing_station && (
-                <p className="text-xs text-[var(--text-muted)] truncate">
-                  {latest.now_playing_station}
-                </p>
-              )}
-
-              {/* Source */}
-              {latest?.playback_source && (
-                <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-                  {sourceIcon(latest.playback_source)}
-                  <span>{latest.playback_source}</span>
+            ) : mediaState.fatal ? (
+              <QueryError
+                error={mediaQuery.error}
+                onRetry={() => mediaQuery.refetch()}
+                resourceName={t('media.resource', 'Media')}
+              />
+            ) : !latest ? (
+              <EmptyState message={t('media.modernization.noSnapshot', 'No media snapshot available')}
+                action={{ label: t('common.refresh', 'Refresh'), onClick: () => { void mediaQuery.refetch(); } }} />
+            ) : (
+              <div className="flex items-start gap-4 sm:gap-6">
+                {/* Album-art placeholder */}
+                <div
+                  className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-2)] sm:h-28 sm:w-28"
+                  aria-hidden="true"
+                >
+                  <Music className="h-8 w-8 text-[var(--text-secondary)] sm:h-12 sm:w-12" />
                 </div>
-              )}
 
-              {/* Progress bar */}
-              {latest?.now_playing_duration ? (
-                <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)] pt-1">
-                  <span className="tabular-nums">
-                    {fmtPlayTime(latest.now_playing_elapsed ?? 0)}
-                  </span>
-                  <div className="flex-1 h-1.5 bg-gray-700 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-cyan-400 rounded-full transition-all duration-slow"
-                      style={{ width: `${progressPct}%` }}
-                    />
+                {/* Track info */}
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Text as="p" size="lg" weight="bold" color="primary" className="break-words">
+                      {reportedTitle(latest.now_playing_title)
+                        ?? t('media.modernization.unknownReading', 'No reading reported')}
+                    </Text>
+                    <Badge variant={statusVariant(latest.playback_status ?? '')} dot>
+                      {statusLabel(latest.playback_status ?? '', t)}
+                    </Badge>
                   </div>
-                  <span className="tabular-nums">
-                    {fmtPlayTime(latest.now_playing_duration)}
-                  </span>
+
+                  <Text as="p" size="sm" color="secondary" className="break-words">
+                    {latest?.now_playing_artist || t('media.unknownArtist', 'Unknown artist')}
+                    {latest?.now_playing_album ? ` — ${latest.now_playing_album}` : ''}
+                  </Text>
+
+                  {latest?.now_playing_station && (
+                    <Text as="p" variant="caption" className="break-words">
+                      {latest.now_playing_station}
+                    </Text>
+                  )}
+
+                  {latest?.playback_source && (
+                    <div className="flex items-center gap-1.5">
+                      <SourceIcon source={latest.playback_source} />
+                      <Text as="span" variant="bodySm">
+                        {latest.playback_source}
+                      </Text>
+                    </div>
+                  )}
+
+                  {latest?.now_playing_duration != null || latest?.now_playing_elapsed != null ? (
+                    <div
+                      className="flex items-center gap-2 pt-1"
+                      role={progress ? 'progressbar' : undefined}
+                      aria-label={t('media.progress', 'Playback progress')}
+                      aria-valuemin={progress ? 0 : undefined}
+                      aria-valuemax={progress?.durationSec}
+                      aria-valuenow={progress?.elapsedSec}
+                    >
+                      <Text as="span" variant="caption" className="tabular-nums">
+                        {finiteReading(latest.now_playing_elapsed) ? fmtPlayTime(latest.now_playing_elapsed) : '—'}
+                      </Text>
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-3)]">
+                        <div
+                          className="h-full rounded-full bg-[var(--theme-primary)] motion-safe:transition-all duration-slow"
+                          style={{ width: `${progress?.percent ?? 0}%` }}
+                        />
+                      </div>
+                      <Text as="span" variant="caption" className="tabular-nums">
+                        {finiteReading(latest.now_playing_duration) ? fmtPlayTime(latest.now_playing_duration) : '—'}
+                      </Text>
+                    </div>
+                  ) : null}
+                  {!progress && (
+                    <Caption>{t('media.modernization.progressUnknown', 'Playback progress is unavailable without a reported elapsed time and positive duration.')}</Caption>
+                  )}
                 </div>
-              ) : null}
-            </div>
-          </div>
-        </GlassPanel>
+              </div>
+            )}
+            </VehicleSourceContent>
+          </LayoutCard>
+          </MediaSlot> },
+          { id: 'media-volume', size: 'half', content: <MediaSlot>
+          {/* Volume gauge */}
+          <LayoutCard title={t('media.volume', 'Volume')}>
+            <VehicleSourceContent source={mediaSource} enabled={hasVehicle}
+              label={t('media.volume', 'Volume')}>
+            {!hasVehicle ? noVehicleState(
+              <Volume2 className="h-8 w-8" />,
+              t('media.selectVehicle', 'Select a vehicle to see what’s playing'),
+            ) : mediaSource.isRefreshBlocked && !mediaSource.hasData ? (
+              <VehicleSourcePause label={t('media.volume', 'Volume')}
+                message={t('dataSources.status.pausedOffline', 'Paused offline')}
+                retained={false} onRetry={() => { mediaSource.retry?.(); }} />
+            ) : mediaState.loading ? <Skeleton height={128} />
+              : mediaState.fatal ? <QueryError error={mediaQuery.error} onRetry={() => mediaQuery.refetch()} />
+              : !latest ? <EmptyState message={t('media.modernization.noSnapshot', 'No media snapshot available')}
+                action={{ label: t('common.refresh', 'Refresh'), onClick: () => { void mediaQuery.refetch(); } }} />
+              : <div className="flex flex-1 flex-col items-center justify-center gap-2 py-2">
+              <LinearGauge
+                value={finiteReading(latest.audio_volume) ? latest.audio_volume : null}
+                preserveReadingAndScale
+                max={finiteReading(latest.audio_volume_max) && latest.audio_volume_max > 0 ? latest.audio_volume_max : VOLUME_FALLBACK_MAX}
+                label={t('media.volume', 'Volume')}
+                unit=""
+                tone="primary"
+                size={128}
+              />
+              <Caption className="text-center">
+                {t('media.volumeStep', 'Step')}:{' '}
+                {finiteReading(latest?.audio_volume_increment)
+                  ? fmtNumber(latest.audio_volume_increment)
+                  : '—'}
+              </Caption>
+              <Caption>
+                {t('media.modernization.reportedMaximum', 'Reported maximum')}: {formatVolumeLevel(latest.audio_volume_max)}
+              </Caption>
+              {(!finiteReading(latest.audio_volume_max) || latest.audio_volume_max <= 0) && (
+                <Caption>{t('media.modernization.fallbackScale', 'No positive maximum reported; gauge uses the existing fallback scale of 11.')}</Caption>
+              )}
+            </div>}
+            </VehicleSourceContent>
+          </LayoutCard>
+          </MediaSlot> },
+        ]} />
+        </section>
       </FadeIn>
 
-      {/* ── Volume + Stats row ───────────────────────────────── */}
+      {/* ── Row 2 — KPI band ─────────────────────────────────── */}
       <FadeIn delay={0.05}>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-          <GlassPanel className="flex items-center justify-center p-4">
-            <RadialGauge
-              value={latest?.audio_volume ?? 0}
-              max={latest?.audio_volume_max || 11}
-              label={t('Volume')}
-              unit=""
-              color={CHART_COLORS[0]}
-              size={120}
-            />
-          </GlassPanel>
-
-          <MetricCard
-            label={t('Unique Tracks')}
-            value={stats.uniqueTracks}
-            icon={<ListMusic className="h-5 w-5" />}
-            color="purple"
-          />
-
-          <MetricCard
-            label={t('Top Source')}
-            value={stats.topSource}
-            icon={<Radio className="h-5 w-5" />}
-            color="green"
-          />
-
-          <MetricCard
-            label={t('Avg Volume')}
-            value={fmtInt(stats.avgVolume)}
-            icon={<Volume2 className="h-5 w-5" />}
-            color="cyan"
-          />
-
-          <MetricCard
-            label={t('Volume Step', 'Volume Step')}
-            value={
-              latest?.audio_volume_increment != null
-                ? fmtNumber(latest.audio_volume_increment, 2)
-                : '—'
-            }
-            icon={<Volume2 className="h-5 w-5" />}
-            color="purple"
-          />
+        <div>
+        <MediaStats
+          historySource={historySource} mediaSource={mediaSource}
+          filtered={filtered} history={historyQuery.data} latest={latest}
+          hasVehicle={hasVehicle} historyLoading={historyQuery.isLoading}
+          mediaLoading={mediaQuery.isLoading} historyError={historyQuery.error}
+          mediaError={mediaQuery.error} start={startInstant} end={endInstantExclusive}
+        />
         </div>
       </FadeIn>
 
-      {/* ── Charts row ───────────────────────────────────────── */}
+      {/* ── Row 3 — Charts bento ─────────────────────────────── */}
       <FadeIn delay={0.1}>
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Volume over Time */}
-          <GlassPanel className="p-4 lg:col-span-2">
-            <h3 className="mb-4 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Volume2 className="h-4 w-4 text-cyan-400" />
-              {t('Volume over Time')}
-            </h3>
-            {volumeChartData.length > 0 ? (
-              <ResponsiveContainer width="100%" height={260}>
-                <AreaChart data={volumeChartData}>
-                  <defs>
-                    <ChartGradient id="volGrad" color={CHART_COLORS[0]} />
-                  </defs>
-                  <CartesianGrid {...chartGrid} />
-                  <XAxis dataKey="time" {...axisTickSm} />
-                  <YAxis
-                    {...axisTickSm}
-                    domain={[0, latest?.audio_volume_max ?? 11]}
-                  />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Area
-                    type="monotone"
-                    dataKey="volume"
-                    name={t('Volume')}
-                    stroke={CHART_COLORS[0]}
-                    fill="url(#volGrad)"
-                    strokeWidth={2}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<BarChart3 className="h-8 w-8 text-[var(--text-muted)]" />}
-                message={t('No volume data for this period')}
+        <CardGrid label={t('media.chartsSection', 'Media charts')} items={[
+          { id: 'media-volume-history', size: 'half', content: <MediaSlot>
+          {/* Volume over time — all finite source samples retained */}
+          <section aria-label={t('media.volumeOverTime', 'Volume over time')}>
+          <LayoutCard title={t('media.volumeOverTime', 'Volume over time')}>
+            <VehicleSourceContent source={historySource} enabled={hasVehicle}
+              label={t('media.volumeOverTime', 'Volume over time')}>
+            {!hasVehicle ? (
+              noVehicleState(
+                <BarChart3 className="h-8 w-8" />,
+                t('media.selectVehicleChart', 'Select a vehicle to view volume history'),
+              )
+            ) : historySource.isRefreshBlocked && !historySource.hasData ? (
+              <VehicleSourcePause label={t('media.volumeOverTime', 'Volume over time')}
+                message={t('dataSources.status.pausedOffline', 'Paused offline')}
+                retained={false} onRetry={() => { historySource.retry?.(); }} />
+            ) : historyState.loading ? (
+              <Skeleton height={256} />
+            ) : historyState.fatal ? (
+              <QueryError error={historyQuery.error} onRetry={() => historyQuery.refetch()} />
+            ) : volumeChartData.length === 0 ? (
+              <EmptyState /* no-action: transient empty state — no volume samples in the selected period */
+                icon={<BarChart3 className="h-8 w-8" />}
+                message={t('media.noVolumeData', 'No volume data for this period')}
               />
+            ) : (
+              <div className="h-56 sm:h-64 xl:h-72">
+                <EmbeddedChart
+                  title={t('media.volumeOverTime', 'Volume over time')}
+                  ariaLabel={t('media.volumeAria', 'Media volume over time area chart')}
+                  data={volumeChartData}
+                  dataColumns={[
+                    { key: 'time', label: t('media.col.time', 'Time') },
+                    { key: 'volume', label: t('media.col.volume', 'Volume') },
+                  ]}
+                  fluid
+                >
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={volumeChartData}>
+                      <defs>
+                        <ChartGradient id="volGrad" color={CHART_COLORS[0]} />
+                      </defs>
+                      <CartesianGrid {...chartGrid} />
+                      <XAxis dataKey="time" {...axisTickSm} />
+                      <YAxis
+                        {...axisTickSm}
+                        allowDecimals
+                        domain={[volumeChartData.reduce((min, point) => Math.min(min, point.volume), 0), volumeAxisMax]}
+                      />
+                      <Tooltip content={<ChartTooltip />} />
+                      <Area
+                        type="monotone"
+                        dataKey="volume"
+                        name={t('media.volume', 'Volume')}
+                        stroke={CHART_COLORS[0]}
+                        fill="url(#volGrad)"
+                        strokeWidth={2}
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </EmbeddedChart>
+              </div>
             )}
-          </GlassPanel>
-
-          {/* Source Distribution */}
-          <GlassPanel className="p-4">
-            <h3 className="mb-4 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Disc3 className="h-4 w-4 text-purple-400" />
-              {t('Source Distribution')}
-            </h3>
-            {sourceData.length > 0 ? (
+            </VehicleSourceContent>
+          </LayoutCard>
+          </section>
+          </MediaSlot> },
+          { id: 'media-source-distribution', size: 'half', content: <MediaSlot>
+          {/* Source distribution */}
+          <LayoutCard title={t('media.sourceDistribution', 'Source distribution')}>
+            <VehicleSourceContent source={historySource} enabled={hasVehicle}
+              label={t('media.sourceDistribution', 'Source distribution')}>
+            {!hasVehicle ? (
+              noVehicleState(
+                <Disc3 className="h-8 w-8" />,
+                t('media.selectVehicleSource', 'Select a vehicle to view sources'),
+              )
+            ) : historySource.isRefreshBlocked && !historySource.hasData ? (
+              <VehicleSourcePause label={t('media.sourceDistribution', 'Source distribution')}
+                message={t('dataSources.status.pausedOffline', 'Paused offline')}
+                retained={false} onRetry={() => { historySource.retry?.(); }} />
+            ) : historyState.loading ? (
+              <Skeleton height={224} />
+            ) : historyState.fatal ? (
+              <QueryError error={historyQuery.error} onRetry={() => historyQuery.refetch()} />
+            ) : sourceData.length === 0 ? (
+              <EmptyState /* no-action: transient empty state — no source data in the selected period */
+                icon={<Disc3 className="h-8 w-8" />}
+                message={t('media.noSourceData', 'No source data available')}
+              />
+            ) : (
               <>
-                <ResponsiveContainer width="100%" height={200}>
-                  <PieChart>
-                    <Pie
-                      data={sourceData}
-                      dataKey="value"
-                      nameKey="name"
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={45}
-                      outerRadius={80}
-                      paddingAngle={3}
-                      strokeWidth={0}
-                    >
-                      {sourceData.map((entry) => (
-                        <Cell key={entry.name} fill={entry.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip content={<ChartTooltip />} />
-                  </PieChart>
-                </ResponsiveContainer>
-                {/* Legend */}
-                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                {/* chart-a11y:no-table pie chart with dynamic source names — legend list below chart serves as accessible summary */}
+                <div className="h-48 sm:h-56">
+                  <EmbeddedChart
+                    title={t('media.sourceDistribution', 'Source distribution')}
+                    ariaLabel={t('media.sourceAria', 'Pie chart of media source distribution')}
+                    fluid
+                  >
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={sourceData}
+                          dataKey="value"
+                          nameKey="name"
+                          cx="50%"
+                          cy="50%"
+                          innerRadius={45}
+                          outerRadius={80}
+                          paddingAngle={3}
+                          strokeWidth={0}
+                        >
+                          {sourceData.map((entry) => (
+                            <Cell key={entry.name} fill={entry.color} />
+                          ))}
+                        </Pie>
+                        <Tooltip content={<ChartTooltip />} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </EmbeddedChart>
+                </div>
+                <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
                   {sourceData.map((s) => (
-                    <span key={s.name} className="flex items-center gap-1.5">
+                    <li key={s.name} className="flex items-center gap-1.5">
                       <span
                         className="inline-block h-2.5 w-2.5 rounded-full"
                         style={{ backgroundColor: s.color }}
+                        aria-hidden="true"
                       />
-                      <span className="text-[var(--text-secondary)]">{s.name}</span>
-                      <span className="text-[var(--text-muted)]">({s.value})</span>
-                    </span>
+                      <Text as="span" variant="bodySm">
+                        {s.name}
+                      </Text>
+                      <Caption>({fmtInt(s.value)})</Caption>
+                    </li>
                   ))}
-                </div>
+                </ul>
               </>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Disc3 className="h-8 w-8 text-[var(--text-muted)]" />}
-                message={t('No source data available')}
-              />
             )}
-          </GlassPanel>
-        </div>
+            </VehicleSourceContent>
+          </LayoutCard>
+          </MediaSlot> },
+        ]} />
       </FadeIn>
 
-      {/* ── Playback History table ───────────────────────────── */}
+      {/* ── Row 4 — Playback History (full-width detail band) ── */}
       <FadeIn delay={0.15}>
-        <GlassPanel className="p-4">
-          <h3 className="mb-4 flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-            <ListMusic className="h-4 w-4 text-cyan-400" />
-            {t('Playback History')}
-            <Badge variant="neutral" size="sm" className="ml-auto">
-              {filtered.length} {t('records')}
-            </Badge>
-          </h3>
-          {sortedHistory.length > 0 ? (
+        <LayoutCard title={t('media.playbackHistory', 'Playback history')}
+          actions={<Badge variant="neutral" size="sm">
+              {hasVehicle && historyState.available ? fmtInt(filtered.length) : '—'} {t('media.records', 'records')}
+            </Badge>}>
+          <VehicleSourceContent source={historySource} enabled={hasVehicle}
+            label={t('media.playbackHistory', 'Playback history')}>
+          {!hasVehicle ? (
+            noVehicleState(
+              <Music className="h-8 w-8" />,
+              t('media.selectVehicleHistory', 'Select a vehicle to view playback history'),
+            )
+          ) : historySource.isRefreshBlocked && !historySource.hasData ? (
+            <VehicleSourcePause label={t('media.playbackHistory', 'Playback history')}
+              message={t('dataSources.status.pausedOffline', 'Paused offline')}
+              retained={false} onRetry={() => { historySource.retry?.(); }} />
+          ) : historyState.loading ? (
+            <Skeleton height={320} />
+          ) : historyState.fatal ? (
+            <QueryError error={historyQuery.error} onRetry={() => historyQuery.refetch()} />
+          ) : sortedHistory.length === 0 ? (
+            <EmptyState /* no-action: transient empty state — no playback history in the selected period */
+              icon={<Music className="h-8 w-8" />}
+              message={t('media.noHistory', 'No playback history for this period')}
+            />
+          ) : (
             <DataTable<MediaSnapshot>
               tableId="vehicle-systems:media-history"
+              enableValueFilters
+              filterData={filtered}
               columns={columns}
+              expandable
+              expandedKeys={expandedHistoryKeys}
+              onExpandedChange={setExpandedHistoryKeys}
+              rowLabel={(row) => reportedTitle(row.now_playing_title) ?? formatDateTime(row.created_at)}
+              renderExpanded={(row) => (
+                <KVList
+                  layout="responsive"
+                  items={[
+                    { id: 'created_at', label: t('media.col.time', 'Time'), value: <TimeStamp value={row.created_at} format="absolute" /> },
+                    { id: 'now_playing_title', label: t('media.col.track', 'Track'), value: reportedTitle(row.now_playing_title) ?? '—' },
+                    { id: 'now_playing_artist', label: t('media.col.artist', 'Artist'), value: row.now_playing_artist || '—' },
+                    { id: 'playback_source', label: t('media.col.source', 'Source'), value: row.playback_source || '—' },
+                    { id: 'audio_volume', label: t('media.col.volume', 'Volume'), value: `${formatVolumeLevel(row.audio_volume)}/${formatVolumeLevel(row.audio_volume_max)}` },
+                    { id: 'playback_status', label: t('media.col.status', 'Status'), value: statusLabel(row.playback_status ?? '', t) },
+                  ]}
+                />
+              )}
+              mobileColumns={['now_playing_title', 'playback_status', 'created_at']}
+              mobilePresentation={{
+                variant: 'cards',
+                roles: {
+                  now_playing_title: 'title', playback_status: 'badge',
+                  created_at: 'meta', now_playing_artist: 'meta',
+                  playback_source: 'meta', audio_volume: 'primary',
+                },
+                displayValue: (row, key) => {
+                  if (key === 'created_at') return formatDateTime(row.created_at);
+                  if (key === 'audio_volume') return `${formatVolumeLevel(row.audio_volume)}/${formatVolumeLevel(row.audio_volume_max)}`;
+                  if (key === 'playback_status') return statusLabel(row.playback_status ?? '', t);
+                  const value = row[key as keyof MediaSnapshot];
+                  return value != null && value !== '' ? value : '—';
+                },
+              }}
+              caption={t('media.playbackHistory', 'Playback history')}
               data={sortedHistory}
-              keyExtractor={(row) => row.id}
+              keyExtractor={(row) => row.id ?? `${row.created_at ?? 'unknown'}-${row.vehicle_id ?? 'vehicle'}`}
               sortKey={tableSortKey}
               sortDir={tableSortDir}
               onSort={handleSort}
-              emptyMessage={t('No playback history')}
+              emptyMessage={t('media.noHistoryShort', 'No playback history')}
               compact
               pagination
             />
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Music className="h-8 w-8 text-[var(--text-muted)]" />}
-              message={t('No playback history for this period')}
-            />
           )}
-        </GlassPanel>
+          </VehicleSourceContent>
+        </LayoutCard>
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

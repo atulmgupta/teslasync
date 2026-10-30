@@ -1,24 +1,32 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Thermometer, Fan, Armchair, CircleDot, Snowflake, Zap, Power,
-} from 'lucide-react';
+import { Thermometer } from 'lucide-react';
 import { Badge } from '@/components/ui';
+import { deriveDataState } from '@/api/dataState';
 import { EmptyState } from '@/components/feedback';
 import { useVehicles, useClimateLatest } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtInt, fmtNumber } from '@/lib/numberFormat';
+import { resolveHvacActive } from '@/lib/climateState';
+
 import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber } from './shared';
 import type { WidgetProps } from './types';
 import { convertTempFromSI } from '@/lib/unitConversion';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { dashboardTokens } from '../lib/dashboardTokens';
+import { cn } from '@/lib/cn';
 
 export default function ClimateControlPanelWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
+  const { data: vehicles, isLoading: vehiclesLoading, error: vehiclesError } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
-  const { data: climateData, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = useClimateLatest(id, 5_000);
+  const { data: climateData, error, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = useClimateLatest(id, 5_000);
   const { unitPrefs } = useUnits();
-  const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
+  const toTemperatureDisplay = useCallback(
+    (value: number) => convertTempFromSI(value, unitPrefs.temperature),
+    [unitPrefs.temperature],
+  );
 
   const tempUnit = unitPrefs.temperature;
 
@@ -26,35 +34,35 @@ export default function ClimateControlPanelWidget({ vehicleId, size }: WidgetPro
 
   const temps = useMemo(() => {
     if (!climateData) return null;
+    const inside = climateData.inside_temp_c ?? climateData.inside_temp;
+    const outside = climateData.outside_temp_c ?? climateData.outside_temp;
+    const driverSetpoint = climateData.driver_setpoint_c ?? climateData.driver_temp_setting;
     return {
-      inside: climateData.inside_temp != null ? fmtInt(toTemperatureDisplay(climateData.inside_temp)) : null,
-      outside: climateData.outside_temp != null ? fmtInt(toTemperatureDisplay(climateData.outside_temp)) : null,
+      inside: inside != null && Number.isFinite(inside) ? fmtInt(toTemperatureDisplay(inside)) : null,
+      outside: outside != null && Number.isFinite(outside) ? fmtInt(toTemperatureDisplay(outside)) : null,
+      setpoint: driverSetpoint != null && Number.isFinite(driverSetpoint)
+        ? fmtInt(toTemperatureDisplay(driverSetpoint))
+        : null,
     };
-  }, [climateData, toTemperatureDisplay]);
+  }, [climateData, toTemperatureDisplay, fmtInt]);
 
-  const seatHeaters = useMemo(() => {
-    if (!climateData) return [];
-    const seats: { label: string; level: number }[] = [];
-    if (climateData.seat_heater_left != null && climateData.seat_heater_left > 0)
-      seats.push({ label: t('widget.climatePanel.seatFL', 'FL'), level: climateData.seat_heater_left });
-    if (climateData.seat_heater_right != null && climateData.seat_heater_right > 0)
-      seats.push({ label: t('widget.climatePanel.seatFR', 'FR'), level: climateData.seat_heater_right });
-    if (climateData.seat_heater_rear_left != null && climateData.seat_heater_rear_left > 0)
-      seats.push({ label: t('widget.climatePanel.seatRL', 'RL'), level: climateData.seat_heater_rear_left });
-    if (climateData.seat_heater_rear_center != null && climateData.seat_heater_rear_center > 0)
-      seats.push({ label: t('widget.climatePanel.seatRC', 'RC'), level: climateData.seat_heater_rear_center });
-    if (climateData.seat_heater_rear_right != null && climateData.seat_heater_rear_right > 0)
-      seats.push({ label: t('widget.climatePanel.seatRR', 'RR'), level: climateData.seat_heater_rear_right });
-    return seats;
-  }, [climateData, t]);
-
-  const steeringHeat = climateData?.hvac_steering_wheel_heat_level ?? 0;
+  const loading = isLoading || (vehiclesLoading && !id);
+  const queryError = error ?? (!id ? vehiclesError : null);
+  const dataState = deriveDataState({
+    data: climateData ?? (loading || queryError || isError ? undefined : null),
+    error: queryError,
+    isError,
+    isFetching,
+    dataUpdatedAt,
+    refetch,
+  });
 
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.climatePanel.title', 'Climate Control')}
+      title={isCompact ? undefined : t('widget.climatePanel.title', 'Climate control')}
       icon={isCompact ? undefined : <Thermometer className="h-3.5 w-3.5 text-neon-cyan" />}
-      loading={isLoading}
+      loading={loading}
+      dataState={dataState}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
@@ -67,10 +75,8 @@ export default function ClimateControlPanelWidget({ vehicleId, size }: WidgetPro
         ) : (
           <FullView
             climateData={climateData}
-            temps={temps}
+            toTemperatureDisplay={toTemperatureDisplay}
             tempUnit={tempUnit}
-            seatHeaters={seatHeaters}
-            steeringHeat={steeringHeat}
             t={t}
           />
         )
@@ -88,116 +94,128 @@ export default function ClimateControlPanelWidget({ vehicleId, size }: WidgetPro
 /* ── Compact: single temperature display ── */
 function CompactView({ inside, tempUnit }: { inside: string | null; tempUnit: string }) {
   return (
-    <div className="h-full flex flex-col items-center justify-center gap-1">
-      <Thermometer className="h-5 w-5 text-neon-cyan" />
-      <span className="text-lg font-bold text-[var(--text-primary)]">
-        {inside != null ? `${inside}${tempUnit}` : '—'}
-      </span>
-    </div>
+    <WidgetBigNumber value={inside != null ? `${inside}${tempUnit}` : null} />
   );
 }
 
 /* ── Full 2x2 view ── */
 interface FullViewProps {
   climateData: NonNullable<ReturnType<typeof useClimateLatest>['data']>;
-  temps: { inside: string | null; outside: string | null } | null;
+  toTemperatureDisplay: (value: number) => number;
   tempUnit: string;
-  seatHeaters: { label: string; level: number }[];
-  steeringHeat: number;
   t: (k: string, f: string) => string;
 }
 
-function FullView({ climateData, temps, tempUnit, seatHeaters, steeringHeat, t }: FullViewProps) {
-  const hvacOn = (climateData.hvac_power != null && climateData.hvac_power > 0) ||
-    climateData.hvac_ac_enabled === true;
+function FullView({ climateData, toTemperatureDisplay, tempUnit, t }: FullViewProps) {
+  const { fmtInt } = useNumberFormatting();
+  const hvacState = resolveHvacActive(climateData.hvac_power, climateData.is_ac_on);
+  const inside = climateData.inside_temp_c ?? climateData.inside_temp;
+  const outside = climateData.outside_temp_c ?? climateData.outside_temp;
+  const setpoint = climateData.driver_setpoint_c ?? climateData.driver_temp_setting;
+  const insideValue = inside != null && Number.isFinite(inside) ? fmtInt(toTemperatureDisplay(inside)) : null;
+  const outsideValue = outside != null && Number.isFinite(outside) ? fmtInt(toTemperatureDisplay(outside)) : null;
+  const setpointValue = setpoint != null && Number.isFinite(setpoint) ? fmtInt(toTemperatureDisplay(setpoint)) : null;
+
+  const seatValues = [
+    { label: t('widget.climatePanel.seatFL', 'FL'), value: climateData.seat_heater_left },
+    { label: t('widget.climatePanel.seatFR', 'FR'), value: climateData.seat_heater_right },
+    { label: t('widget.climatePanel.seatRL', 'RL'), value: climateData.seat_heater_rear_left },
+    { label: t('widget.climatePanel.seatRC', 'RC'), value: climateData.seat_heater_rear_center },
+    { label: t('widget.climatePanel.seatRR', 'RR'), value: climateData.seat_heater_rear_right },
+  ];
+  const activeSeats = seatValues.filter(({ value }) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0,
+  );
+  const seatSummary = activeSeats.length > 0
+    ? activeSeats.map(({ label, value }) => `${label}${value}/3`).join(' · ')
+    : seatValues.every(({ value }) => typeof value === 'number' && Number.isFinite(value))
+      ? t('widget.climatePanel.off', 'Off')
+      : seatValues.some(({ value }) => value == null)
+        ? t('hero.unknownStatus', 'Unknown')
+        : null;
+  const steeringLevel = climateData.hvac_steering_wheel_heat_level;
+  const wheelHeat = typeof steeringLevel === 'number' && Number.isFinite(steeringLevel)
+    ? steeringLevel > 0 ? `${steeringLevel}/3` : t('widget.climatePanel.off', 'Off')
+    : null;
+  const overheat = climateData.cabin_overheat_protection;
+  const fanLevel = climateData.fan_speed ?? climateData.fan_status ?? climateData.hvac_fan_status ?? climateData.hvac_fan_speed;
 
   return (
-    <div className="h-full flex flex-col justify-between gap-2.5">
-      {/* HVAC status badge */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1.5">
-          <Power className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <Badge variant={hvacOn ? 'success' : 'neutral'} size="sm">
-            {hvacOn
-              ? t('widget.climatePanel.hvacOn', 'HVAC On')
-              : t('widget.climatePanel.hvacOff', 'HVAC Off')}
-          </Badge>
+    <div className="flex h-full min-w-0 flex-col gap-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <WidgetBigNumber
+            value={insideValue}
+            unit={insideValue != null ? tempUnit : undefined}
+            label={setpointValue != null
+              ? `${t('hero.inside', 'Inside')} · ${t('widget.climatePanel.set', 'set')} ${setpointValue}${tempUnit}`
+              : t('hero.inside', 'Inside')}
+            animated={false}
+          />
         </div>
-        {climateData.hvac_power != null && climateData.hvac_power > 0 && (
-          <span className="text-xs text-[var(--text-secondary)]">
-            {fmtNumber(climateData.hvac_power, 1)} kW
+        <div className="shrink-0 text-end">
+          <p className={dashboardTokens.metricLabel}>{t('widget.climatePanel.outside', 'Outside')}</p>
+          <p className={cn(dashboardTokens.secondaryMetric, 'mt-1')}>
+            {outsideValue != null ? `${outsideValue}${tempUnit}` : '—'}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        {hvacState !== null && (
+          <span className="inline-flex items-center gap-2 text-sm text-[var(--text-primary)]">
+            <span aria-hidden="true" className={cn(
+              'size-2 rounded-full',
+              hvacState ? 'bg-[var(--semantic-success)]' : 'bg-[var(--text-secondary)]',
+            )} />
+            {hvacState
+              ? t('widget.climatePanel.hvacOn', 'HVAC on')
+              : t('widget.climatePanel.hvacOff', 'HVAC off')}
           </span>
+        )}
+        {typeof fanLevel === 'number' && Number.isFinite(fanLevel) && (
+          <Badge variant="neutral" size="sm">
+            {t('widget.climatePanel.fanShort', 'Fan')} {fmtInt(fanLevel)}
+          </Badge>
+        )}
+        {typeof climateData.defrost_mode === 'string' && climateData.defrost_mode !== 'Off' && climateData.defrost_mode.trim() !== '' && (
+          <Badge variant="info" size="sm">
+            {t('widget.climatePanel.defrost', 'Defrost')}
+          </Badge>
         )}
       </div>
 
-      {/* Temperature row */}
-      <div className="grid grid-cols-2 gap-2">
-        <MetricCell
-          icon={<Thermometer className="h-3 w-3 text-neon-cyan" />}
-          label={t('widget.climatePanel.cabin', 'Cabin')}
-          value={temps?.inside != null ? `${temps.inside}${tempUnit}` : '—'}
-        />
-        <MetricCell
-          icon={<Thermometer className="h-3 w-3 text-blue-400" />}
-          label={t('widget.climatePanel.outside', 'Outside')}
-          value={temps?.outside != null ? `${temps.outside}${tempUnit}` : '—'}
-        />
-      </div>
-
-      {/* Fan speed */}
-      <div className="grid grid-cols-2 gap-2">
-        <MetricCell
-          icon={<Fan className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.climatePanel.fanSpeed', 'Fan Speed')}
-          value={climateData.hvac_fan_speed != null ? `${climateData.hvac_fan_speed}` : '—'}
-        />
-        <MetricCell
-          icon={<CircleDot className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.climatePanel.steeringHeat', 'Wheel Heat')}
-          value={steeringHeat > 0 ? `${steeringHeat}/3` : t('widget.climatePanel.off', 'Off')}
-        />
-      </div>
-
-      {/* Seat heaters + status badges */}
-      <div className="flex items-center gap-1.5 flex-wrap">
-        {seatHeaters.length > 0 ? (
-          seatHeaters.map((s) => (
-            <span
-              key={s.label}
-              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-orange-500/10 text-orange-400"
-            >
-              <Armchair className="h-2.5 w-2.5" /> {s.label} {s.level}/3
-            </span>
-          ))
-        ) : (
-          <span className="text-[10px] text-[var(--text-muted)]">
-            {t('widget.climatePanel.noSeatHeat', 'No seat heaters active')}
-          </span>
-        )}
-        {climateData.defrost_mode && climateData.defrost_mode !== 'Off' && (
-          <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500/10 text-blue-400">
-            <Snowflake className="h-2.5 w-2.5" /> {t('widget.climatePanel.defrost', 'Defrost')}
-          </span>
-        )}
-        {climateData.battery_heater_on && (
-          <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-orange-500/10 text-orange-400">
-            <Zap className="h-2.5 w-2.5" /> {t('widget.climatePanel.batHeater', 'Bat Heater')}
-          </span>
-        )}
-      </div>
+      {(seatSummary || wheelHeat != null || typeof overheat === 'boolean' || climateData.battery_heater != null) && (
+        <div className={cn('grid grid-cols-1 @xs:grid-cols-2', dashboardTokens.density.gridGap)}>
+          {seatSummary && (
+            <StatusTile label={t('widget.climatePanel.seats', 'Seats')} value={seatSummary} />
+          )}
+          {wheelHeat != null && (
+            <StatusTile label={t('widget.climatePanel.steeringHeat', 'Steering heat')} value={wheelHeat} />
+          )}
+          {typeof overheat === 'boolean' && (
+            <StatusTile
+              label={t('widget.climatePanel.cabinOverheat', 'Cabin overheat')}
+              value={overheat ? t('widget.climatePanel.on', 'On') : t('widget.climatePanel.off', 'Off')}
+            />
+          )}
+          {typeof climateData.battery_heater === 'boolean' && (
+            <StatusTile
+              label={t('widget.climatePanel.batHeater', 'Battery heater')}
+              value={climateData.battery_heater ? t('widget.climatePanel.on', 'On') : t('widget.climatePanel.off', 'Off')}
+            />
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-/* ── Tiny metric cell (reused pattern) ── */
-function MetricCell({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
+function StatusTile({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-start gap-1.5 min-w-0">
-      <span className="mt-0.5 shrink-0">{icon}</span>
-      <div className="min-w-0">
-        <p className="text-[10px] text-[var(--text-muted)] truncate">{label}</p>
-        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{value}</p>
-      </div>
+    <div className={cn('min-w-0 border border-[var(--border-subtle)]', dashboardTokens.radius.inner, dashboardTokens.density.itemPadding)}>
+      <p className="text-xs text-[var(--text-muted)]">{label}</p>
+      <p className="mt-1 truncate text-sm font-semibold text-[var(--text-primary)] tabular-nums" title={value}>{value}</p>
     </div>
   );
 }

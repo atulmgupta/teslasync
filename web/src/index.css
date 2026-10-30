@@ -3,40 +3,103 @@
 @tailwind utilities;
 
 :root {
-  font-family: 'Inter', system-ui, -apple-system, sans-serif;
-  line-height: 1.5;
-  font-weight: 400;
+  /*
+   * Typography variables (Phase / Typography Unit 0).
+   *
+   * The whole app's font family, size, line-height, letter-spacing, and
+   * heading weight are driven by these variables. FontProvider
+   * (components/ui/FontProvider.tsx) rewrites them at runtime from the
+   * user's saved preferences; the inline bootstrap in index.html + the
+   * belt in main.tsx apply the cached values before first paint. Tailwind
+   * (tailwind.config.js) references them so every `text-*`, `font-*`, and
+   * `leading-*` utility scales/re-fonts/re-weights at once. Never hardcode
+   * a font family, pixel size, or numeric weight anywhere else.
+   */
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+  --font-scale: 1;
+  --leading: 1.5;
+  --tracking: 0em;
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  font-family: var(--font-sans);
+  line-height: var(--leading);
+  letter-spacing: var(--tracking);
+  font-weight: var(--font-weight-normal);
   color-scheme: dark;
-  --neon-cyan: #00f0ff;
-  --neon-blue: #4f46e5;
-  --neon-purple: #a855f7;
+  --neon-cyan: var(--semantic-info);
+  --neon-blue: var(--semantic-info);
+  --neon-purple: var(--semantic-purple);
+  --semantic-info: #91b4d2;
+  --semantic-success: #91b9a5;
+  --semantic-warning: #cfb481;
+  --semantic-danger: #d6a0a5;
+  --semantic-purple: #b5a8c9;
+  --semantic-info-rgb: 145 180 210;
+  --semantic-success-rgb: 145 185 165;
+  --semantic-warning-rgb: 207 180 129;
+  --semantic-danger-rgb: 214 160 165;
+  --semantic-purple-rgb: 181 168 201;
+  --semantic-tint: 8%;
+  --semantic-border: 24%;
+  --semantic-info-bg: color-mix(in srgb, var(--semantic-info) var(--semantic-tint), var(--surface-1));
+  --semantic-success-bg: color-mix(in srgb, var(--semantic-success) var(--semantic-tint), var(--surface-1));
+  --semantic-warning-bg: color-mix(in srgb, var(--semantic-warning) var(--semantic-tint), var(--surface-1));
+  --semantic-danger-bg: color-mix(in srgb, var(--semantic-danger) var(--semantic-tint), var(--surface-1));
+  --semantic-purple-bg: color-mix(in srgb, var(--semantic-purple) var(--semantic-tint), var(--surface-1));
+  --semantic-info-border: color-mix(in srgb, var(--semantic-info) var(--semantic-border), var(--surface-1));
+  --semantic-success-border: color-mix(in srgb, var(--semantic-success) var(--semantic-border), var(--surface-1));
+  --semantic-warning-border: color-mix(in srgb, var(--semantic-warning) var(--semantic-border), var(--surface-1));
+  --semantic-danger-border: color-mix(in srgb, var(--semantic-danger) var(--semantic-border), var(--surface-1));
+  --semantic-purple-border: color-mix(in srgb, var(--semantic-purple) var(--semantic-border), var(--surface-1));
   --tesla-red: #e31937;
   /* Mode-aware vars — overridden by ThemeProvider */
-  --bg: #0a0a0f;
-  --bg-app: #0a0a0f;
-  --surface-1: #0f1019;
-  --surface-2: #151621;
-  --surface-3: #1a1b2e;
+  --bg: #0b0d12;
+  --bg-app: #0b0d12;
+  --surface-1: #11151c;
+  --surface-2: #171c25;
+  --surface-3: #202733;
+  --nav-rail-bg: var(--bg);
+  --nav-context-bg: var(--surface-1);
+  --nav-active-bg: var(--surface-2);
+  --nav-active-indicator: var(--theme-primary);
   --surface-overlay: rgba(0, 0, 0, 0.6);
-  --glass-bg: rgba(255, 255, 255, 0.04);
-  --glass-border: rgba(255, 255, 255, 0.12);
-  --text-primary: #ffffff;
-  --text-secondary: #9ca3af;
-  --text-muted: #8a95a6;
+  --glass-bg: var(--surface-1);
+  --glass-border: var(--border-default);
+  --text-primary: #f4f7fb;
+  --text-secondary: #aab4c3;
+  --text-muted: #8490a2;
+  /* Text on an inverted surface (flipped tooltip / accent fill). Dark in
+   * dark themes, overridden light under :root.light-mode below. */
+  --text-inverse: #0f172a;
+  /* Foreground for text/icons sitting on a solid accent fill (blue-600 /
+   * --accent). The accent stays a dark blue in every theme, so white always
+   * meets AA on it — constant across modes (no light-mode override needed;
+   * dark text on blue-600 would fail contrast). */
+  --text-on-accent: #ffffff;
   /*
    * Chart / surface tokens consumed by chartTokens in lib/tokens.ts.
    * Defaults below are dark-mode values; :root.light-mode (further down in
    * this file) overrides them for light themes.
    */
-  --surface-elevated: rgba(255, 255, 255, 0.04);
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-default: rgba(255, 255, 255, 0.12);
-  --border-strong: rgba(255, 255, 255, 0.2);
+  --surface-elevated: var(--surface-2);
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
   /* Dynamic color theme vars — overridden by ThemeProvider */
-  --theme-primary: #00f0ff;
-  --theme-primary-rgb: 0, 240, 255;
-  --theme-accent: #4f46e5;
-  --theme-accent-rgb: 79, 70, 229;
+  /* Default preset (Signal Blue) exactly; ThemeProvider replaces these with
+     the user's selected hex, unadjusted. */
+  --theme-primary: #3b82f6;
+  --theme-primary-rgb: 59, 130, 246;
+  --theme-accent: #06b6d4;
+  --theme-accent-rgb: 6, 182, 212;
+  /* Contrasting foreground for solid accent fills (primary buttons, FAB…).
+     Recomputed per-accent in ThemeProvider.applyThemeCSS; these are the
+     accessible first-paint defaults for the signal-blue palette. */
+  --theme-on-primary: #0b0d12;
+  --theme-on-accent: #0b0d12;
   /*
    * Density tokens (Phase 40 / Prompt 44).
    *
@@ -54,6 +117,20 @@
   --density-pad-y: 0.75rem;
   --density-gap: 0.75rem;
   --density-text: 0.875rem;
+  /* Fixed desktop shell geometry shared by the sidebar and overlays that
+     center within the post-sidebar workspace. */
+  --shell-sidebar-width: 17rem;
+  /* Bottom chrome: mobile tab bar (h-14) + one-row status bar. Below `xl`
+     the status row is 44px so every item meets the touch-target minimum; at
+     `xl` the tab bar hides and the row is 28px. The status bar pads for the
+     bottom safe area only when it is the lowest bar (tab bar hidden).
+     Overlays (Drawer, Modal sheets) pin above this so footers never sit
+     under the bars. */
+  --shell-tab-bar-height: calc(4rem + env(safe-area-inset-bottom, 0px));
+  --shell-status-bar-row: 2.75rem;
+  --shell-status-bar-safe-area: 0px;
+  --shell-status-bar-height: calc(var(--shell-status-bar-row) + var(--shell-status-bar-safe-area));
+  --shell-chrome-bottom: calc(var(--shell-tab-bar-height) + var(--shell-status-bar-height));
   /*
    * Motion duration tokens (Phase-45 / Prompt 21).
    *
@@ -69,6 +146,90 @@
   --motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
   --motion-easing-accelerate: cubic-bezier(0.3, 0, 1, 1);
   --motion-easing-decelerate: cubic-bezier(0, 0, 0, 1);
+
+  /*
+   * === SHAPE SCALE =====================================================
+   *
+   * Before this existed, every primitive picked its own radius by hand
+   * (GlassPanel `rounded-xl`, Card `rounded-lg`, .glass-panel `rounded-2xl`,
+   * Button `rounded-md`), so surfaces that sit next to each other did not
+   * agree on their corners. These tokens are the single source of truth;
+   * Tailwind exposes them as `rounded-{xs,sm,md,lg,xl,pill}` via
+   * tailwind.config.js → borderRadius. Never hardcode a px/rem radius.
+   */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-pill: 9999px;
+
+  /*
+   * === ELEVATION RAMP ==================================================
+   *
+   * A neutral, physically-plausible shadow ladder that replaces the neon
+   * bloom (`shadow-glow-*`) as the default way to express depth. Depth now
+   * reads as light occlusion rather than as a coloured halo, which keeps
+   * surfaces legible on all 140 presets instead of only the cyan ones.
+   * Overridden under `:root.light-mode` with softer, shorter shadows.
+   */
+  --elevation-0: none;
+  --elevation-1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --elevation-2: 0 2px 6px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --elevation-3: 0 8px 24px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+
+  /*
+   * === PANEL SURFACE ===================================================
+   *
+   * The one contract shared by GlassPanel and Card so the two primitives
+   * stop disagreeing about background, border, radius and elevation. All
+   * values derive from the active preset's `--surface-*` / `--border-*`
+   * variables, so every theme keeps working untouched.
+   *
+   * `--panel-blur` is the glassmorphism dial. It is 0 by default (flat,
+   * modern, and much cheaper to composite); raise it to re-enable frosted
+   * surfaces globally without editing a single component.
+   */
+  --panel-bg: var(--surface-1);
+  --panel-bg-hover: var(--surface-2);
+  --panel-border: var(--border-default);
+  --panel-border-hover: var(--border-strong);
+  --panel-radius: var(--radius-lg);
+  --panel-shadow: var(--elevation-1);
+  --panel-shadow-hover: var(--elevation-1);
+  --panel-blur: 0px;
+
+  /*
+   * === CONTROL SURFACE =================================================
+   *
+   * Neutral (non-accent) interactive chrome: secondary/outline/ghost
+   * buttons, toolbar affordances. Previously hardcoded to Tailwind's
+   * `gray-*` ramp, which ignored the active theme entirely — a secondary
+   * button rendered slate-grey on Dracula, Gruvbox and Solarized alike.
+   */
+  --control-bg: var(--surface-2);
+  --control-bg-hover: var(--surface-3);
+  --control-border: var(--text-muted);
+  --control-border-hover: var(--text-secondary);
+
+  /* Toggle/switch off-state track. Must sit clearly *above* the panel it
+   * rests on (so the control reads as an affordance rather than a hole) while
+   * staying obviously "off" next to the accent-filled on-state. */
+  --control-track-off: var(--border-strong);
+  /* The sliding thumb. An elevated physical object catching light, so it stays
+   * light on both dark and light presets (the same convention iOS/Material
+   * switches use) — but it is a token, so an exotic preset can override it. */
+  --control-thumb: #ffffff;
+
+  /* Loading-skeleton shimmer. Deliberately a notch stronger than
+   * `--border-default`: a skeleton must be readable as absent content, not
+   * mistaken for a divider. */
+  --skeleton-bg: var(--border-default);
+
+  /* Neutral focus hue stays distinguishable independently of saved accents. */
+  --focus-ring: var(--theme-primary);
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
 }
 
 /* === DENSITY MODES (Phase 40 / Prompt 44) ============================ */
@@ -100,7 +261,47 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
   overflow: hidden;
+}
+
+/* Electron's native window controls occupy the first 32px. Keep the React
+   shell below them while matching the caption to the active theme tokens. */
+html[data-teslasync-desktop='true'] body {
+  padding-top: 32px;
+}
+html[data-teslasync-desktop='true'] .teslasync-desktop-titlebar {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 12px;
+  z-index: 100;
+  -webkit-app-region: drag;
+}
+html[data-teslasync-desktop='true'] .teslasync-desktop-titlebar img {
+  width: 17px;
+  height: 17px;
+}
+html[data-teslasync-desktop='true'] .teslasync-desktop-titlebar span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: calc(100% - 165px);
+}
+html[data-teslasync-desktop='true'] .h-dvh {
+  height: calc(100dvh - 32px);
+}
+html[data-teslasync-desktop='true'] .min-h-dvh {
+  min-height: calc(100dvh - 32px);
 }
 
 /* Force dark dropdown options in all selects */
@@ -130,85 +331,100 @@ select option:checked {
 
 /* === GLASS MORPHISM === */
 @layer components {
+  /*
+   * The `.glass-*` component classes predate the panel token contract and
+   * hardcoded their own gradient, 20px blur, radius and cyan hover. They now
+   * resolve from the same `--panel-*` / `--control-*` / `--radius-*` tokens as
+   * the GlassPanel and Card primitives, so the ~287 call sites using these
+   * classes re-skin together with everything else and track the active theme
+   * instead of assuming a cyan palette. Class names are kept for compatibility.
+   */
   .glass-panel {
-    @apply relative overflow-hidden rounded-2xl;
-    border: 1px solid var(--glass-border);
-    background: linear-gradient(135deg, rgba(128,128,128,0.04) 0%, rgba(128,128,128,0.01) 100%);
-    backdrop-filter: blur(20px);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+    @apply relative overflow-hidden;
+    border-radius: var(--panel-radius);
+    border: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    backdrop-filter: blur(var(--panel-blur));
+    box-shadow: var(--panel-shadow);
   }
 
   .glass-panel-hover {
-    @apply glass-panel transition-all duration-300;
+    @apply glass-panel transition-all duration-normal;
   }
   .glass-panel-hover:hover {
-    border-color: rgba(0, 240, 255, 0.15);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3), 0 0 20px rgba(0, 240, 255, 0.05), inset 0 1px 0 rgba(255,255,255,0.06);
+    border-color: var(--panel-border-hover);
+    background: var(--panel-bg-hover);
+    box-shadow: var(--panel-shadow-hover);
   }
 
   .glass-card {
-    @apply rounded-xl p-5;
-    border: 1px solid var(--glass-border);
-    background: var(--surface-2);
-    backdrop-filter: blur(12px);
+    @apply p-5;
+    border-radius: var(--panel-radius);
+    border: 1px solid var(--panel-border);
+    background: var(--panel-bg);
+    backdrop-filter: blur(var(--panel-blur));
+    box-shadow: var(--panel-shadow);
   }
 
   .glass-input {
-    @apply w-full rounded-xl px-4 py-3 text-sm outline-none transition-all duration-200;
-    border: 1px solid var(--glass-border);
+    @apply w-full px-4 py-3 text-sm outline-none transition-all duration-normal;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--control-border);
     background: var(--surface-1);
     color: var(--text-primary);
   }
   .glass-input:focus-visible {
-    outline: 2px solid var(--theme-primary);
-    outline-offset: 2px;
+    outline: var(--focus-ring-width) solid var(--focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
   .glass-input::placeholder {
     color: var(--text-muted);
   }
   .glass-input:focus {
     border-color: var(--theme-primary);
-    box-shadow: 0 0 15px rgba(var(--theme-primary-rgb), 0.15);
   }
 
   .glass-button {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium
-      transition-all duration-200 cursor-pointer;
-    border: 1px solid var(--glass-border);
-    background: var(--surface-2);
+    @apply inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium
+      transition-all duration-fast cursor-pointer;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--control-border);
+    background: var(--control-bg);
     color: var(--text-primary);
   }
   .glass-button:hover {
-    background: var(--surface-3);
-    border-color: var(--theme-primary);
+    background: var(--control-bg-hover);
+    border-color: var(--control-border-hover);
   }
   .glass-button:focus-visible {
-    outline: 2px solid var(--theme-primary);
-    outline-offset: 2px;
+    outline: var(--focus-ring-width) solid var(--focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .neon-button {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold
-      transition-all duration-200 cursor-pointer;
-    background: linear-gradient(135deg, var(--theme-primary), var(--theme-accent));
-    color: white;
-    box-shadow: 0 0 20px rgba(var(--theme-primary-rgb), 0.2);
+    @apply inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold
+      transition-colors duration-fast cursor-pointer;
+    border-radius: var(--radius-sm);
+    background: var(--theme-primary);
+    color: var(--theme-on-primary);
+    border: 1px solid transparent;
+    box-shadow: var(--elevation-1);
   }
   .neon-button:hover {
-    box-shadow: 0 0 30px rgba(var(--theme-primary-rgb), 0.35);
-    transform: translateY(-1px);
+    filter: brightness(1.06);
   }
 
   .neon-button-red {
-    @apply inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold
-      transition-all duration-200 cursor-pointer;
-    background: linear-gradient(135deg, #e31937, #ff4060);
-    color: white;
-    box-shadow: 0 0 20px rgba(227, 25, 55, 0.2);
+    @apply inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold
+      transition-colors duration-fast cursor-pointer;
+    border-radius: var(--radius-sm);
+    background: #dc2626;
+    color: var(--text-on-accent);
+    border: 1px solid transparent;
+    box-shadow: var(--elevation-1);
   }
   .neon-button-red:hover {
-    box-shadow: 0 0 30px rgba(227, 25, 55, 0.35);
-    transform: translateY(-1px);
+    background: #b91c1c;
   }
 
   .stat-value {
@@ -218,17 +434,14 @@ select option:checked {
 
   .neon-text-cyan {
     color: var(--neon-cyan);
-    text-shadow: 0 0 10px rgba(0, 240, 255, 0.3);
   }
 
   .neon-text-red {
-    color: var(--tesla-red);
-    text-shadow: 0 0 10px rgba(227, 25, 55, 0.3);
+    color: var(--semantic-danger);
   }
 
   .neon-dot {
     @apply h-2 w-2 rounded-full;
-    box-shadow: 0 0 8px currentColor;
   }
 
   .section-title {
@@ -237,10 +450,27 @@ select option:checked {
   }
 
   .metric-label {
-    /* Aligned with typography.role.metricLabel — micro uppercase eyebrow above big metric values. */
-    @apply text-2xs font-medium uppercase tracking-wider;
+    /* Aligned with typography.role.metricLabel; keep authored label casing. */
+    @apply text-2xs font-medium tracking-wider;
     color: var(--text-muted);
   }
+}
+
+@media (min-width: 768px) {
+  :root {
+    --shell-tab-bar-height: 0px;
+    --shell-status-bar-row: 1.75rem;
+    --shell-status-bar-safe-area: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+html[data-tab-bar='off'] {
+  --shell-tab-bar-height: 0px;
+  --shell-status-bar-safe-area: env(safe-area-inset-bottom, 0px);
+}
+
+html[data-status-bar='off'] {
+  --shell-status-bar-height: 0px;
 }
 
 /* === LEAFLET OVERRIDES === */
@@ -270,6 +500,14 @@ select option:checked {
 :root.light-mode .leaflet-tile-pane {
   filter: none;
 }
+/* MapTileLayer toggles `map-style-dark` on the Leaflet container when the
+   effective style needs CSS darkening (free OSM raster + Dark style; Azure
+   and Google serve natively dark tiles). L.TileLayer ignores `className`,
+   so the marker must live on the container. Placed after the rules above
+   so it wins ties and follows the selection in both app themes. */
+.leaflet-container.map-style-dark .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.85);
+}
 
 /* === RECHARTS OVERRIDES === */
 .recharts-cartesian-grid line {
@@ -281,6 +519,23 @@ select option:checked {
 }
 
 /* === ANIMATIONS === */
+@keyframes replay-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.3; }
+  50% { transform: scale(1.6); opacity: 0; }
+}
+
+@keyframes vehicle-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.25; }
+  50% { transform: scale(1.6); opacity: 0; }
+}
+
+@keyframes dashFlow {
+  to { stroke-dashoffset: -12; }
+}
+.flow-active {
+  animation: dashFlow 0.8s linear infinite;
+}
+
 @keyframes shimmer {
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
@@ -301,15 +556,15 @@ select option:checked {
   50% { transform: translateY(-5px); }
 }
 .float {
-  animation: float 3s ease-in-out infinite;
+  animation: none;
 }
 
 @keyframes pulse-glow {
-  0%, 100% { box-shadow: 0 0 5px currentColor; }
-  50% { box-shadow: 0 0 20px currentColor, 0 0 40px currentColor; }
+  0%, 100% { box-shadow: var(--elevation-1); }
 }
 .pulse-glow {
-  animation: pulse-glow 2s ease-in-out infinite;
+  animation: none;
+  box-shadow: var(--elevation-1);
 }
 
 @keyframes slide-up {
@@ -333,9 +588,8 @@ select option:checked {
   100% { background-position: 200% 0; }
 }
 .glow-line {
-  background: linear-gradient(90deg, transparent, rgba(0, 240, 255, 0.15), transparent);
-  background-size: 200% 100%;
-  animation: glow-line 3s ease-in-out infinite;
+  background: var(--border-default);
+  animation: none;
 }
 
 @keyframes scale-in {
@@ -350,14 +604,13 @@ select option:checked {
  * Self-drawing lightning bolt used by web/src/components/feedback/Spinner.tsx.
  * The stroke draws the bolt outline first (0% → 30%), the fill snaps in
  * (30% → 55%), holds (55% → 80%), then both fade out as the dash-offset
- * runs negative (80% → 100%). The drop-shadow stack carries the
- * cyan/emerald electrical glow that reads as "charged".
+ * runs negative (80% → 100%). No decorative shadow is needed for busy feedback.
  *
  * The path uses `pathLength="100"` so the keyframes are unit-agnostic and
  * survive viewBox tweaks.
  *
  * Reduced-motion: Spinner.tsx consults useMotionPreference() and renders
- * a static, fully-filled bolt with the same glow when reduce=true. The
+ * a static, fully-filled bolt when reduce=true. The
  * global reduced-motion safety net at the end of this file cannot land
  * the draw animation on a meaningful idle frame.
  */
@@ -369,20 +622,18 @@ select option:checked {
   100% { stroke-dashoffset: -100; fill-opacity: 0;   opacity: 0; }
 }
 .spinner-bolt-glow {
-  filter:
-    drop-shadow(0 0 4px var(--theme-primary, #22d3ee))
-    drop-shadow(0 0 10px var(--theme-accent, #10b981));
+  filter: none;
 }
 .spinner-bolt-draw {
   animation: boltDraw 2s ease-in-out infinite;
 }
 
 /* Glass panel glow on active states */
-.glass-glow-cyan { box-shadow: 0 0 20px rgba(0, 240, 255, 0.08), inset 0 1px 0 rgba(255,255,255,0.04); }
-.glass-glow-green { box-shadow: 0 0 20px rgba(16, 185, 129, 0.08), inset 0 1px 0 rgba(255,255,255,0.04); }
-.glass-glow-purple { box-shadow: 0 0 20px rgba(168, 85, 247, 0.08), inset 0 1px 0 rgba(255,255,255,0.04); }
-.glass-glow-amber { box-shadow: 0 0 20px rgba(245, 158, 11, 0.08), inset 0 1px 0 rgba(255,255,255,0.04); }
-.glass-glow-red { box-shadow: 0 0 20px rgba(239, 68, 68, 0.08), inset 0 1px 0 rgba(255,255,255,0.04); }
+.glass-glow-cyan,
+.glass-glow-green,
+.glass-glow-purple,
+.glass-glow-amber,
+.glass-glow-red { box-shadow: var(--panel-shadow); }
 
 /* ========================================
    LIGHT MODE GLOBAL OVERRIDES
@@ -391,15 +642,42 @@ select option:checked {
    ======================================== */
 
 :root.light-mode {
+  --semantic-info: #385e7e;
+  --semantic-success: #38614f;
+  --semantic-warning: #745829;
+  --semantic-danger: #83464e;
+  --semantic-purple: #625077;
+  --semantic-info-rgb: 56 94 126;
+  --semantic-success-rgb: 56 97 79;
+  --semantic-warning-rgb: 116 88 41;
+  --semantic-danger-rgb: 131 70 78;
+  --semantic-purple-rgb: 98 80 119;
+  --semantic-tint: 6%;
+  --semantic-border: 20%;
   /* Ensure Tailwind text-white becomes dark text */
   --tw-text-opacity: 1;
+  /* Inverted-surface text flips to light on light themes. */
+  --text-inverse: #f8fafc;
   /* Chart / surface token overrides for light theme (paired with :root defaults). */
-  --surface-elevated: rgba(255, 255, 255, 0.95);
+  --surface-elevated: var(--surface-2);
   --border-subtle: rgba(0, 0, 0, 0.06);
   --border-default: rgba(0, 0, 0, 0.12);
   --border-strong: rgba(0, 0, 0, 0.2);
   --surface-overlay: rgba(15, 23, 42, 0.5);
   --bg-app: #f8fafc;
+  --nav-rail-bg: #f8fafc;
+  --nav-context-bg: var(--surface-1);
+  --nav-active-bg: var(--surface-2);
+  --nav-active-indicator: var(--theme-primary);
+  /*
+   * Elevation ramp for light themes. The dark-mode ladder uses heavy black
+   * alphas that read as dirty smudges on a white surface, so light mode gets
+   * shorter, softer, cooler shadows plus a hairline ambient ring that keeps
+   * panel edges crisp where the shadow alone is too faint to define them.
+   */
+  --elevation-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.04);
+  --elevation-2: 0 2px 6px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --elevation-3: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
 }
 
 /* Override white text → dark in light mode */
@@ -426,65 +704,216 @@ select option:checked {
 }
 
 /* Neon accent colors — darken for white-background readability */
-:root.light-mode .text-neon-cyan { color: #0891b2 !important; }
-:root.light-mode .text-neon-green { color: #15803d !important; }
-:root.light-mode .text-neon-purple { color: #7c3aed !important; }
-:root.light-mode .text-neon-red,
+:root.light-mode .text-neon-cyan { color: var(--semantic-info) !important; }
+:root.light-mode .text-neon-green { color: var(--semantic-success) !important; }
+:root.light-mode .text-neon-purple { color: var(--semantic-purple) !important; }
+:root.light-mode .text-neon-red { color: var(--semantic-danger) !important; }
 :root.light-mode .text-tesla-red { color: #dc2626 !important; }
-:root.light-mode .text-neon-amber { color: #b45309 !important; }
-:root.light-mode .text-neon-blue { color: #1e40af !important; }
+:root.light-mode .text-neon-amber { color: var(--semantic-warning) !important; }
+:root.light-mode .text-neon-blue { color: var(--semantic-info) !important; }
 
-/* Toned-down 300-level body-text shades — invert for light theme readability (WCAG AA on white) */
-:root.light-mode .text-cyan-300    { color: #0e7490 !important; }
-:root.light-mode .text-emerald-300 { color: #047857 !important; }
-:root.light-mode .text-amber-300   { color: #b45309 !important; }
-:root.light-mode .text-rose-300    { color: #be123c !important; }
-:root.light-mode .text-purple-300  { color: #6b21a8 !important; }
-:root.light-mode .text-indigo-300  { color: #3730a3 !important; }
-:root.light-mode .text-pink-300    { color: #9d174d !important; }
-:root.light-mode .text-sky-300     { color: #0369a1 !important; }
-:root.light-mode .text-red-300     { color: #b91c1c !important; }
+/*
+ * Semantic accent text is intentionally pale in dark mode. In light mode,
+ * invert every shade currently used for text/icons to an AA-safe foreground.
+ * Variant-prefixed dark:* classes are separate selectors, so these rules only
+ * affect unscoped light-mode utilities.
+ */
+:root.light-mode .text-cyan-100,
+:root.light-mode .text-cyan-200,
+:root.light-mode .text-cyan-300,
+:root.light-mode .text-cyan-400,
+:root.light-mode .text-cyan-500,
+:root.light-mode .text-cyan-600,
+:root.light-mode .text-cyan-200\/90,
+:root.light-mode .text-cyan-300\/70,
+:root.light-mode .text-cyan-300\/80,
+:root.light-mode .text-cyan-300\/90 { color: #155e75 !important; }
+
+:root.light-mode .text-emerald-100,
+:root.light-mode .text-emerald-200,
+:root.light-mode .text-emerald-300,
+:root.light-mode .text-emerald-400,
+:root.light-mode .text-emerald-500,
+:root.light-mode .text-emerald-600,
+:root.light-mode .text-emerald-200\/90,
+:root.light-mode .text-emerald-300\/70,
+:root.light-mode .text-emerald-400\/60 { color: #065f46 !important; }
+
+:root.light-mode .text-amber-100,
+:root.light-mode .text-amber-200,
+:root.light-mode .text-amber-300,
+:root.light-mode .text-amber-400,
+:root.light-mode .text-amber-500,
+:root.light-mode .text-amber-600,
+:root.light-mode .text-amber-100\/80,
+:root.light-mode .text-amber-200\/80,
+:root.light-mode .text-amber-200\/85,
+:root.light-mode .text-amber-200\/90,
+:root.light-mode .text-amber-300\/80,
+:root.light-mode .text-amber-400\/60 { color: #92400e !important; }
+
+:root.light-mode .text-rose-100,
+:root.light-mode .text-rose-200,
+:root.light-mode .text-rose-300,
+:root.light-mode .text-rose-400,
+:root.light-mode .text-rose-500,
+:root.light-mode .text-rose-600,
+:root.light-mode .text-rose-200\/85,
+:root.light-mode .text-rose-200\/90,
+:root.light-mode .text-rose-300\/70 { color: #9f1239 !important; }
+
+:root.light-mode .text-red-100,
+:root.light-mode .text-red-200,
+:root.light-mode .text-red-300,
+:root.light-mode .text-red-400,
+:root.light-mode .text-red-500,
+:root.light-mode .text-red-600,
+:root.light-mode .text-red-300\/80,
+:root.light-mode .text-red-400\/50,
+:root.light-mode .text-red-400\/60 { color: #991b1b !important; }
+
+:root.light-mode .text-blue-100,
+:root.light-mode .text-blue-200,
+:root.light-mode .text-blue-300,
+:root.light-mode .text-blue-400,
+:root.light-mode .text-blue-500,
+:root.light-mode .text-blue-600 { color: #1e40af !important; }
+
+:root.light-mode .text-sky-100,
+:root.light-mode .text-sky-200,
+:root.light-mode .text-sky-300,
+:root.light-mode .text-sky-400,
+:root.light-mode .text-sky-500,
+:root.light-mode .text-sky-600,
+:root.light-mode .text-sky-400\/60 { color: #075985 !important; }
+
+:root.light-mode .text-indigo-100,
+:root.light-mode .text-indigo-200,
+:root.light-mode .text-indigo-300,
+:root.light-mode .text-indigo-400,
+:root.light-mode .text-indigo-500,
+:root.light-mode .text-indigo-600 { color: #3730a3 !important; }
+
+:root.light-mode .text-purple-100,
+:root.light-mode .text-purple-200,
+:root.light-mode .text-purple-300,
+:root.light-mode .text-purple-400,
+:root.light-mode .text-purple-500,
+:root.light-mode .text-purple-600 { color: #6b21a8 !important; }
+
+:root.light-mode .text-violet-100,
+:root.light-mode .text-violet-200,
+:root.light-mode .text-violet-300,
+:root.light-mode .text-violet-400,
+:root.light-mode .text-violet-500,
+:root.light-mode .text-violet-600 { color: #5b21b6 !important; }
+
+:root.light-mode .text-pink-100,
+:root.light-mode .text-pink-200,
+:root.light-mode .text-pink-300,
+:root.light-mode .text-pink-400,
+:root.light-mode .text-pink-500,
+:root.light-mode .text-pink-600 { color: #9d174d !important; }
+
+:root.light-mode .text-fuchsia-100,
+:root.light-mode .text-fuchsia-200,
+:root.light-mode .text-fuchsia-300,
+:root.light-mode .text-fuchsia-400,
+:root.light-mode .text-fuchsia-500,
+:root.light-mode .text-fuchsia-600 { color: #86198f !important; }
+
+:root.light-mode .text-green-100,
+:root.light-mode .text-green-200,
+:root.light-mode .text-green-300,
+:root.light-mode .text-green-400,
+:root.light-mode .text-green-500,
+:root.light-mode .text-green-600 { color: #166534 !important; }
+
+:root.light-mode .text-yellow-100,
+:root.light-mode .text-yellow-200,
+:root.light-mode .text-yellow-300,
+:root.light-mode .text-yellow-400,
+:root.light-mode .text-yellow-500,
+:root.light-mode .text-yellow-600,
+:root.light-mode .text-yellow-300\/90,
+:root.light-mode .text-yellow-500\/70 { color: #854d0e !important; }
+
+:root.light-mode .text-orange-100,
+:root.light-mode .text-orange-200,
+:root.light-mode .text-orange-300,
+:root.light-mode .text-orange-400,
+:root.light-mode .text-orange-500,
+:root.light-mode .text-orange-600 { color: #9a3412 !important; }
+
+:root.light-mode .text-teal-100,
+:root.light-mode .text-teal-200,
+:root.light-mode .text-teal-300,
+:root.light-mode .text-teal-400,
+:root.light-mode .text-teal-500,
+:root.light-mode .text-teal-600 { color: #115e59 !important; }
+
+:root.light-mode .text-lime-100,
+:root.light-mode .text-lime-200,
+:root.light-mode .text-lime-300,
+:root.light-mode .text-lime-400,
+:root.light-mode .text-lime-500,
+:root.light-mode .text-lime-600 { color: #3f6212 !important; }
+
+/* Keep accent links readable while hovered in light mode. */
+:root.light-mode .hover\:text-cyan-200:hover,
+:root.light-mode .hover\:text-cyan-300:hover,
+:root.light-mode .hover\:text-cyan-400:hover { color: #155e75 !important; }
+:root.light-mode .hover\:text-amber-200:hover,
+:root.light-mode .hover\:text-amber-300:hover { color: #92400e !important; }
+:root.light-mode .hover\:text-blue-300:hover { color: #1e40af !important; }
+:root.light-mode .hover\:text-emerald-300:hover { color: #065f46 !important; }
+:root.light-mode .hover\:text-purple-300:hover { color: #6b21a8 !important; }
+:root.light-mode .hover\:text-red-300:hover,
+:root.light-mode .hover\:text-red-400:hover,
+:root.light-mode .hover\:text-red-500:hover { color: #991b1b !important; }
+:root.light-mode .hover\:text-rose-200:hover,
+:root.light-mode .hover\:text-rose-300:hover { color: #9f1239 !important; }
 
 :root.light-mode .bg-neon-cyan\/5,
-:root.light-mode .bg-neon-cyan\/10 { background-color: rgba(8, 145, 178, 0.1) !important; }
+:root.light-mode .bg-neon-cyan\/10 { background-color: var(--semantic-info-bg) !important; }
 :root.light-mode .bg-neon-green\/5,
-:root.light-mode .bg-neon-green\/10 { background-color: rgba(21, 128, 61, 0.1) !important; }
+:root.light-mode .bg-neon-green\/10 { background-color: var(--semantic-success-bg) !important; }
 :root.light-mode .bg-neon-purple\/5,
-:root.light-mode .bg-neon-purple\/10 { background-color: rgba(124, 58, 237, 0.1) !important; }
+:root.light-mode .bg-neon-purple\/10 { background-color: var(--semantic-purple-bg) !important; }
 :root.light-mode .bg-neon-red\/5,
-:root.light-mode .bg-neon-red\/10,
+:root.light-mode .bg-neon-red\/10 { background-color: var(--semantic-danger-bg) !important; }
 :root.light-mode .bg-tesla-red\/5,
 :root.light-mode .bg-tesla-red\/10 { background-color: rgba(220, 38, 38, 0.1) !important; }
 :root.light-mode .bg-neon-amber\/5,
-:root.light-mode .bg-neon-amber\/10 { background-color: rgba(180, 83, 9, 0.1) !important; }
+:root.light-mode .bg-neon-amber\/10 { background-color: var(--semantic-warning-bg) !important; }
 :root.light-mode .bg-neon-blue\/5,
-:root.light-mode .bg-neon-blue\/10 { background-color: rgba(30, 64, 175, 0.1) !important; }
+:root.light-mode .bg-neon-blue\/10 { background-color: var(--semantic-info-bg) !important; }
 
-:root.light-mode .bg-neon-cyan\/20 { background-color: rgba(8, 145, 178, 0.15) !important; }
-:root.light-mode .bg-neon-green\/20 { background-color: rgba(21, 128, 61, 0.15) !important; }
-:root.light-mode .bg-neon-purple\/20 { background-color: rgba(124, 58, 237, 0.15) !important; }
-:root.light-mode .bg-neon-red\/20,
+:root.light-mode .bg-neon-cyan\/20 { background-color: var(--semantic-info-bg) !important; }
+:root.light-mode .bg-neon-green\/20 { background-color: var(--semantic-success-bg) !important; }
+:root.light-mode .bg-neon-purple\/20 { background-color: var(--semantic-purple-bg) !important; }
+:root.light-mode .bg-neon-red\/20 { background-color: var(--semantic-danger-bg) !important; }
 :root.light-mode .bg-tesla-red\/20 { background-color: rgba(220, 38, 38, 0.15) !important; }
-:root.light-mode .bg-neon-amber\/20 { background-color: rgba(180, 83, 9, 0.15) !important; }
+:root.light-mode .bg-neon-amber\/20 { background-color: var(--semantic-warning-bg) !important; }
 
 :root.light-mode .border-neon-cyan\/20,
-:root.light-mode .border-neon-cyan\/30 { border-color: rgba(8, 145, 178, 0.25) !important; }
+:root.light-mode .border-neon-cyan\/30 { border-color: var(--semantic-info-border) !important; }
 :root.light-mode .border-neon-green\/20,
-:root.light-mode .border-neon-green\/30 { border-color: rgba(21, 128, 61, 0.25) !important; }
+:root.light-mode .border-neon-green\/30 { border-color: var(--semantic-success-border) !important; }
 :root.light-mode .border-neon-purple\/20,
-:root.light-mode .border-neon-purple\/30 { border-color: rgba(124, 58, 237, 0.25) !important; }
-:root.light-mode .border-neon-red\/20,
+:root.light-mode .border-neon-purple\/30 { border-color: var(--semantic-purple-border) !important; }
+:root.light-mode .border-neon-red\/20 { border-color: var(--semantic-danger-border) !important; }
 :root.light-mode .border-tesla-red\/20 { border-color: rgba(220, 38, 38, 0.25) !important; }
 :root.light-mode .border-neon-amber\/20,
-:root.light-mode .border-neon-amber\/30 { border-color: rgba(180, 83, 9, 0.25) !important; }
+:root.light-mode .border-neon-amber\/30 { border-color: var(--semantic-warning-border) !important; }
 
 :root.light-mode .ring-neon-cyan\/20,
-:root.light-mode .ring-neon-cyan\/40 { --tw-ring-color: rgba(8, 145, 178, 0.3) !important; }
-:root.light-mode .ring-neon-green\/20 { --tw-ring-color: rgba(21, 128, 61, 0.3) !important; }
-:root.light-mode .ring-neon-purple\/20 { --tw-ring-color: rgba(124, 58, 237, 0.3) !important; }
+:root.light-mode .ring-neon-cyan\/40 { --tw-ring-color: var(--semantic-info-border) !important; }
+:root.light-mode .ring-neon-green\/20 { --tw-ring-color: var(--semantic-success-border) !important; }
+:root.light-mode .ring-neon-purple\/20 { --tw-ring-color: var(--semantic-purple-border) !important; }
 
 :root.light-mode .shadow-neon-cyan\/10,
-:root.light-mode .shadow-neon-cyan\/20 { --tw-shadow-color: rgba(8, 145, 178, 0.12) !important; }
+:root.light-mode .shadow-neon-cyan\/20 { --tw-shadow-color: transparent !important; }
 
 /* Override gray text shades for light mode readability */
 :root.light-mode .text-gray-300 {
@@ -594,11 +1023,17 @@ select option:checked {
   background-color: #94a3b8 !important;
 }
 
-/* Glass panels in light mode - subtle shadow instead of dark glass */
+/* Glass panels in light mode - subtle shadow instead of dark glass.
+ * The background/border/shadow deliberately resolve from the panel tokens
+ * rather than being pinned to white: the light-mode `--elevation-*` overrides
+ * and the active preset's own `--surface-*` already carry the light treatment.
+ * Hardcoding `rgba(255,255,255,.7)` here forced every one of the 11 light
+ * presets (Solarized Light's cream, Gruvbox Light, Rosé Pine Dawn, Ayu Light…)
+ * to render pure-white panels that clashed with their own page background. */
 :root.light-mode .glass-panel {
-  background: rgba(255, 255, 255, 0.7);
-  border-color: rgba(0, 0, 0, 0.06);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06), 0 4px 16px rgba(0, 0, 0, 0.04);
+  background: var(--panel-bg);
+  border-color: var(--panel-border);
+  box-shadow: var(--panel-shadow);
 }
 
 /* Gradient text headers: white→gray gradient invisible in light mode */
@@ -610,8 +1045,8 @@ select option:checked {
 }
 
 :root.light-mode .glass-card {
-  background: rgba(255, 255, 255, 0.6);
-  border-color: rgba(0, 0, 0, 0.06);
+  background: var(--panel-bg);
+  border-color: var(--panel-border);
 }
 
 /* Scrollbar in light mode */
@@ -639,9 +1074,9 @@ select option:checked {
   fill: #64748b !important;
 }
 :root.light-mode .recharts-default-tooltip {
-  background-color: rgba(255, 255, 255, 0.95) !important;
-  border-color: rgba(0, 0, 0, 0.1) !important;
-  color: #0f172a !important;
+  background-color: var(--surface-elevated) !important;
+  border-color: var(--border-default) !important;
+  color: var(--text-primary) !important;
 }
 :root.light-mode .recharts-tooltip-item {
   color: #334155 !important;
@@ -651,38 +1086,37 @@ select option:checked {
 }
 
 /* Glass glow effects: replace white inset with subtle shadow */
-:root.light-mode .glass-glow-cyan { box-shadow: 0 0 20px rgba(8, 145, 178, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06); }
-:root.light-mode .glass-glow-green { box-shadow: 0 0 20px rgba(21, 128, 61, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06); }
-:root.light-mode .glass-glow-purple { box-shadow: 0 0 20px rgba(124, 58, 237, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06); }
-:root.light-mode .glass-glow-amber { box-shadow: 0 0 20px rgba(180, 83, 9, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06); }
-:root.light-mode .glass-glow-red { box-shadow: 0 0 20px rgba(220, 38, 38, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06); }
+:root.light-mode .glass-glow-cyan,
+:root.light-mode .glass-glow-green,
+:root.light-mode .glass-glow-purple,
+:root.light-mode .glass-glow-amber,
+:root.light-mode .glass-glow-red { box-shadow: var(--panel-shadow); }
 
 /* Neon text glow: remove glow effect in light mode */
 :root.light-mode .neon-text-cyan {
-  color: #0891b2;
+  color: var(--semantic-info);
   text-shadow: none;
 }
 :root.light-mode .neon-text-red {
-  color: #dc2626;
+  color: var(--semantic-danger);
   text-shadow: none;
 }
 
 /* Glow line animation: dark tint on light backgrounds */
 :root.light-mode .glow-line {
-  background: linear-gradient(90deg, transparent, rgba(8, 145, 178, 0.12), transparent);
-  background-size: 200% 100%;
+  background: var(--border-default);
 }
 
 /* Pulse glow: subtler on light backgrounds */
 :root.light-mode .pulse-glow {
   animation: none;
-  box-shadow: 0 0 8px currentColor;
+  box-shadow: var(--elevation-1);
 }
 
 /* Glass panel hover border: use theme-aware colors */
 :root.light-mode .glass-panel-hover:hover {
-  border-color: rgba(var(--theme-primary-rgb), 0.2);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 4px 16px rgba(0, 0, 0, 0.06);
+  border-color: var(--panel-border-hover);
+  box-shadow: var(--panel-shadow-hover);
 }
 
 /* SVG text elements: ensure dark fill in light mode */
@@ -735,7 +1169,7 @@ select option:checked {
 /* === MOBILE TYPOGRAPHY & SPACING === */
 @media (max-width: 640px) {
   .glass-panel {
-    border-radius: 1rem;
+    border-radius: var(--radius-md);
   }
   .glass-card {
     padding: 0.75rem;
@@ -763,23 +1197,36 @@ select option:checked {
 }
 
 /* ─── react-grid-layout overrides ─── */
+@media (hover: none) {
+  .edit-mode .widget-edit-toolbar {
+    pointer-events: auto;
+    opacity: 1;
+  }
+}
+
 .react-grid-item {
   overflow: visible !important;
 }
-.react-grid-item > .widget-container {
-  overflow: hidden;
-  height: 100%;
-  border-radius: 0.75rem;
-}
+/* NOTE: react-grid-layout v2 does NOT wrap children — GridItem cloneElements
+   the child and merges `react-grid-item` onto the child's OWN root, so the
+   item div itself carries `.widget-container` (see renderWidgetBody). There
+   is no nested `.react-grid-item > .widget-container` element: selectors must
+   target the same element (`.react-grid-item.widget-container`) or an inner
+   node (`.widget-panel`). The item keeps `overflow: visible` so drag
+   feedback and handles are not clipped; the GlassPanel owns the rounded
+   content boundary. */
 
 /* Smooth transitions for widgets settling after drag/resize */
 .react-grid-item:not(.react-draggable-dragging):not(.resizing) {
   transition: transform 200ms ease, width 200ms ease, height 200ms ease;
 }
 
-/* Kill transitions on ALL siblings during active drag for snappy rearrangement */
-.dragging-active .react-grid-item {
-  transition: none !important;
+/* Siblings glide quickly during an active drag so the rearrangement is felt
+   rather than teleported (Grafana-style). The dragged item itself is
+   excluded — it must track the cursor exactly (box-shadow-only transition
+   below). Kept short (120ms) so items never lag far behind the pointer. */
+.dragging-active .react-grid-item:not(.react-draggable-dragging) {
+  transition: transform 120ms ease-out, width 120ms ease-out, height 120ms ease-out !important;
 }
 
 /* Dragged widget lifts off the grid with shadow + scale */
@@ -803,84 +1250,119 @@ select option:checked {
     0 0 20px rgba(var(--theme-primary-rgb), 0.1);
 }
 
+/* Touch: the drag toolbar and resize handles must claim the gesture —
+   without `touch-action: none` the browser scrolls the page instead of
+   dragging/resizing, so touch grids would feel dead. Taps still click
+   through (a tap has no movement for DraggableCore to claim), and the
+   toolbar only exists in edit mode, so view-mode scrolling is untouched. */
+.widget-drag-handle,
+.react-grid-item > .react-resizable-handle {
+  touch-action: none;
+}
+
 /* Resize handles — must be above widget chrome (z-10) and GlassPanel */
 .react-grid-item > .react-resizable-handle {
   z-index: 30 !important;
   position: absolute !important;
   opacity: 0;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
   background: none !important;
 }
-.react-grid-item:hover > .react-resizable-handle {
-  opacity: 0.6;
+.edit-mode .react-grid-item > .react-resizable-handle {
+  opacity: 0.8;
 }
-.react-resizable-handle::after {
-  border-color: var(--theme-primary) !important;
+.edit-mode .react-grid-item:hover > .react-resizable-handle,
+.edit-mode .react-grid-item.resizing > .react-resizable-handle {
+  opacity: 1;
+}
+.react-grid-item > .react-resizable-handle::after {
+  border: none !important;
+  transform: none !important;
 }
 
-/* South-east handle (corner) */
+/* Resize controls sit inside the panel edge: no stray diagonal strokes or
+   document overflow from the library's rotated default corner indicators. */
 .react-grid-item > .react-resizable-handle-se {
-  bottom: 0;
-  right: 0;
+  bottom: 3px !important;
+  right: 3px !important;
   cursor: se-resize !important;
-  width: 20px !important;
-  height: 20px !important;
+  width: 30px !important;
+  height: 30px !important;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2) !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
 .react-grid-item > .react-resizable-handle-se::after {
   content: "" !important;
   position: absolute !important;
-  right: 3px !important;
-  bottom: 3px !important;
-  width: 8px !important;
-  height: 8px !important;
-  border-right: 2px solid var(--theme-primary) !important;
-  border-bottom: 2px solid var(--theme-primary) !important;
-  border-top: none !important;
-  border-left: none !important;
+  right: 7px !important;
+  bottom: 7px !important;
+  width: 14px !important;
+  height: 14px !important;
+  background: radial-gradient(circle, var(--text-secondary) 1.1px, transparent 1.6px) 0 0 / 6px 6px !important;
 }
 
-/* South handle (bottom edge for vertical resize) */
+/* RGL's stylesheet loads after this file, so its rotated s/e transforms
+   need explicit overrides even though these handles have their own shape. */
 .react-grid-item > .react-resizable-handle-s {
-  bottom: -4px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 4px !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
+  margin-left: 0 !important;
   cursor: s-resize !important;
-  width: 40px !important;
-  height: 10px !important;
+  width: 44px !important;
+  height: 20px !important;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2) !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
 .react-grid-item > .react-resizable-handle-s::after {
   content: "" !important;
   position: absolute !important;
   left: 50% !important;
-  bottom: 2px !important;
+  bottom: 7px !important;
   transform: translateX(-50%) !important;
-  width: 24px !important;
+  width: 20px !important;
   height: 3px !important;
-  border-radius: 2px !important;
-  background: var(--theme-primary) !important;
+  border-radius: 999px !important;
+  background: var(--text-secondary) !important;
   border: none !important;
 }
 
-/* East handle (right edge for horizontal resize) */
 .react-grid-item > .react-resizable-handle-e {
-  right: -4px;
-  top: 50%;
-  transform: translateY(-50%);
+  right: 4px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  margin-top: 0 !important;
   cursor: e-resize !important;
-  width: 10px !important;
-  height: 40px !important;
+  width: 20px !important;
+  height: 44px !important;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-2) !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
 .react-grid-item > .react-resizable-handle-e::after {
   content: "" !important;
   position: absolute !important;
   top: 50% !important;
-  right: 2px !important;
+  right: 7px !important;
   transform: translateY(-50%) !important;
   width: 3px !important;
-  height: 24px !important;
-  border-radius: 2px !important;
-  background: var(--theme-primary) !important;
+  height: 20px !important;
+  border-radius: 999px !important;
+  background: var(--text-secondary) !important;
   border: none !important;
+}
+.react-grid-item > .react-resizable-handle:hover,
+.react-grid-item.resizing > .react-resizable-handle {
+  border-color: var(--theme-primary);
+}
+.react-grid-item > .react-resizable-handle:hover::after,
+.react-grid-item.resizing > .react-resizable-handle::after {
+  background-color: var(--theme-primary) !important;
 }
 
 /* Drop zone placeholder — clearly visible themed dashed outline */
@@ -892,6 +1374,26 @@ select option:checked {
   transition: all 150ms ease !important;
 }
 
+/* External-drop footprint: RGL renders the dropping item as an empty div
+   and stock CSS hides it (`visibility: hidden`), so users would only see
+   siblings parting with no idea where the widget lands. Show the same
+   dashed footprint instead — the div carries the drop x/y/w/h geometry. */
+.react-grid-item.dropping {
+  visibility: visible !important;
+  background: rgba(var(--theme-primary-rgb), 0.08) !important;
+  border: 2px dashed rgba(var(--theme-primary-rgb), 0.4) !important;
+  border-radius: 0.75rem !important;
+  opacity: 1 !important;
+}
+
+@keyframes widget-picker-dock-in {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.widget-picker-dock {
+  animation: widget-picker-dock-in 180ms ease-out both;
+}
+
 /* ─── Edit mode visual cues ─── */
 @keyframes widget-wobble {
   0%, 100% { transform: rotate(0deg); }
@@ -899,20 +1401,43 @@ select option:checked {
   75% { transform: rotate(0.3deg); }
 }
 
-.edit-mode .react-grid-item > .widget-container {
-  animation: widget-wobble 2s ease-in-out infinite;
+/* The wobble animates `transform`, so it must live on the INNER panel —
+   animating the item itself would override RGL's inline translate and
+   teleport widgets to the origin. */
+.edit-mode .react-grid-item > .widget-panel {
+  animation: none;
+  outline: 1px dashed var(--control-border);
+  outline-offset: 2px;
 }
-.edit-mode .react-grid-item:nth-child(odd) > .widget-container {
+.edit-mode .react-grid-item:nth-child(odd) > .widget-panel {
   animation-delay: 0.5s;
 }
-.edit-mode .react-grid-item:nth-child(3n) > .widget-container {
+.edit-mode .react-grid-item:nth-child(3n) > .widget-panel {
   animation-delay: 1s;
 }
 
 /* Stop wobble on actively dragged/resized widgets */
-.edit-mode .react-grid-item.react-draggable-dragging > .widget-container,
-.edit-mode .react-grid-item.resizing > .widget-container {
+.edit-mode .react-grid-item.react-draggable-dragging > .widget-panel,
+.edit-mode .react-grid-item.resizing > .widget-panel {
   animation: none;
+}
+
+/* Brief ring pulse on the just-dropped widget so the gesture lands with
+   visible feedback. `box-shadow` is safe to animate on the item itself
+   (unlike `transform`, it never fights RGL's inline positioning), and it
+   composes with the panel wobble running underneath. 650ms matches the
+   `dropFlashTimer` in DashboardGrid. Skipped under reduced motion by the
+   global rule below (and in JS via useMotionPreference). */
+@keyframes widget-drop-flash {
+  0% {
+    box-shadow: 0 0 0 3px rgba(var(--theme-primary-rgb), 0.55), 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--theme-primary-rgb), 0);
+  }
+}
+.edit-mode .react-grid-item.widget-container.widget-just-dropped {
+  animation: widget-drop-flash 650ms ease-out 1;
 }
 
 /* ─── Reduced motion (WCAG 2.3.3) ────────────────────────────────────────────
@@ -937,11 +1462,62 @@ select option:checked {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
-  .edit-mode .react-grid-item > .widget-container {
+  .edit-mode .react-grid-item > .widget-panel {
+    animation: none !important;
+  }
+
+  /* A11Y-08 — kill ambient loops outright rather than compressing them.
+   *
+   * The global rule above sets `animation-duration: 0.01ms` +
+   * `animation-iteration-count: 1`, which is the standard "neutralise"
+   * recipe. It is not sufficient for ambient loading effects: collapsing
+   * a shimmer to a single 0.01 ms iteration leaves the element parked on
+   * the animation's FINAL keyframe. For `pulse` that is `opacity: 1`
+   * (harmless), but for `shimmer` / `skeletonWave` the final frame is a
+   * translated highlight gradient sitting off to one side, so a
+   * reduced-motion user sees a permanently lopsided skeleton.
+   *
+   * Naming the classes explicitly and setting `animation: none` returns
+   * each element to its unanimated base style — a flat placeholder,
+   * which is exactly what a reduced-motion user should get. Keep this
+   * list in sync with `tailwind.config.js` → `theme.extend.animation`.
+   */
+  .animate-pulse,
+  .animate-pulse-slow,
+  .animate-shimmer,
+  .animate-skeleton-wave,
+  .shimmer,
+  .pulse-glow,
+  [data-skeleton] {
     animation: none !important;
   }
 }
 
+
+/* Application-shell presentation modes. Report mode keeps evidence and scope
+   metadata while removing commands; kiosk mode gives the active route the
+   entire viewport and removes page-level editing chrome. */
+[data-presentation-mode='report'] [data-action-zone='commands'],
+[data-presentation-mode='kiosk'] [data-role='page-header'],
+[data-presentation-mode='kiosk'] [data-role='compact-breadcrumbs'] {
+  display: none !important;
+}
+
+[data-presentation-mode='report'] [data-role='page-container'] {
+  gap: 1.25rem;
+}
+
+[data-presentation-mode='kiosk'] [data-role='page-container'] {
+  min-height: 100vh;
+}
+
+.kiosk-surface {
+  background-color: color-mix(in srgb, var(--bg-app) var(--kiosk-background-opacity, 100%), transparent);
+}
+
+.kiosk-panel {
+  background-color: color-mix(in srgb, var(--surface-1) var(--kiosk-panel-opacity, 100%), transparent);
+}
 
 /* === @media print (Phase-40 / Prompt 54) =====================================
  * Live SPA printing: hide app chrome, swap dark glass surfaces for white paper,
@@ -969,6 +1545,14 @@ select option:checked {
     --text-secondary: #222222;
     --text-muted: #555555;
     color-scheme: light;
+  }
+
+  [data-role='report-masthead'] {
+    display: flex !important;
+  }
+
+  [data-presentation-mode='report'] [data-role='page-header'] {
+    box-shadow: none !important;
   }
 
   html, body {
@@ -1066,6 +1650,15 @@ select option:checked {
 }
 
 
+.checkbox-indicator svg {
+  visibility: hidden;
+}
+
+.peer:checked + .checkbox-indicator svg,
+.peer:indeterminate + .checkbox-indicator svg {
+  visibility: visible;
+}
+
 /* === @media (forced-colors: active) (Phase-46 / Prompt 11) ====================
  * Windows High Contrast / Aquatic / Contrast Themes support.
  *
@@ -1101,6 +1694,115 @@ select option:checked {
  * `forced-colors:` variant or `@media (forced-colors: active)` block.
  * ============================================================================ */
 @media (forced-colors: active) {
+  /* ── Design-token fallbacks ────────────────────────────────────────────
+   * The component layer is written almost entirely against CSS custom
+   * properties (`bg-[var(--surface-1)]`, `text-[var(--text-secondary)]`,
+   * `border-[var(--border-default)]`). Those resolve to fixed hex and
+   * rgba values, and forced-colors mode does NOT rewrite custom
+   * properties — it only overrides the small set of colour properties
+   * the UA recognises, and even then only where the author has not
+   * pinned a value.
+   *
+   * The practical consequence: a panel whose background is
+   * `var(--surface-1)` = `#11151c` keeps rendering near-black in a High
+   * Contrast *light* theme, and its `rgba(255,255,255,0.09)` border
+   * disappears entirely (alpha borders are treated as transparent).
+   * Users get an unreadable, borderless slab.
+   *
+   * Remapping the tokens themselves fixes every consumer at once,
+   * including components that have no `forced-colors:` variant of their
+   * own and pages we have not audited individually. Per-component
+   * `forced-colors:` classes then only need to handle genuinely
+   * component-specific chrome (shadows, gradients, glass).
+   *
+   * `Canvas` / `CanvasText` / `Highlight` / `GrayText` / `LinkText` are
+   * the CSS Color 4 system colours the OS theme populates.
+   *
+   * WHY EVERY DECLARATION HERE IS `!important`
+   * ------------------------------------------
+   * `ThemeProvider` writes the live theme onto the document element as
+   * INLINE style — `root.style.setProperty('--surface-1', …)` — for
+   * `--theme-*`, `--surface-1..3`, `--glass-bg`, `--glass-border`, and
+   * `--text-primary|secondary|muted`. An inline declaration outranks
+   * every normal author rule no matter how specific the selector is, so
+   * a plain `:root { --surface-1: Canvas }` inside this media block
+   * simply loses at runtime and the whole remap silently does nothing.
+   *
+   * An `!important` AUTHOR declaration is the one thing that does beat a
+   * non-important inline declaration (CSS Cascade 4 §6.6.1), which is
+   * why it is used here rather than as a shortcut around specificity.
+   * The corollary is a hard rule: `ThemeProvider` must never call
+   * `setProperty(..., 'important')`, and no rule outside this block may
+   * mark these tokens `!important` — either would re-break the remap.
+   * `scripts/audit-forced-colors.mjs` resolves the cascade and fails the
+   * build if either happens.
+   *
+   * The selector list mirrors the classes `ThemeProvider` actually
+   * toggles on `<html>` (`dark` / `light-mode`). `:root.light-mode` is
+   * listed explicitly because it is where the light palette is defined
+   * (index.css L540) and would otherwise out-specify a bare `:root`
+   * should a future edit drop the `!important`.
+   * ------------------------------------------------------------------- */
+  :root,
+  :root.dark,
+  :root.light-mode {
+    --bg: Canvas !important;
+    --bg-app: Canvas !important;
+    --surface-1: Canvas !important;
+    --surface-2: Canvas !important;
+    --surface-3: Canvas !important;
+    --nav-rail-bg: Canvas !important;
+    --nav-context-bg: Canvas !important;
+    --nav-active-bg: Canvas !important;
+    --nav-active-indicator: Highlight !important;
+    --surface-elevated: Canvas !important;
+    --surface-overlay: Canvas !important;
+    --glass-bg: Canvas !important;
+    --glass-border: CanvasText !important;
+
+    --text-primary: CanvasText !important;
+    --text-secondary: CanvasText !important;
+    /* GrayText is the OS's own "de-emphasised" colour and is guaranteed
+     * to stay legible against Canvas, unlike our alpha-blended greys. */
+    --text-muted: GrayText !important;
+    --text-inverse: Canvas !important;
+    --text-on-accent: Canvas !important;
+
+    --border-subtle: CanvasText !important;
+    --border-default: CanvasText !important;
+    --border-strong: CanvasText !important;
+
+    /* Brand accents become the OS accent so "this is the active/primary
+     * thing" survives, instead of collapsing into body text. */
+    --theme-primary: Highlight !important;
+    --theme-accent: Highlight !important;
+    --theme-on-primary: HighlightText !important;
+    --theme-on-accent: HighlightText !important;
+    --semantic-info: CanvasText !important;
+    --semantic-success: CanvasText !important;
+    --semantic-warning: CanvasText !important;
+    --semantic-danger: CanvasText !important;
+    --semantic-purple: CanvasText !important;
+    --semantic-info-bg: Canvas !important;
+    --semantic-success-bg: Canvas !important;
+    --semantic-warning-bg: Canvas !important;
+    --semantic-danger-bg: Canvas !important;
+    --semantic-purple-bg: Canvas !important;
+    --semantic-info-border: CanvasText !important;
+    --semantic-success-border: CanvasText !important;
+    --semantic-warning-border: CanvasText !important;
+    --semantic-danger-border: CanvasText !important;
+    --semantic-purple-border: CanvasText !important;
+
+    /* Shadows are suppressed by the UA in forced-colors mode; zeroing
+     * them here stops components from reserving visual weight that will
+     * never be painted. Borders (pinned above) carry the elevation. */
+    --elevation-0: none !important;
+    --elevation-1: none !important;
+    --elevation-2: none !important;
+    --elevation-3: none !important;
+  }
+
   /* Restore a visible focus ring for keyboard users. The neon focus rings
    * across the app use `box-shadow` (Tailwind `ring-*`), which is
    * suppressed entirely in forced-colors mode. Use `outline` instead so
@@ -1108,6 +1810,19 @@ select option:checked {
   *:focus-visible {
     outline: 2px solid Highlight !important;
     outline-offset: 2px !important;
+  }
+
+  .peer:checked + .checkbox-indicator,
+  .peer:indeterminate + .checkbox-indicator {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+    border-color: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  .peer:focus-visible + .checkbox-indicator {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 
   /* GlassPanel / Card / any opted-in print-card surface. These are the
@@ -1246,6 +1961,7 @@ figure[data-print-card]:fullscreen > div[role='img'] {
   flex: 1 1 auto;
   height: auto !important;
   min-height: 0;
+  max-height: none !important;
 }
 
 figure[data-print-card]:fullscreen h3 {
@@ -1321,35 +2037,32 @@ figure[data-print-card]:fullscreen p {
 /* react-day-picker theming for the RangePicker popover.
    Keeps the calendar consistent with the dark glass surface tokens. */
 .rdp-tesla {
-  --rdp-cell-size: 36px;
-  --rdp-accent-color: var(--accent, #2563eb);
-  --rdp-background-color: rgba(255, 255, 255, 0.06);
-  --rdp-accent-color-dark: var(--accent, #2563eb);
-  --rdp-background-color-dark: rgba(255, 255, 255, 0.08);
-  --rdp-outline: 2px solid var(--accent, #2563eb);
-  --rdp-outline-selected: 2px solid var(--accent, #2563eb);
+  --rdp-day-height: 36px;
+  --rdp-day-width: 36px;
+  --rdp-day_button-height: 34px;
+  --rdp-day_button-width: 34px;
+  --rdp-accent-color: var(--theme-primary);
+  --rdp-accent-background-color: var(--semantic-info-bg);
   margin: 0;
   color: var(--text-primary);
 }
-.rdp-tesla .rdp-day_today:not(.rdp-day_selected) {
+.rdp-tesla .rdp-today:not(.rdp-selected) {
   font-weight: 700;
-  color: var(--accent, #2563eb);
+  color: var(--theme-primary);
 }
-.rdp-tesla .rdp-day_selected,
-.rdp-tesla .rdp-day_selected:focus-visible,
-.rdp-tesla .rdp-day_selected:hover {
-  background-color: var(--accent, #2563eb);
-  color: white;
+.rdp-tesla .rdp-selected .rdp-day_button {
+  background-color: var(--theme-primary);
+  color: var(--theme-on-primary);
 }
-.rdp-tesla .rdp-day_range_middle {
-  background-color: rgba(37, 99, 235, 0.18);
+.rdp-tesla .rdp-range_middle .rdp-day_button {
+  background-color: var(--rdp-accent-background-color);
   color: var(--text-primary);
 }
-.rdp-tesla .rdp-button:focus-visible {
-  outline: 2px solid var(--accent, #2563eb);
+.rdp-tesla .rdp-day_button:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
-.rdp-tesla .rdp-head_cell {
+.rdp-tesla .rdp-weekday {
   color: var(--text-muted);
   font-weight: 500;
 }
@@ -1357,9 +2070,45 @@ figure[data-print-card]:fullscreen p {
   color: var(--text-primary);
   font-weight: 600;
 }
-.rdp-tesla .rdp-nav_button {
+.rdp-tesla .rdp-button_previous,
+.rdp-tesla .rdp-button_next {
   color: var(--text-secondary);
 }
-.rdp-tesla .rdp-nav_button:hover {
-  background-color: rgba(255, 255, 255, 0.06);
+.rdp-tesla .rdp-button_previous:hover,
+.rdp-tesla .rdp-button_next:hover {
+  background-color: var(--control-bg-hover);
+}
+
+/* ── Window-controls-overlay (installed desktop PWA) ───────────────────────
+   Chrome/Edge on Windows, macOS, and ChromeOS draw the min/max/close
+   buttons over the window's top corner and yield the rest of the title
+   bar to web content when the manifest opts into `window-controls-overlay`.
+   The workspace header becomes the drag handle; interactive descendants
+   stay clickable via `no-drag`. Content keeps clear of the OS controls
+   using the titlebar-area geometry (right side in LTR, left in RTL).
+   Browsers without WCO never match the media query, so browser tabs and
+   the mobile appbar are untouched. */
+@media (display-mode: window-controls-overlay) {
+  [data-role='workspace-header'] {
+    -webkit-app-region: drag;
+    app-region: drag;
+    /* LTR: controls occupy [area-x + area-width, 100vw]. */
+    padding-inline-end: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 1rem);
+  }
+  html[dir='rtl'] [data-role='workspace-header'] {
+    /* RTL: controls occupy [0, area-x]. */
+    padding-inline-end: calc(env(titlebar-area-x, 0px) + 1rem);
+  }
+  [data-role='workspace-header'] :is(a, button, input, select, textarea, [role='button'], [role='combobox']) {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+}
+
+/* The one-row status bar keeps clear of phone side insets (landscape notch). */
+@media (width < 768px) {
+  [data-role='status-bar'] {
+    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+  }
 }

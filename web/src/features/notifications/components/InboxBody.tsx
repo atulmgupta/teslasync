@@ -8,7 +8,7 @@
  *   - Auto-mark-read on open (opt-out via localStorage)
  *   - Per-row context menu (view context, mark read/unread, archive/restore,
  *     delete)
- *   - Day-grouped flat list AND threaded grouped list
+ *   - Selectable flat table AND threaded grouped list
  *
  * Used by InboxPage (`archived=false`) and ArchivedPage (`archived=true`).
  * Was previously an inner component of the now-removed NotificationsPage.
@@ -19,6 +19,7 @@ import {
   useMemo,
   useRef,
   useCallback,
+  useState,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -36,17 +37,31 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { Button, GlassPanel, useContextMenu, type ContextMenuItem } from '@/components/ui';
+import {
+  Button,
+  ConfirmDialog,
+  GlassPanel,
+  Modal,
+  Pagination,
+  Select,
+  Text,
+  useContextMenu,
+  type ContextMenuItem,
+} from '@/components/ui';
 import { BulkActionsToolbar, type BulkAction } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback/EmptyState';
-import { Skeleton } from '@/components/feedback/Skeleton';
-import { useToast } from '@/components/feedback/Toast';
-import { FadeIn } from '@/components/motion/FadeIn';
+import { EmptyState, InlineCallout, QueryError, Skeleton, StaleRefreshWarning, useToast } from '@/components/feedback';
+import { ListExportMenu, type ExportScope } from '@/components/forms';
+import { FadeIn } from '@/components/motion';
+import { useDataState } from '@/hooks/useDataState';
 import { useBulkSelection } from '@/hooks/useBulkSelection';
+import { useConfirm } from '@/hooks/useConfirm';
 import { useAnnouncer } from '@/hooks/useAnnouncer';
-import { useUrlEnum, useUrlString, useUrlArray, useUrlBatch } from '@/hooks/useUrlState';
+import { useRangeState } from '@/hooks/useRangeState';
+import { useProductPreferences } from '@/hooks/useProductPreferences';
+import { useUrlEnum, useUrlString, useUrlArray, useUrlBatch, useUrlNumber } from '@/hooks/useUrlState';
 import {
   useNotificationLogs,
+  useNotificationLogCount,
   useNotificationGroups,
   useArchiveNotifications,
   useUnarchiveNotifications,
@@ -54,15 +69,21 @@ import {
   useMarkNotificationsUnread,
   useBulkMarkRead,
   useDeleteNotifications,
+  useAlertDetail,
+  useAcknowledgeAlert,
+  useReopenAlert,
   type NotificationFilters,
 } from '@/api/hooks/useNotifications';
 import type { NotificationLog, AlertRule, Vehicle, Alert } from '@/api/types';
 import { getAlertDrillthroughHref } from '@/lib/alertDrillthrough';
-import { NotificationFilterBar } from './NotificationFilterBar';
-import { AIInboxAutoCategorization } from '@/components/ai/AIInboxAutoCategorization';
-import { NotificationRow } from './NotificationRow';
+import { NotificationFilterBar, presentationSeverity } from './NotificationFilterBar';
+import { AIInboxAutoCategorization } from '@/components/ai';
 import { NotificationGroupRow } from './NotificationGroupRow';
-import { PullToRefresh, SwipeRow } from '@/components/mobile';
+import { AlertDetailDrawer } from './AlertDetailDrawer';
+import { PullToRefresh } from '@/components/mobile';
+import { exportAsCSV, exportAsJSON } from '@/lib/export';
+import { NotificationInboxTable } from './NotificationInboxTable';
+import { NotificationInboxDetails } from './NotificationInboxDetails';
 
 const SEVERITY_VALUES = ['info', 'warn', 'critical'] as const;
 type SeverityValue = (typeof SEVERITY_VALUES)[number];
@@ -70,12 +91,39 @@ type SeverityValue = (typeof SEVERITY_VALUES)[number];
 const READ_VALUES = ['all', 'read', 'unread'] as const;
 type ReadValue = (typeof READ_VALUES)[number];
 
-// Grouped/threaded vs flat inbox view. Default
-// is grouped because power users with many alert rules drown in flat
-// duplicates; flat remains available for the historical workflow and
-// for users who want to see every individual delivery.
+// Show each notification on arrival; grouped threads remain an opt-in view.
 const VIEW_VALUES = ['grouped', 'flat'] as const;
 type ViewValue = (typeof VIEW_VALUES)[number];
+const INBOX_PAGE_SIZE = 50;
+
+function parseFilterIds(values: string[]): number[] {
+  // Ignore malformed URL entries without coercing hex/exponents or rounding
+  // unsafe IDs into another record. Keep valid IDs even if not in loaded options.
+  return values
+    .filter(value => /^\d+$/.test(value))
+    .map(Number)
+    .filter(id => Number.isSafeInteger(id) && id > 0);
+}
+
+function notificationExportRow(log: NotificationLog): Record<string, unknown> {
+  return {
+    id: log.id,
+    created_at: log.created_at,
+    sent_at: log.sent_at,
+    scheduled_at: log.scheduled_at ?? '',
+    title: log.title,
+    message: log.message,
+    severity: log.severity ?? '',
+    event_type: log.event_type ?? '',
+    status: log.status,
+    read_at: log.read_at ?? '',
+    archived_at: log.archived_at ?? '',
+    channel_id: log.channel_id,
+    alert_id: log.alert_id,
+    latency_ms: log.latency_ms ?? null,
+    error: log.error,
+  };
+}
 
 const PREF_MARK_ON_OPEN = 'teslasync.notifications.markOnOpen';
 const PREF_MARK_ON_CLICK = 'teslasync.notifications.markOnClick';
@@ -89,47 +137,6 @@ function readPref(key: string): boolean {
   } catch {
     return true;
   }
-}
-
-/**
- * Group ISO timestamps into "Today" / "Yesterday" / dated buckets keyed by
- * the user's local day. Rows are returned in the order they came in (newest
- * first); the day grouping just adds headers.
- */
-function groupByDay<T extends { created_at: string }>(rows: T[]): { day: string; rows: T[] }[] {
-  if (rows.length === 0) return [];
-  const fmt = new Intl.DateTimeFormat(undefined, {
-    weekday: 'long',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
-
-  const labelFor = (d: Date): string => {
-    const day = new Date(d);
-    day.setHours(0, 0, 0, 0);
-    if (day.getTime() === today.getTime()) return 'Today';
-    if (day.getTime() === yesterday.getTime()) return 'Yesterday';
-    return fmt.format(d);
-  };
-
-  const out: { day: string; rows: T[] }[] = [];
-  let current: { day: string; rows: T[] } | null = null;
-  for (const row of rows) {
-    const d = new Date(row.created_at);
-    if (Number.isNaN(d.getTime())) continue;
-    const label = labelFor(d);
-    if (!current || current.day !== label) {
-      current = { day: label, rows: [] };
-      out.push(current);
-    }
-    current.rows.push(row);
-  }
-  return out;
 }
 
 export interface InboxBodyProps {
@@ -147,62 +154,96 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
   const [severityRaw] = useUrlArray('severity');
   const [vehicleIdsRaw] = useUrlArray('vehicle_id');
   const [ruleIdsRaw] = useUrlArray('rule_id');
+  const [source] = useUrlEnum<'all' | 'rule'>('source', ['all', 'rule'], 'all');
   const [search] = useUrlString('q', '');
   const [readState] = useUrlEnum<ReadValue>('read', READ_VALUES, 'all');
-  const [from] = useUrlString('from', '');
-  const [to] = useUrlString('to', '');
+  const { preferences } = useProductPreferences();
+  const {
+    startInstant,
+    endInstantExclusive,
+  } = useRangeState({
+    defaultPresetId: preferences.defaultAnalysisRange,
+  });
   // View mode is URL-backed too so a deep link can
   // express "Inbox, grouped" vs "Inbox, flat" independent of filter state.
-  const [view, setView] = useUrlEnum<ViewValue>('view', VIEW_VALUES, 'grouped');
+  const [view, setView] = useUrlEnum<ViewValue>('view', VIEW_VALUES, 'flat');
+  const [page, setPage] = useState(1);
+  const [requestedSize] = useUrlNumber('size', INBOX_PAGE_SIZE);
+  const pageSize = [25, 50, 100].includes(requestedSize) ? requestedSize : INBOX_PAGE_SIZE;
   const setFiltersBatch = useUrlBatch();
   const isGrouped = view === 'grouped' && !archived;
 
   // Sanitize unknown severity values so a hand-edited URL can't corrupt the
   // request payload.
   const severity = useMemo<SeverityValue[]>(
-    () => severityRaw.filter((s): s is SeverityValue => SEVERITY_VALUES.includes(s as SeverityValue)),
+    () => severityRaw.filter((s): s is SeverityValue => SEVERITY_VALUES.some(value => value === s)),
     [severityRaw],
   );
-  const vehicleIds = useMemo<number[]>(() => {
-    return vehicleIdsRaw
-      .map(v => Number(v))
-      .filter(n => Number.isFinite(n) && n > 0);
-  }, [vehicleIdsRaw]);
-  const ruleIds = useMemo<number[]>(() => {
-    return ruleIdsRaw
-      .map(v => Number(v))
-      .filter(n => Number.isFinite(n) && n > 0);
-  }, [ruleIdsRaw]);
+  const presentationSeverities = useMemo<SeverityValue[]>(
+    () => severityRaw
+      .map(presentationSeverity)
+      .filter((value): value is SeverityValue => SEVERITY_VALUES.some(severity => severity === value)),
+    [severityRaw],
+  );
+  const vehicleIds = useMemo(() => parseFilterIds(vehicleIdsRaw), [vehicleIdsRaw]);
+  const ruleIds = useMemo(() => parseFilterIds(ruleIdsRaw), [ruleIdsRaw]);
 
   const filters = useMemo<NotificationFilters>(() => ({
     archived,
     severity: severity.length ? severity : undefined,
     vehicle_id: vehicleIds.length ? vehicleIds : undefined,
     rule_id: ruleIds.length ? ruleIds : undefined,
+    source: source === 'rule' ? 'rule' : undefined,
     q: search || undefined,
-    from: from || undefined,
-    to: to || undefined,
+    from: startInstant,
+    to_exclusive: endInstantExclusive,
     read: readState === 'all' ? undefined : readState === 'read',
-  }), [archived, severity, vehicleIds, ruleIds, search, from, to, readState]);
+    limit: pageSize,
+    offset: (page - 1) * pageSize,
+  }), [archived, severity, vehicleIds, ruleIds, source, search, startInstant, endInstantExclusive, readState, page, pageSize]);
+
+  const presentationFilters = useMemo<NotificationFilters>(() => ({
+    ...filters,
+    severity: presentationSeverities.length ? presentationSeverities : undefined,
+  }), [filters, presentationSeverities]);
+
+  const severityKey = severityRaw.join(',');
+  const vehicleKey = vehicleIdsRaw.join(',');
+  const ruleKey = ruleIdsRaw.join(',');
+  useEffect(() => { setPage(1); }, [archived, severityKey, vehicleKey, ruleKey, source, search, startInstant, endInstantExclusive, readState, view, pageSize]);
 
   const handleFiltersChange = useCallback((next: NotificationFilters) => {
     // Bridge the existing controlled-component contract back into the
-    // discrete URL params so the FilterBar UI stays untouched. All seven
-    // keys are written atomically via useUrlBatch — without this, the
+    // discrete URL params shared by grouped controls and table headers.
+    // Filter keys are written atomically via useUrlBatch — without this, the
     // react-router-dom v6 setSearchParams race would discard 6 of 7
     // updates whenever a saved view applied multi-key filters.
     const readValue =
       next.read === undefined ? null : next.read ? 'read' : 'unread';
-    setFiltersBatch({
-      severity: (next.severity ?? []).join(',') || null,
+    // Presentation aliases must not rewrite source spellings or unrelated
+    // unknown URL members when another filter is edited.
+    const nextSeverity = next.severity === presentationFilters.severity
+      ? severityRaw
+      : next.severity === undefined
+        ? []
+        : [
+            ...severityRaw.filter(value => {
+              const displayValue = presentationSeverity(value);
+              return !SEVERITY_VALUES.some(severity => severity === displayValue)
+                || next.severity?.some(severity => severity === displayValue);
+            }),
+            ...next.severity.filter(value => !presentationSeverities.includes(value)),
+          ];
+    const urlUpdates = {
+      severity: nextSeverity.join(',') || null,
       vehicle_id: (next.vehicle_id ?? []).map(String).join(',') || null,
       rule_id: (next.rule_id ?? []).map(String).join(',') || null,
+      source: next.source ?? null,
       q: next.q ?? null,
-      from: next.from ?? null,
-      to: next.to ?? null,
       read: readValue,
-    });
-  }, [setFiltersBatch]);
+    };
+    setFiltersBatch(urlUpdates);
+  }, [setFiltersBatch, presentationFilters.severity, severityRaw, presentationSeverities]);
 
   // Inbox auto-categorization apply callback.
   // The AI panel's "Apply categories as filter" button passes a
@@ -218,19 +259,36 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
     });
   }, [setFiltersBatch]);
 
-  const { data: rawRows, isLoading, error, refetch } = useNotificationLogs(filters, { enabled: !isGrouped });
+  const logsQuery = useNotificationLogs(filters, { enabled: !isGrouped });
+  const { data: rawRows, isLoading, refetch } = logsQuery;
+  const logsState = useDataState(logsQuery);
+  const countQuery = useNotificationLogCount(filters, { grouped: isGrouped });
+  const { data: countData } = countQuery;
+  const countState = useDataState(countQuery);
   const rows = useMemo<NotificationLog[]>(() => rawRows ?? [], [rawRows]);
+  const [openedLog, setOpenedLog] = useState<NotificationLog | null>(null);
+  const alertDetail = useAlertDetail(openedLog?.alert_id != null ? openedLog.id : null);
+  const acknowledgeAlert = useAcknowledgeAlert();
+  const reopenAlert = useReopenAlert();
 
   // Grouped/threaded fetch. Only enabled in
   // grouped mode AND on the inbox tab (archived doesn't group; the
   // archive workflow is row-by-row triage).
+  const groupsQuery = useNotificationGroups(filters, { enabled: isGrouped });
   const {
     data: rawGroups,
-    isLoading: groupsLoading,
-    error: groupsError,
     refetch: groupsRefetch,
-  } = useNotificationGroups(filters, { enabled: isGrouped });
+  } = groupsQuery;
+  const groupsState = useDataState(groupsQuery);
+  const listState = isGrouped ? groupsState : logsState;
+  const listQuery = isGrouped ? groupsQuery : logsQuery;
+  const initialLoading = !listState.hasData && !listState.fatalError && listQuery.fetchStatus === 'fetching';
+  const unresolvedList = !listState.hasData && !listState.fatalError && !initialLoading;
   const groups = useMemo(() => rawGroups ?? [], [rawGroups]);
+  const groupedNotificationCount = useMemo(
+    () => groups.reduce((total, group) => total + Math.max(0, group.count), 0),
+    [groups],
+  );
 
   const ruleMap = useMemo<Record<number, AlertRule>>(() => {
     const m: Record<number, AlertRule> = {};
@@ -249,8 +307,26 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
   const archiveMut = useArchiveNotifications();
   const unarchiveMut = useUnarchiveNotifications();
   const deleteMut = useDeleteNotifications();
+  const { confirm: confirmDelete, dialogProps: deleteDialogProps } = useConfirm();
   const toast = useToast();
   const { announce } = useAnnouncer();
+
+  const handleSingleDelete = useCallback(
+    async (log: NotificationLog) => {
+      const ok = await confirmDelete({
+        title: t('notifications.inbox.single.deleteConfirmTitle', 'Delete this notification?'),
+        message: t(
+          'notifications.inbox.single.deleteConfirmBody',
+          '“{{title}}” will be permanently removed. Archive is usually the safer choice.',
+          { title: log.title },
+        ),
+        variant: 'danger',
+        confirmLabel: t('common.delete', 'Delete'),
+      });
+      if (ok) deleteMut.mutate([log.id]);
+    },
+    [confirmDelete, deleteMut, t],
+  );
 
   // Auto-mark-read on inbox open (only on the Inbox tab, flat view; in
   // grouped view this would dismiss every thread head and defeat the
@@ -276,17 +352,67 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
     (id: number, on: boolean) => bulkSelection.setSelected(id, on),
     [bulkSelection],
   );
-  const visibleIds = useMemo(() => rows.map(r => r.id), [rows]);
-  const selectAllVisible = useCallback(
-    () => bulkSelection.selectAll(visibleIds),
-    [bulkSelection, visibleIds],
+  const setTableSelection = useCallback(
+    (ids: number[]) => {
+      const next = new Set(ids);
+      for (const id of selected) {
+        if (!next.has(id)) toggleSelected(id, false);
+      }
+      for (const id of ids) {
+        if (!selected.has(id)) toggleSelected(id, true);
+      }
+    },
+    [selected, toggleSelected],
   );
-  const allVisibleSelected = bulkSelection.masterState(visibleIds) === 'all';
+  const visibleExportRows = useMemo(
+    () =>
+      isGrouped
+        ? groups.map((group) => ({
+            ...notificationExportRow(group.latest),
+            thread_count: group.count,
+            unread_count: group.unread_count,
+            vehicle_ids: group.vehicle_ids.join(','),
+          }))
+        : rows.map((row) => ({
+            ...notificationExportRow(row),
+            thread_count: 1,
+            unread_count: row.read_at ? 0 : 1,
+            vehicle_ids: '',
+          })),
+    [groups, isGrouped, rows],
+  );
+  const selectedExportRows = useMemo(
+    () =>
+      isGrouped
+        ? []
+        : rows
+            .filter((row) => selected.has(row.id))
+            .map((row) => notificationExportRow(row)),
+    [isGrouped, rows, selected],
+  );
+  const exportRows = useCallback(
+    (scope: ExportScope) =>
+      scope === 'selected' && selectedExportRows.length > 0
+        ? selectedExportRows
+        : visibleExportRows,
+    [selectedExportRows, visibleExportRows],
+  );
+  const exportFilename = `${archived ? 'teslasync-notifications-archive' : 'teslasync-notifications'}-${new Date().toISOString().slice(0, 10)}`;
+  const handleExportCsv = useCallback(
+    (scope: ExportScope) => {
+      exportAsCSV(exportRows(scope), `${exportFilename}.csv`);
+    },
+    [exportFilename, exportRows],
+  );
+  const handleExportJson = useCallback(
+    (scope: ExportScope) => {
+      exportAsJSON(exportRows(scope), `${exportFilename}.json`);
+    },
+    [exportFilename, exportRows],
+  );
   // Drop selections when filter changes — selection should never carry over
   // across a different result set.
   useEffect(() => { clearSelection(); }, [filters, clearSelection]);
-
-  const grouped = useMemo(() => groupByDay(rows), [rows]);
 
   const unreadCount = useMemo(
     () => rows.reduce((acc, r) => (r.read_at ? acc : acc + 1), 0),
@@ -408,10 +534,29 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
   }, [archived, t, handleBulkArchive, handleBulkUnarchive, handleBulkMarkRead, handleBulkDelete]);
 
   const handleRowActivate = (log: NotificationLog) => {
-    if (log.read_at) return;
-    if (!readPref(PREF_MARK_ON_CLICK)) return;
-    markReadMut.mutate([log.id]);
+    setOpenedLog(log);
+    if (!log.read_at && readPref(PREF_MARK_ON_CLICK)) markReadMut.mutate([log.id]);
   };
+
+  const openedRule = openedLog?.alert_id != null ? ruleMap[openedLog.alert_id] : undefined;
+  const openedVehicle = openedRule?.vehicle_id != null ? vehicleMap[openedRule.vehicle_id] : undefined;
+  const openedAlert: Alert | null = openedLog?.alert_id != null ? {
+    id: openedLog.id,
+    vehicle_id: openedVehicle?.id ?? openedRule?.vehicle_id ?? 0,
+    type: openedRule?.name ?? openedLog.event_type ?? openedLog.title,
+    severity: openedLog.severity ?? '',
+    title: openedLog.title,
+    message: openedLog.message,
+    is_read: !!openedLog.read_at,
+    created_at: openedLog.created_at,
+    rule_id: openedRule?.id,
+    rule_signal: openedRule?.signal_name,
+  } : null;
+  const canWriteAlert = openedAlert !== null &&
+    alertDetail.data?.id === openedAlert.id &&
+    (alertDetail.data.acknowledged_at === null || Boolean(alertDetail.data.acknowledged_at?.trim())) &&
+    !alertDetail.isFetching && !alertDetail.error &&
+    !acknowledgeAlert.isPending && !reopenAlert.isPending;
 
   const navigate = useNavigate();
   const { openMenu: openRowContextMenu } = useContextMenu();
@@ -459,7 +604,7 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
           id: log.id,
           vehicle_id: vehicle?.id ?? rule.vehicle_id ?? 0,
           type: rule.name ?? log.title,
-          severity: (rule.severity ?? 'info') as Alert['severity'],
+          severity: log.severity ?? '',
           title: log.title,
           message: log.message,
           is_read: isRead,
@@ -483,17 +628,17 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
         label: t('common.delete', 'Delete'),
         icon: <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />,
         destructive: true,
-        onClick: () => deleteMut.mutate([log.id]),
+        onClick: () => void handleSingleDelete(log),
       });
       return items;
     },
-    [ruleMap, vehicleMap, t, archiveMut, unarchiveMut, markReadMut, markUnreadMut, deleteMut, navigate],
+    [ruleMap, vehicleMap, t, archiveMut, unarchiveMut, markReadMut, markUnreadMut, handleSingleDelete, navigate],
   );
   const handleRowContextMenu = useCallback(
     (log: NotificationLog) =>
       (e: ReactMouseEvent<HTMLDivElement>) => {
-        const target = e.target as HTMLElement;
-        if (target.closest('input, textarea, select, a, button')) return;
+        const target = e.target;
+        if (target instanceof Element && target.closest('input, textarea, select, a, button')) return;
         const items = buildRowContextMenu(log);
         if (items.length === 0) return;
         e.preventDefault();
@@ -502,34 +647,139 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
     [buildRowContextMenu, openRowContextMenu],
   );
 
+  const listHeading = (
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+      <Text variant="bodySm" className="font-semibold text-[var(--text-primary)]">
+        {t('notifications.inbox.evidence.title', 'Notification evidence')}
+      </Text>
+      <span className="text-xs text-[var(--text-muted)]" data-testid="inbox-result-count">
+        {countData?.total != null
+          ? isGrouped
+            ? t('notifications.inbox.threadCountLabel', '{{count}} threads', { count: countData.total })
+            : t('notifications.inbox.countLabel', '{{count}} notifications', { count: countData.total })
+          : listState.hasData
+            ? t('notifications.inbox.loadedCount', '{{count}} loaded · total unavailable', { count: isGrouped ? groups.length : rows.length })
+            : t('common.unknown', 'Unknown')}
+        {isGrouped && listState.hasData && <>
+          <span aria-hidden="true"> · </span>
+          {t('notifications.inbox.loadedPageMembership', '{{count}} notifications in loaded threads on this page', { count: groupedNotificationCount })}
+        </>}
+      </span>
+    </div>
+  );
+  const listActions = (
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+      {isGrouped && <Select
+        size="sm"
+        value={readState}
+        onChange={event => {
+          const value = event.target.value;
+          if (value === 'all' || value === 'read' || value === 'unread') {
+            handleFiltersChange({ ...presentationFilters, read: value === 'all' ? undefined : value === 'read' });
+          }
+        }}
+        aria-label={t('notifications.inbox.filter.readState', 'Filter by read state')}
+        options={[
+          { value: 'all', label: t('notifications.inbox.filter.allReadStates', 'All read states') },
+          { value: 'read', label: t('notifications.inbox.columns.read', 'Read') },
+          { value: 'unread', label: t('notifications.inbox.columns.unread', 'Unread') },
+        ]}
+      />}
+      {isGrouped && <ListExportMenu
+        onExportCsv={handleExportCsv}
+        onExportJson={handleExportJson}
+        selectedCount={isGrouped ? 0 : selected.size}
+        visibleCount={visibleExportRows.length}
+        disabled={visibleExportRows.length === 0 || initialLoading}
+        testId="notification-export"
+      />}
+      {!archived && (
+        <div className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] p-0.5"
+          role="group" aria-label={t('notifications.view.label', 'View')}>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setView('grouped')}
+            aria-pressed={view === 'grouped'} aria-label={t('notifications.view.grouped', 'Grouped')}
+            className={cn(view === 'grouped' && 'bg-[var(--surface-2)] text-[var(--text-primary)]')}
+            data-testid="view-toggle-grouped">
+            <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">{t('notifications.view.grouped', 'Grouped')}</span>
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => setView('flat')}
+            aria-pressed={view === 'flat'} aria-label={t('notifications.view.flat', 'Flat')}
+            className={cn(view === 'flat' && 'bg-[var(--surface-2)] text-[var(--text-primary)]')}
+            data-testid="view-toggle-flat">
+            <List className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">{t('notifications.view.flat', 'Flat')}</span>
+          </Button>
+        </div>
+      )}
+      {!archived && !isGrouped && unreadCount > 0 && (
+        <Button variant="ghost" size="sm" onClick={handleMarkAllRead} disabled={bulkMarkReadMut.isPending}
+          icon={<CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />}
+          aria-label={t('notifications.markAllRead.action', 'Mark all read')}>
+          {t('notifications.markAllRead.action', 'Mark all read')}
+        </Button>
+      )}
+    </div>
+  );
+  const hasOptionalFilters = severity.length > 0 || vehicleIds.length > 0 ||
+    ruleIds.length > 0 || source !== 'all' || search !== '' || readState !== 'all';
+  const clearOptionalFilters = () => handleFiltersChange({ archived });
+
   return (
-    <PullToRefresh onRefresh={async () => { await (isGrouped ? groupsRefetch() : refetch()); }}>
-    <div className="space-y-4">
-      <FadeIn>
+    <>
+    <AlertDetailDrawer
+      alert={openedAlert}
+      detail={alertDetail.data}
+      isLoading={alertDetail.isFetching || alertDetail.isLoading || acknowledgeAlert.isPending || reopenAlert.isPending}
+      error={alertDetail.error}
+      vehicleName={openedVehicle?.display_name}
+      onClose={() => setOpenedLog(null)}
+      onAcknowledge={id => {
+        if (canWriteAlert && id === openedAlert?.id && alertDetail.data?.acknowledged_at === null) acknowledgeAlert.mutate({ id });
+      }}
+      onReopen={id => {
+        if (canWriteAlert && id === openedAlert?.id && alertDetail.data?.acknowledged_at) reopenAlert.mutate(id);
+      }}
+      onRetry={() => { void alertDetail.refetch(); }}
+    />
+    <Modal
+      open={openedLog !== null && openedLog.alert_id == null}
+      onClose={() => setOpenedLog(null)}
+      title={openedLog?.title || t('notifications.inbox.detail.title', 'Notification details')}
+    >
+      {openedLog ? <NotificationInboxDetails log={openedLog} rule={openedRule} vehicle={openedVehicle} actions={buildRowContextMenu(openedLog)} />
+        : (
+          // no-action: The inspection modal closes when its selected notification is cleared.
+          <EmptyState message={t('notifications.inbox.detail.empty', 'Select a notification to inspect its details.')} />
+        )}
+    </Modal>
+    <PullToRefresh onRefresh={async () => { await Promise.all([(isGrouped ? groupsRefetch() : refetch()), countQuery.refetch()]); }}>
+    <div className="min-w-0 w-full max-w-full space-y-4">
+      <GlassPanel className="min-w-0 w-full max-w-full p-3 sm:p-4" data-tour="alerts-list">
+      {isGrouped && <FadeIn>
+        <div data-tour="alerts-filters" className="mb-3 min-w-0 w-full max-w-full border-b border-[var(--border-subtle)] pb-3">
         <NotificationFilterBar
-          filters={filters}
+          filters={presentationFilters}
           onChange={handleFiltersChange}
           vehicles={vehicles}
           rules={rules}
         />
-      </FadeIn>
-
-      {/* Inbox auto-categorization. The
-        component is wrapped with withAiFeature, so it is ABSENT
-        when ai_mode='off' OR the per-feature toggle is off
-        (ADR-015 §I5). The "Apply categories as filter" callback
-        narrows the existing URL-backed rule_id filter — the AI
-        never persists state directly. */}
-      <AIInboxAutoCategorization
-        vehicleId={vehicleIds.length === 1 ? vehicleIds[0] : null}
-        severities={severity}
-        ruleIds={ruleIds}
-        onApplyCategories={handleApplyAICategories}
-      />
+        </div>
+      </FadeIn>}
 
       <BulkActionsToolbar
         selectedIds={Array.from(selected)}
-        total={rows.length}
+        total={isGrouped ? null : countData?.total ?? null}
+        selectionScope={isGrouped ? 'selected' : 'loaded'}
+        selectionSummary={isGrouped
+          ? t('notifications.inbox.bulk.memberSelection', '{{count}} selected notification members', { count: selected.size })
+          : countData?.total != null
+            ? t('notifications.inbox.bulk.loadedSelection', '{{count}} selected · {{loaded}} loaded notifications · {{total}} matching', {
+                count: selected.size, loaded: rows.length, total: countData.total,
+              })
+            : t('notifications.inbox.bulk.unknownSelection', '{{count}} selected · {{loaded}} loaded notifications · total unavailable', {
+                count: selected.size, loaded: rows.length,
+              })}
         onClear={clearSelection}
         actions={bulkActions}
         itemNoun={{
@@ -538,118 +788,94 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
         }}
       />
 
-      <GlassPanel className="p-3 sm:p-4">
-        <div className="mb-2 flex items-center gap-3 px-1 pb-2 border-b border-white/[0.04]">
-          {!isGrouped && (
-            <input
-              type="checkbox"
-              checked={allVisibleSelected}
-              onChange={e => (e.target.checked ? selectAllVisible() : clearSelection())}
-              aria-label={t('notifications.inbox.selectAll', 'Select all visible')}
-              className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-white/[0.04] text-cyan-500 focus:ring-2 focus:ring-cyan-500"
-            />
-          )}
-          <span className="text-xs text-[var(--text-muted)]">
-            {isGrouped
-              ? t('notifications.inbox.countLabel', '{{count}} notifications', { count: groups.length })
-              : t('notifications.inbox.countLabel', '{{count}} notifications', { count: rows.length })}
-          </span>
-          {!archived && (
-            <div
-              className="ml-auto flex items-center gap-1 rounded-full border border-white/[0.06] bg-white/[0.02] p-0.5"
-              role="group"
-              aria-label={t('notifications.view.label', 'View')}
-            >
-              <button
-                type="button"
-                onClick={() => setView('grouped')}
-                aria-pressed={view === 'grouped'}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs',
-                  view === 'grouped'
-                    ? 'bg-cyan-400/15 text-cyan-200'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-                )}
-                data-testid="view-toggle-grouped"
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">
-                  {t('notifications.view.grouped', 'Grouped')}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('flat')}
-                aria-pressed={view === 'flat'}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs',
-                  view === 'flat'
-                    ? 'bg-cyan-400/15 text-cyan-200'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-                )}
-                data-testid="view-toggle-flat"
-              >
-                <List className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">
-                  {t('notifications.view.flat', 'Flat')}
-                </span>
-              </button>
-            </div>
-          )}
-          {!archived && !isGrouped && unreadCount > 0 && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleMarkAllRead}
-              disabled={bulkMarkReadMut.isPending}
-              icon={<CheckCheck className="h-3.5 w-3.5" />}
-              className="text-xs"
-              aria-label={t('notifications.markAllRead.action', 'Mark all read')}
-            >
-              {t('notifications.markAllRead.action', 'Mark all read')}
-            </Button>
-          )}
-        </div>
+        {isGrouped && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">{listHeading}{listActions}</div>
+        )}
+        {!isGrouped && (
+          <NotificationInboxTable
+            rows={initialLoading || listState.fatalError ? [] : rows}
+            selectedIds={Array.from(selected)}
+            onSelectionChange={setTableSelection}
+            onActivate={handleRowActivate}
+            onContextMenu={buildRowContextMenu}
+            ruleMap={ruleMap}
+            vehicleMap={vehicleMap}
+            archived={archived}
+            toolbarHeading={listHeading}
+            toolbarActions={listActions}
+            controls={{
+              search: {
+                value: search,
+                onChange: (q) => handleFiltersChange({ ...presentationFilters, q: q || undefined }),
+                placeholder: t('notifications.inbox.filter.searchPlaceholder', 'Search messages…'),
+                historyScope: archived ? 'notifications:archived' : 'notifications:inbox',
+              },
+              exports: {
+                onExportCsv: handleExportCsv,
+                onExportJson: handleExportJson,
+                selectedCount: selected.size,
+                visibleCount: visibleExportRows.length,
+                disabled: visibleExportRows.length === 0 || initialLoading,
+                testId: 'notification-export',
+              },
+            }}
+            filters={presentationFilters}
+            onFiltersChange={handleFiltersChange}
+            paginationControls={countData ? {
+              page,
+              pageSize,
+              total: countData.total,
+              onPageChange: setPage,
+              onPageSizeChange: (size) => { setPage(1); setFiltersBatch({ size: String(size) }); },
+            } : undefined}
+          />
+        )}
+        <StaleRefreshWarning state={listState} label={t('notifications.inbox.evidence.title', 'Notification evidence')} />
+        <StaleRefreshWarning state={countState} label={t('notifications.inbox.evidence.count', 'Notification count')} />
 
-        {((isGrouped && groupsLoading) || (!isGrouped && isLoading)) && (
+        {initialLoading && (
           <div className="space-y-2">
             {[1, 2, 3, 4, 5].map(i => <Skeleton key={i} className="h-14" />)}
           </div>
         )}
+        {unresolvedList && (
+          <InlineCallout variant="info" action={listState.retry ? { label: t('common.retry', 'Retry'), onClick: listState.retry } : undefined}>
+            {listState.isRefreshBlocked
+              ? t('dataSources.status.paused', 'Refresh paused')
+              : t('dataSources.status.pending', 'Pending')}
+            {' · '}
+            {t('dataSources.unavailableMessage', 'No requested source has returned usable data yet.')}
+          </InlineCallout>
+        )}
 
-        {!isGrouped && !isLoading && error && (
+        {listState.fatalError && (
           <EmptyState
             icon={<Bell className="h-8 w-8" />}
             title={t('notifications.inbox.error.title', 'Could not load notifications')}
-            message={String(error)}
+            message={String(listState.fatalError)}
             action={{
               label: t('common.retry', 'Retry'),
-              onClick: () => { void refetch(); },
+              onClick: () => { void (isGrouped ? groupsRefetch() : refetch()); },
             }}
           />
         )}
 
-        {isGrouped && !groupsLoading && groupsError && (
+        {!isGrouped && listState.hasData && !listState.fatalError && rows.length === 0 && (
           <EmptyState
             icon={<Bell className="h-8 w-8" />}
-            title={t('notifications.inbox.error.title', 'Could not load notifications')}
-            message={String(groupsError)}
-            action={{
-              label: t('common.retry', 'Retry'),
-              onClick: () => { void groupsRefetch(); },
-            }}
-          />
-        )}
-
-        {!isGrouped && !isLoading && !error && grouped.length === 0 && (
-          <EmptyState
-            icon={<Bell className="h-8 w-8" />}
-            title={archived
+            title={hasOptionalFilters
+              ? t('notifications.inbox.empty.noMatches', 'No notifications match these filters')
+              : archived
               ? t('notifications.inbox.empty.archivedTitle', 'No archived notifications')
               : t('notifications.inbox.empty.title', 'No notifications')}
-            message={archived
+            message={hasOptionalFilters
+              ? !archived && source === 'rule'
+                ? t('notifications.inbox.empty.ruleTriggers', "No rule-triggered notifications match these filters. Check the date range or configure a rule in Alert studio.")
+                : t('notifications.inbox.empty.noMatchesMessage', 'Clear the notification filters or adjust the workspace date range to see other records.')
+              : archived
               ? t('notifications.inbox.empty.archivedMessage', 'Archived notifications will appear here.')
-              : t('notifications.inbox.empty.message', 'When alert rules fire, the resulting notifications appear here.')}
+              : t('notifications.inbox.empty.message', 'System events, alerts, automation, and scheduled notifications appear here when triggered.')}
+            secondaryAction={hasOptionalFilters ? { label: t('common.clearFilters', 'Clear filters'), onClick: clearOptionalFilters } : undefined}
             actionTo={archived ? undefined : {
               label: t('notifications.inbox.empty.cta', 'Configure alert rules'),
               to: '/notifications/studio',
@@ -657,11 +883,16 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
           />
         )}
 
-        {isGrouped && !groupsLoading && !groupsError && groups.length === 0 && (
+        {isGrouped && listState.hasData && !listState.fatalError && groups.length === 0 && (
           <EmptyState
             icon={<Bell className="h-8 w-8" />}
-            title={t('notifications.group.emptyTitle', 'No notification threads')}
-            message={t('notifications.group.emptyMessage', 'When alert rules fire repeatedly, related notifications will be grouped here.')}
+            title={hasOptionalFilters
+              ? t('notifications.inbox.empty.noMatches', 'No notifications match these filters')
+              : t('notifications.group.emptyTitle', 'No notification threads')}
+            message={hasOptionalFilters
+              ? t('notifications.inbox.empty.noMatchesMessage', 'Clear the notification filters or adjust the workspace date range to see other records.')
+              : t('notifications.group.emptyMessage', 'Related notifications are grouped here when they occur repeatedly.')}
+            secondaryAction={hasOptionalFilters ? { label: t('common.clearFilters', 'Clear filters'), onClick: clearOptionalFilters } : undefined}
             actionTo={{
               label: t('notifications.inbox.empty.cta', 'Configure alert rules'),
               to: '/notifications/studio',
@@ -669,58 +900,7 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
           />
         )}
 
-        {!isGrouped && !isLoading && !error && grouped.length > 0 && (
-          <div className="space-y-4">
-            {grouped.map(group => (
-              <div key={group.day}>
-                <div className="mb-2 px-1 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                  {group.day === 'Today'
-                    ? t('common.today', 'Today')
-                    : group.day === 'Yesterday'
-                      ? t('common.yesterday', 'Yesterday')
-                      : group.day}
-                </div>
-                <div className="space-y-1">
-                  {group.rows.map(log => (
-                    <SwipeRow
-                      key={log.id}
-                      rightAction={!archived
-                        ? {
-                            label: t('mobile.swipe.archive', 'Archive'),
-                            onAction: () => archiveMut.mutate([log.id]),
-                            tone: 'default',
-                          }
-                        : {
-                            label: t('mobile.swipe.restore', 'Restore'),
-                            onAction: () => unarchiveMut.mutate([log.id]),
-                            tone: 'default',
-                          }}
-                    >
-                      <div onContextMenu={handleRowContextMenu(log)}>
-                        <NotificationRow
-                          log={log}
-                          rule={log.alert_id != null ? ruleMap[log.alert_id] : undefined}
-                          vehicle={log.alert_id != null && ruleMap[log.alert_id]?.vehicle_id != null
-                            ? vehicleMap[ruleMap[log.alert_id]!.vehicle_id!]
-                            : undefined}
-                          selected={selected.has(log.id)}
-                          onSelectionChange={toggleSelected}
-                          onActivate={handleRowActivate}
-                          onArchive={!archived ? (id) => archiveMut.mutate([id]) : undefined}
-                          onUnarchive={archived ? (id) => unarchiveMut.mutate([id]) : undefined}
-                          onMarkRead={!log.read_at ? (id) => markReadMut.mutate([id]) : undefined}
-                          onMarkUnread={log.read_at ? (id) => markUnreadMut.mutate([id]) : undefined}
-                        />
-                      </div>
-                    </SwipeRow>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {isGrouped && !groupsLoading && !groupsError && groups.length > 0 && (
+        {isGrouped && !initialLoading && !listState.fatalError && groups.length > 0 && (
           <div className="space-y-2" data-testid="notification-groups">
             {groups.map((g, idx) => (
               <div
@@ -745,9 +925,39 @@ export function InboxBody({ archived, vehicles, rules }: InboxBodyProps) {
             ))}
           </div>
         )}
+      {countState.fatalError && <QueryError
+        error={countState.fatalError}
+        onRetry={countState.retry ?? undefined}
+        resourceName={t('notifications.inbox.evidence.count', 'Notification count')}
+      />}
+      {!countState.hasData && !countState.fatalError && countQuery.fetchStatus !== 'fetching' && (
+        <InlineCallout variant="info" action={countState.retry ? { label: t('common.retry', 'Retry'), onClick: countState.retry } : undefined}>
+          {t('notifications.inbox.evidence.count', 'Notification count')}
+          {' · '}
+          {countState.isRefreshBlocked ? t('dataSources.status.paused', 'Refresh paused') : t('dataSources.status.pending', 'Pending')}
+        </InlineCallout>
+      )}
+      {!countState.hasData && listState.hasData && (
+        <Pagination page={page} pageSize={pageSize} total={Number.NaN} totalKind="unknown"
+          onPageChange={setPage}
+          onPageSizeChange={(size) => { setPage(1); setFiltersBatch({ size: String(size) }); }} />
+      )}
+      {isGrouped && countData && countData.total > 0 && (
+        <Pagination page={page} pageSize={pageSize} total={countData.total} onPageChange={setPage}
+          onPageSizeChange={(size) => { setPage(1); setFiltersBatch({ size: String(size) }); }} />
+      )}
       </GlassPanel>
+      {/* The propose-only assistant remains available below the primary evidence surface. */}
+      <AIInboxAutoCategorization
+        vehicleId={vehicleIds.length === 1 ? vehicleIds[0] : null}
+        severities={severity}
+        ruleIds={ruleIds}
+        onApplyCategories={handleApplyAICategories}
+      />
     </div>
     </PullToRefresh>
+      {deleteDialogProps && <ConfirmDialog {...deleteDialogProps} />}
+    </>
   );
 }
 

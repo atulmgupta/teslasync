@@ -1,5 +1,5 @@
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 import { convertPressureFromSI } from '@/lib/unitConversion';
 
 interface PressureProps {
@@ -16,28 +16,31 @@ interface PressureProps {
 
 /**
  * Pressure renderer that respects the user's bar/psi preference.
- * Hover title shows the raw caller-supplied value with its source unit.
+ * Hover title shows the source-unit value at the requested display precision.
  */
 export function Pressure({ bar, psi, precision, className }: PressureProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { unitPrefs } = useUnits();
   const pressureUnit = unitPrefs.pressure;
   const toPressureDisplay = (value: number) => convertPressureFromSI(value, unitPrefs.pressure);
 
-  let sourceBar: number | null = null;
+  // Normalise both accepted inputs to SI kilopascals — the unit
+  // `convertPressureFromSI` consumes (1 bar = 100 kPa, 1 psi = 6.894757 kPa).
+  let sourceKpa: number | null = null;
   let title: string | undefined;
   if (bar != null && Number.isFinite(bar)) {
-    sourceBar = bar * 100;
-    title = `${bar.toFixed(2)} bar`;
+    sourceKpa = bar * 100;
+    title = `${fmtNumber(bar, precision)} bar`;
   } else if (psi != null && Number.isFinite(psi)) {
-    sourceBar = psi * 6.894757;
-    title = `${psi.toFixed(2)} psi`;
+    sourceKpa = psi * 6.894757;
+    title = `${fmtNumber(psi, precision)} psi`;
   }
 
-  if (sourceBar == null) {
+  if (sourceKpa == null) {
     return <span className={className}>—</span>;
   }
 
-  const display = fmtNumber(toPressureDisplay(sourceBar), precision);
+  const display = fmtNumber(toPressureDisplay(sourceKpa), precision);
   return (
     <span className={className} title={title}>
       {display} {pressureUnit}

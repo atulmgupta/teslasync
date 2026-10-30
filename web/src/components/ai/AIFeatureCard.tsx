@@ -46,7 +46,10 @@
 //     wrapped with [AIThinkingDots] (the dots are `aria-hidden`).
 //   - The `disabled` attribute mirrors `!canStart || streaming`,
 //     and is paired with `aria-disabled` for screen-reader parity
-//     (Rule W1-A: never a literal `disabled={true}`).
+//     (Rule W1-A: never a literal `disabled={true}`). While
+//     streaming the button also carries `aria-busy="true"` so
+//     assistive tech announces the in-flight state (idle drops the
+//     attribute entirely rather than emitting `aria-busy="false"`).
 //   - AiOutputPanel is rendered with the same `text/state/error`
 //     props, so `getByTestId('ai-output-panel')` keeps working.
 
@@ -56,8 +59,15 @@ import { useTranslation } from 'react-i18next'
 import { HelixMark } from '@/components/branding/HelixMark'
 import { AiOutputPanel } from '@/components/ai/AiOutputPanel'
 import { AIThinkingDots } from '@/components/ai/AIThinkingIndicator'
-import { Button, GlassPanel } from '@/components/ui'
-import type { AiStreamState } from '@/hooks/useAiStream'
+import { Badge } from '@/components/ui/Badge'
+import { Button } from '@/components/ui/Button'
+import { GlassPanel } from '@/components/ui/GlassPanel'
+import { HelperText, PanelTitle, Text } from '@/components/ui/Typography'
+import type {
+  AiStreamState,
+  AiToolActivity,
+  AiUsage,
+} from '@/hooks/useAiStream'
 
 // AIFeatureStream is the narrow slice of useAiStream's result shape
 // that AIFeatureCard reads. We deliberately do NOT take the whole
@@ -67,6 +77,8 @@ export interface AIFeatureStream {
   state: AiStreamState
   text: string
   error: string | null
+  activity?: AiToolActivity[]
+  usage?: AiUsage | null
   start: () => void
 }
 
@@ -104,7 +116,7 @@ export interface AIFeatureCardProps {
   buttonLabel: string
 
   /**
-   * Optional override for the badge text. Defaults to "AI".
+   * Optional override for the badge text. Defaults to "Helix".
    */
   badgeLabel?: string
 
@@ -186,7 +198,7 @@ export interface AIFeatureCardProps {
 }
 
 /**
- * AIBadge is the small cyan "Helix" pill rendered next to AI feature
+ * AIBadge is the small neutral "Helix" pill rendered next to AI feature
  * titles. Exported separately so per-feature components that build
  * a custom header (rare) can still use the same visual treatment.
  *
@@ -199,20 +211,21 @@ export function AIBadge({ label }: { label?: string }): JSX.Element {
   const { t } = useTranslation()
   const text = label ?? t('helix.badge', 'Helix')
   return (
-    <span
-      className="inline-flex items-center gap-1.5 rounded-full border border-cyan-300/30 bg-cyan-300/10 px-2.5 py-1 text-xs font-medium text-cyan-300"
+    <Badge
+      variant="neutral"
+      className="gap-1.5"
       title={t(
         'helix.tooltip',
-        'Helix is your AI assistant. It generates responses using your redacted fleet context.',
+        'Helix grounds responses in redacted TeslaSync data, application knowledge, and explicit tool evidence.',
       )}
       aria-label={t('helix.ariaLabel', 'Helix')}
     >
       <HelixMark
-        className="h-3.5 w-3.5 text-cyan-300"
+        className="h-3.5 w-3.5 shrink-0"
         aria-hidden="true"
       />
       {text}
-    </span>
+    </Badge>
   )
 }
 AIBadge.displayName = 'AIBadge'
@@ -266,24 +279,23 @@ export function AIFeatureCard({
   // rewrite the existing `getByRole('button', { name: /<verb>/ })`
   // contracts).
   const askHelixLabel = t('helix.askHelix', 'Ask Helix')
-  const thinkingLabel = t('helix.thinking', 'Helix is thinking…')
+  const thinkingLabel = t('helix.thinkingButtonLabel', 'Helix is thinking…')
   const button = (
     <Button
+      type="button"
       variant="outline"
       size="sm"
+      wrapLabel
       icon={
         <HelixMark
-          className={
-            isStreaming
-              ? 'h-3.5 w-3.5 motion-safe:animate-pulse'
-              : 'h-3.5 w-3.5'
-          }
+          className="h-3.5 w-3.5"
           aria-hidden="true"
         />
       }
-      className="gap-1.5 whitespace-nowrap shrink-0 border-cyan-400/40 bg-cyan-500/5 text-cyan-100 dark:border-cyan-400/40 hover:border-cyan-400/70 hover:bg-cyan-500/15 hover:text-white focus-visible:ring-cyan-400/60 transition-all"
+      className="gap-1.5 shrink-0 min-h-11 md:min-h-9"
       disabled={buttonDisabled}
       aria-disabled={buttonDisabled ? 'true' : 'false'}
+      aria-busy={isStreaming || undefined}
       aria-label={`${askHelixLabel} · ${buttonLabel}`}
       onClick={() => (onAction ? onAction() : stream.start())}
       title={buttonTitle ?? buttonLabel}
@@ -298,23 +310,23 @@ export function AIFeatureCard({
   )
 
   return (
-    <GlassPanel className="p-5">
-      <div className="space-y-4">
+    <GlassPanel className="min-w-0 p-4 sm:p-6">
+      <div className="min-w-0 space-y-4">
         <div
           className={
             effectivePlacement === 'inline'
-              ? 'flex items-center justify-between gap-4'
-              : 'flex items-start justify-between gap-4'
+              ? 'flex min-w-0 flex-wrap items-center justify-between gap-4'
+              : 'flex min-w-0 flex-wrap items-start justify-between gap-4'
           }
         >
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">{title}</h3>
+          <div className="min-w-0 max-w-full flex-1 space-y-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <PanelTitle className="min-w-0 break-words">{title}</PanelTitle>
               <AIBadge label={badgeLabel} />
             </div>
-            <p className="text-sm text-[var(--text-secondary)]">{description}</p>
+            <Text as="p" variant="bodySm" className="break-words">{description}</Text>
             {!canStart && emptyHint && (
-              <p className="text-xs text-[var(--text-muted)]">{emptyHint}</p>
+              <HelperText className="break-words">{emptyHint}</HelperText>
             )}
           </div>
           {effectivePlacement === 'inline' && button}
@@ -330,6 +342,8 @@ export function AIFeatureCard({
           text={stream.text}
           state={stream.state}
           error={stream.error}
+          activity={stream.activity}
+          usage={stream.usage}
         />
       </div>
     </GlassPanel>

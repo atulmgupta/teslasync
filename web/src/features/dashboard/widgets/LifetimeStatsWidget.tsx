@@ -1,126 +1,111 @@
-import { useMemo } from 'react';
+import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Trophy, Route, Zap, Car, Leaf, DollarSign, CalendarDays } from 'lucide-react';
-import { AnimatedNumber } from '@/components/data-display';
+import { Trophy } from 'lucide-react';
+import { useDataState } from '@/hooks/useDataState';
 import { EmptyState } from '@/components/feedback';
 import { useLifetimeStats } from '@/api/hooks/useAnalytics';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { useFormatting } from '@/hooks/useFormatting';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { UNITS } from '@/lib/constants';
-import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
-import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 import { convertDistanceFromSI } from '@/lib/unitConversion';
+import { knownNumber } from '@/api/dataState';
+
+import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid, type StatGridItem } from './shared';
+import type { WidgetProps } from './types';
 
 export default function LifetimeStatsWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
+  const query = useLifetimeStats(id > 0 ? String(id) : undefined);
   const {
-    data, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch, } = useLifetimeStats(id > 0 ? String(id) : undefined);
-
+    data,
+    isLoading,
+    error,
+    isFetching,
+    isStale,
+    isError,
+    dataUpdatedAt,
+    refetch,
+  } = query;
+  const dataState = useDataState(query, { provenance: 'historical' });
   const { unitPrefs } = useUnits();
-  const toDistanceDisplay = (value: number) => convertDistanceFromSI(value, unitPrefs.distance);
-
   const distanceUnit = unitPrefs.distance;
-  const { formatCurrency } = useFormatting();
+
+  const handleRefresh = useCallback(() => {
+    void refetch();
+  }, [refetch]);
 
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 3;
+  const distanceKm = knownNumber(data?.total_distance_km);
+  const distanceMeters = distanceKm == null ? null : distanceKm * 1000;
+  const displayDistance = distanceMeters == null
+    ? null
+    : convertDistanceFromSI(distanceMeters, unitPrefs.distance);
 
-  // API returns km; convert km → mi (internal) → user pref
-  const distanceMi = (data?.total_distance_km ?? 0) * UNITS.KM_TO_MI;
-  const displayDistance = toDistanceDisplay(distanceMi);
+  const stats: StatGridItem[] = [
+    {
+      label: t('widget.lifetimeStats.totalDistance', 'Total distance'),
+      value: displayDistance == null ? null : fmtInt(displayDistance),
+      unit: distanceUnit,
+    },
+    {
+      label: t('widget.lifetimeStats.totalDrives', 'Total drives'),
+      value: knownNumber(data?.total_drives) == null ? null : fmtInt(data?.total_drives),
+      unit: undefined,
+    },
+    {
+      label: t('widget.lifetimeStats.totalEnergy', 'Total energy'),
+      value: knownNumber(data?.total_energy_kwh) == null ? null : fmtInt(data?.total_energy_kwh),
+      unit: 'kWh',
+    },
+    {
+      label: t('widget.lifetimeStats.co2Saved', 'CO₂ saved'),
+      value: knownNumber(data?.co2_offset_kg) == null
+        ? null
+        : fmtNumber((data?.co2_offset_kg ?? 0) / 1000, 1),
+      unit: 't',
+    },
+    {
+      label: t('widget.lifetimeStats.ownershipDays', 'Ownership days'),
+      value: knownNumber(data?.ownership_days) == null ? null : fmtInt(data?.ownership_days),
+      unit: t('widget.lifetimeStats.days', 'days'),
+    },
+  ];
 
-  const coreStats = useMemo((): StatGridItem[] => {
-    if (!data) return [];
-    return [
-      {
-        label: t('widget.lifetimeStats.totalDistance', 'Total Distance'),
-        value: fmtNumber(displayDistance, 0),
-        unit: distanceUnit,
-        icon: <Route className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.lifetimeStats.totalDrives', 'Total Drives'),
-        value: fmtInt(data.total_drives ?? 0),
-        icon: <Car className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.lifetimeStats.totalEnergy', 'Total Energy'),
-        value: fmtNumber(data.total_energy_kwh ?? 0, 1),
-        unit: 'kWh',
-        icon: <Zap className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.lifetimeStats.co2Saved', 'CO₂ Saved'),
-        value: fmtNumber(data.co2_offset_kg ?? 0, 0),
-        unit: 'kg',
-        icon: <Leaf className="h-3.5 w-3.5" />,
-      },
-    ];
-  }, [data, displayDistance, distanceUnit, t]);
+  const shellProps = {
+    title: t('widget.lifetimeStats.title', 'Lifetime stats'),
+    dataState: data != null || isLoading || isError ? dataState : undefined,
+    loading: isLoading,
+    error: isError && data == null
+      ? String(error ?? t('widget.lifetimeStats.error', 'Unable to load lifetime stats'))
+      : null,
+    updatedAt: dataUpdatedAt,
+    isFetching,
+    isStale,
+    isError,
+    onRefresh: handleRefresh,
+  };
 
-  const wideStats = useMemo((): StatGridItem[] => {
-    if (!data) return [];
-
-    const avgDailyMi = data.ownership_days > 0
-      ? distanceMi / data.ownership_days
-      : 0;
-    const avgDailyDisplay = toDistanceDisplay(avgDailyMi);
-
-    return [
-      {
-        label: t('widget.lifetimeStats.totalCost', 'Total Cost'),
-        value: formatCurrency(data.total_charging_cost ?? 0),
-        icon: <DollarSign className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.lifetimeStats.ownershipDays', 'Ownership Days'),
-        value: fmtInt(data.ownership_days ?? 0),
-        icon: <CalendarDays className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.lifetimeStats.avgDailyDistance', 'Avg Daily Distance'),
-        value: fmtNumber(avgDailyDisplay, 1),
-        unit: distanceUnit,
-        icon: <Route className="h-3.5 w-3.5" />,
-      },
-    ];
-  }, [data, distanceMi, toDistanceDisplay, distanceUnit, formatCurrency, t]);
-
-  const allStats = useMemo(
-    () => (isWide ? [...coreStats, ...wideStats] : coreStats),
-    [isWide, coreStats, wideStats],
-  );
-
-  // Compact: single big number
   if (isCompact) {
     return (
       <WidgetShell
-        loading={isLoading}
-        error={error ? String(error) : null}
-        updatedAt={dataUpdatedAt}
-        isFetching={isFetching}
-        isStale={isStale}
-        isError={isError}
-        onRefresh={() => refetch()}
+        {...shellProps}
       >
-        {data ? (
-          <div className="h-full flex flex-col items-center justify-center gap-0.5 min-h-[44px]">
-            <AnimatedNumber
-              value={displayDistance}
-              className="text-2xl font-bold text-[var(--text-primary)]"
-            />
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {distanceUnit} {t('widget.lifetimeStats.lifetime', 'lifetime')}
-            </span>
-          </div>
+        {data != null ? (
+          <WidgetBigNumber
+            value={displayDistance == null ? null : fmtInt(displayDistance)}
+            unit={distanceUnit}
+            label={t('widget.lifetimeStats.totalDistance', 'Total distance')}
+            subtitle={t('widget.lifetimeStats.lifetime', "lifetime")}
+            align="start"
+          />
         ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+          <EmptyState
+            variant="informational"
             icon={<Trophy className="h-5 w-5" />}
             message={t('widget.lifetimeStats.noData', 'No lifetime data')}
             className="py-4"
@@ -130,23 +115,16 @@ export default function LifetimeStatsWidget({ vehicleId, size }: WidgetProps) {
     );
   }
 
-  // Standard / Wide
   return (
     <WidgetShell
-      title={t('widget.lifetimeStats.title', 'Lifetime Stats')}
-      icon={<Trophy className="h-3.5 w-3.5 text-amber-400" />}
-      loading={isLoading}
-      error={error ? String(error) : null}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
+      icon={<Trophy className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
+      {...shellProps}
     >
-      {data ? (
-        <WidgetStatGrid stats={allStats} cols={isWide ? 4 : 2} />
+      {data != null ? (
+        <WidgetStatGrid stats={stats} cols={3} />
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<Trophy className="h-5 w-5" />}
           message={t('widget.lifetimeStats.noData', 'No lifetime data')}
           className="py-4"

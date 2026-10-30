@@ -37,6 +37,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { getApiBase } from '@/lib/resilience';
+import { authHeaders, serverCredentials } from '@/lib/serverConnection';
 
 // AiStreamEvent is the discriminated union of every event the backend
 // SSE writer emits. The discriminator is `type`; the payload shape
@@ -116,6 +117,38 @@ export interface UseAiStreamArgs {
    * convenience.
    */
   onEvent: (ev: AiStreamEvent) => void;
+
+  /**
+   * Identity of the entity/date/property scope this stream is
+   * grounded in — e.g. a vehicle id, a drive/session id, a report
+   * period, or a composite of several (`` `${vehicleId}:${weekStart}` ``).
+   * This is the canonical, reusable mechanism for keeping AI streams
+   * scope-safe across every property-driven surface (AI-01): pass a
+   * value that changes if and only if the underlying entity/date
+   * scope changes.
+   *
+   * When `scopeKey` changes between renders (compared with `===`),
+   * the hook:
+   *   1. Aborts any in-flight fetch for the OLD scope (same effect as
+   *      calling `cancel()`), so a slow response for vehicle A can
+   *      never land after the user has navigated to vehicle B.
+   *   2. Clears all completed output (`text`, `activity`, `usage`,
+   *      `finishReason`, `error`, `limit`) and returns `state` to
+   *      `'idle'`, so stale narrative/evidence from the previous
+   *      scope never renders alongside the new one.
+   *
+   * Omit `scopeKey` (or pass the same value across renders) to keep
+   * the historical behaviour of leaving output in place until the
+   * next `start()` call — this keeps the change backward compatible
+   * for callers with no entity/date scope (e.g. fleet-wide chat).
+   *
+   * Prefer this over remounting the component with a React `key`:
+   * `key`-remount is easy to forget on a new surface and only a
+   * lint rule can catch the omission after the fact, whereas
+   * `scopeKey` is enforced at the same call site as the request
+   * `body`, so the two rarely drift apart.
+   */
+  scopeKey?: string | number | null;
 }
 
 // AiLimitInfo is the structured rate-limit / cost-cap info parsed
@@ -132,6 +165,24 @@ export interface AiLimitInfo {
   bannerLevel: 'warn' | 'critical' | '';
   baselineAvailable: boolean;
   message: string;
+}
+
+export type AiToolActivityStatus = 'running' | 'succeeded' | 'failed';
+
+/**
+ * Privacy-safe execution metadata for one Helix tool call. Arguments and
+ * result payloads intentionally stay in the event callback rather than shared
+ * UI state because they can contain locations, VINs, or other fleet details.
+ */
+export interface AiToolActivity {
+  id: string;
+  name: string;
+  status: AiToolActivityStatus;
+}
+
+export interface AiUsage {
+  in: number;
+  out: number;
 }
 
 // UseAiStreamResult is the return shape. `start` and `cancel` are
@@ -156,6 +207,12 @@ export interface UseAiStreamResult {
    * when `limit !== null && limit.baselineAvailable`.
    */
   limit: AiLimitInfo | null;
+  /** Ordered, privacy-safe tool execution trail for provenance UI. */
+  activity: AiToolActivity[];
+  /** Token usage reported by the terminal frame, or null while incomplete. */
+  usage: AiUsage | null;
+  /** Provider finish reason reported by the terminal frame. */
+  finishReason: string | null;
 }
 
 // SSE_DELIM is the standard event terminator: a blank line. The
@@ -179,11 +236,14 @@ const LINE_DELIM_RE = /\r?\n/;
  * controller.
  */
 export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
-  const { url, body, onEvent } = args;
+  const { url, body, onEvent, scopeKey } = args;
   const [state, setState] = useState<AiStreamState>('idle');
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [limit, setLimit] = useState<AiLimitInfo | null>(null);
+  const [activity, setActivity] = useState<AiToolActivity[]>([]);
+  const [usage, setUsage] = useState<AiUsage | null>(null);
+  const [finishReason, setFinishReason] = useState<string | null>(null);
 
   // Latest callback ref so closing over `onEvent` does not stale-pin
   // the parser. Same trick used by useEffect-flavoured event
@@ -198,13 +258,17 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
   // duplicate `start()` calls.
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
+  const generationRef = useRef(0);
 
   const cancel = useCallback(() => {
+    generationRef.current++;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
     runningRef.current = false;
+    setActivity(markRunningActivitiesFailed);
+    setState((current) => (current === 'streaming' ? 'idle' : current));
   }, []);
 
   // Cleanup on unmount. Dependency is empty so this fires only on
@@ -212,6 +276,8 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
   // ref-stable callback identity changes (it shouldn't, but defensive).
   useEffect(() => {
     return () => {
+      generationRef.current++;
+      runningRef.current = false;
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
@@ -219,34 +285,79 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
     };
   }, []);
 
+  // AI-01: entity/date scope is part of stream identity. The first
+  // render just records the initial scopeKey — there is nothing to
+  // abort or clear yet. On every subsequent render where scopeKey
+  // differs from the previously observed value (e.g. the parent
+  // switched the active vehicle, drive, or reporting period), this
+  // effect aborts the in-flight fetch for the OLD scope and wipes
+  // every piece of completed output back to the idle baseline. That
+  // guarantees a slow response scoped to the old entity can never be
+  // attributed to the new one, and that no stale narrative/evidence
+  // lingers on screen after the scope changes.
+  const previousScopeKeyRef = useRef(scopeKey);
+  const scopeInitializedRef = useRef(false);
+  useEffect(() => {
+    if (!scopeInitializedRef.current) {
+      scopeInitializedRef.current = true;
+      previousScopeKeyRef.current = scopeKey;
+      return;
+    }
+    if (scopeKey === previousScopeKeyRef.current) return;
+    previousScopeKeyRef.current = scopeKey;
+
+    generationRef.current++;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    runningRef.current = false;
+    setState('idle');
+    setText('');
+    setError(null);
+    setLimit(null);
+    setActivity([]);
+    setUsage(null);
+    setFinishReason(null);
+  }, [scopeKey]);
+
   const start = useCallback(() => {
     if (runningRef.current) return;
     runningRef.current = true;
+    const generation = ++generationRef.current;
 
     setState('streaming');
     setText('');
     setError(null);
     setLimit(null);
+    setActivity([]);
+    setUsage(null);
+    setFinishReason(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const ownsRequest = () => generationRef.current === generation
+      && abortRef.current === controller && !controller.signal.aborted;
 
     const requestBody = body !== undefined ? JSON.stringify(body) : undefined;
     const fullURL = `${getApiBase()}/api/v1${url.startsWith('/') ? url : `/${url}`}`;
+    let terminalSeen = false;
+    let confirmationPending = false;
 
     void (async () => {
       try {
         const res = await fetch(fullURL, {
           method: 'POST',
-          headers: {
+          headers: authHeaders({
             'Content-Type': 'application/json',
             Accept: 'text/event-stream',
-          },
+          }),
           body: requestBody,
           signal: controller.signal,
-          credentials: 'include',
+          credentials: serverCredentials(),
         });
 
+        if (!ownsRequest()) return;
         if (!res.ok) {
           // Off-mode (404), feature toggle off (404), 5xx, etc.
           // The component is expected to fall back to its non-AI
@@ -266,6 +377,7 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
 
         for (;;) {
           const { value, done } = await reader.read();
+          if (!ownsRequest()) return;
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           // Each event is delimited by a blank line; the buffer may
@@ -279,25 +391,24 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
             const ev = parseSSEFrame(raw);
             if (!ev) continue;
             handleEvent(ev);
+            if (!ownsRequest()) return;
           }
         }
         // Drain any final fragment that arrived without a trailing
         // blank line (some intermediaries strip the final \n\n).
+        if (!ownsRequest()) return;
         if (buffer.trim()) {
           const ev = parseSSEFrame(buffer);
           if (ev) handleEvent(ev);
         }
-        // If the loop ended without a terminal event AND we're still
-        // in `streaming`, mark as done so the caller's UI doesn't sit
-        // in `streaming`. Critically: do NOT promote `paused-confirm`
-        // — the server intentionally closes the connection after a
-        // confirm_request and the SPA is expected to keep that
-        // paused state until the user's decision arrives via a fresh
-        // start() against the continuation endpoint.
-        setState((cur) => (cur === 'streaming' ? 'done' : cur));
+        if (!terminalSeen && !confirmationPending) {
+          finalizeError('stream_incomplete');
+        }
       } catch (err) {
+        if (!ownsRequest()) return;
         // AbortError is the user-cancel path — don't flag as error.
         if (err instanceof Error && err.name === 'AbortError') {
+          setActivity(markRunningActivitiesFailed);
           setState((cur) => (cur === 'streaming' ? 'idle' : cur));
           runningRef.current = false;
           return;
@@ -305,24 +416,49 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
         const msg = err instanceof Error ? err.message : String(err);
         finalizeError(msg);
       } finally {
-        runningRef.current = false;
-        abortRef.current = null;
+        // A canceled request may settle after its replacement has started.
+        if (generationRef.current === generation && abortRef.current === controller) {
+          runningRef.current = false;
+          abortRef.current = null;
+        }
       }
     })();
 
     function handleEvent(ev: AiStreamEvent) {
+      if (!ownsRequest()) return;
       onEventRef.current(ev);
+      if (!ownsRequest()) return;
       switch (ev.type) {
         case 'delta':
           setText((prev) => prev + ev.text);
           break;
         case 'confirm_request':
+          confirmationPending = true;
           setState('paused-confirm');
           break;
+        case 'tool_call':
+          setActivity((current) => mergeAiToolActivity(current, {
+            id: ev.id,
+            name: ev.name,
+            status: 'running',
+          }));
+          break;
+        case 'tool_result':
+          setActivity((current) => mergeAiToolActivity(current, {
+            id: ev.id,
+            name: ev.name,
+            status: ev.ok ? 'succeeded' : 'failed',
+          }));
+          break;
         case 'done':
+          terminalSeen = true;
+          setUsage(ev.usage);
+          setFinishReason(ev.finish_reason);
+          setActivity(markRunningActivitiesFailed);
           setState('done');
           break;
         case 'error':
+          terminalSeen = true;
           // F9: capture the structured limit fields so the
           // AiLimitBanner can render the right banner. Plain-error
           // frames (no `reason`) yield limit === null, which the
@@ -338,20 +474,33 @@ export function useAiStream(args: UseAiStreamArgs): UseAiStreamResult {
           }
           finalizeError(ev.message);
           break;
-        default:
-          // tool_call and tool_result update the caller's transcript
-          // via onEvent; no internal state change.
-          break;
       }
     }
 
     function finalizeError(message: string) {
+      if (!ownsRequest()) return;
+      setActivity(markRunningActivitiesFailed);
       setError(message);
       setState('error');
     }
   }, [url, body, state]);
 
-  return { start, cancel, state, text, error, limit };
+  return { start, cancel, state, text, error, limit, activity, usage, finishReason };
+}
+
+export function markRunningActivitiesFailed(current: AiToolActivity[]): AiToolActivity[] {
+  return current.map((item) => (
+    item.status === 'running' ? { ...item, status: 'failed' } : item
+  ));
+}
+
+export function mergeAiToolActivity(
+  current: AiToolActivity[],
+  next: AiToolActivity,
+): AiToolActivity[] {
+  const index = current.findIndex((item) => item.id === next.id);
+  if (index === -1) return [...current, next];
+  return current.map((item, itemIndex) => (itemIndex === index ? next : item));
 }
 
 /**

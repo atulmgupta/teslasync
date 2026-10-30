@@ -1,4 +1,5 @@
-import { forwardRef, type InputHTMLAttributes, type ReactNode } from 'react';
+import { forwardRef, useId, type InputHTMLAttributes, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/cn';
 import { Label } from './Label';
 import { HelpIcon, type HelpIconProps } from './HelpIcon';
@@ -8,7 +9,8 @@ export interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 
   /**
    * Optional `<HelpIcon>` rendered immediately after the label. The
    * HelpIcon's `for` defaults to the input's resolved id so screen
-   * readers announce "Help for {{id}}" when the trigger is focused.
+   * For an implicit id, the accessible name uses the visible label. Explicit
+   * id/help target/name overrides retain their existing precedence.
    */
   help?: Omit<HelpIconProps, 'for'> & { for?: string };
   error?: string;
@@ -25,54 +27,88 @@ export interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 
 }
 
 const sizeClasses: Record<NonNullable<InputProps['size']>, string> = {
-  sm: 'px-2 py-1.5 text-xs',
-  md: 'px-3 py-2 text-sm',
-  lg: 'px-4 py-2.5 text-base',
+  sm: 'min-h-9 px-3 py-1.5 text-sm',
+  md: 'min-h-10 px-3 py-2 text-sm',
+  lg: 'min-h-12 px-4 py-2.5 text-base',
   auto: 'px-d-pad-x py-d-pad-y text-d-base min-h-d-row',
 };
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ label, help, error, hint, icon, suffix, size = 'md', className, id, required, ...props }, ref) => {
-    const inputId = id || label?.toLowerCase().replace(/\s+/g, '-');
+  ({
+    label,
+    help,
+    error,
+    hint,
+    icon,
+    suffix,
+    size = 'md',
+    className,
+    id,
+    required,
+    'aria-describedby': ariaDescribedBy,
+    'aria-invalid': ariaInvalid,
+    ...props
+  }, ref) => {
+    const { t } = useTranslation();
+    const reactId = useId();
+    // Labels can repeat or change with locale; they must not own field identity.
+    const inputId = id || `input-${reactId}`;
+    const feedbackId = error
+      ? `${inputId}-error`
+      : hint
+        ? `${inputId}-hint`
+        : undefined;
+    const describedBy = [ariaDescribedBy, feedbackId].filter(Boolean).join(' ') || undefined;
+    const invalid = Boolean(error) || (ariaInvalid != null && ariaInvalid !== false && ariaInvalid !== 'false');
     return (
-      <div className="space-y-1">
+      <div className="min-w-0 space-y-1">
         {label && (
-          <div className="flex items-center gap-1">
+          <div className="flex min-w-0 items-center gap-1">
             <Label
               htmlFor={inputId}
               required={required}
-              className="text-sm font-medium text-[var(--text-secondary)]"
+              className="min-w-0 cursor-text break-words text-sm font-medium text-[var(--text-secondary)]"
             >
               {label}
             </Label>
-            {help && <HelpIcon {...help} for={help.for ?? inputId} />}
+            {help && (
+              <HelpIcon
+                {...help}
+                for={help.for ?? inputId}
+                ariaLabel={help.ariaLabel ?? (!id && help.for == null && label
+                  ? t('a11y.helpFor', { field: label, defaultValue: `Help for ${label}` })
+                  : undefined)}
+              />
+            )}
           </div>
         )}
         <div className="relative">
-          {icon && <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]">{icon}</span>}
+          {icon && <span className="absolute start-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]">{icon}</span>}
           <input
             ref={ref}
             id={inputId}
             required={required}
             aria-required={required ? 'true' : undefined}
             className={cn(
-              'w-full rounded-md border border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] transition-colors',
+              'min-w-0 w-full rounded-shape-sm border border-[var(--control-border)] bg-[var(--control-bg)] text-[var(--text-primary)] transition-colors duration-fast ease-standard motion-reduce:transition-none',
               sizeClasses[size],
-              'placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 focus:ring-offset-[var(--bg)]',
-              'disabled:cursor-not-allowed disabled:opacity-50',
-              error && 'border-red-500',
-              icon && 'pl-10',
-              suffix && 'pr-10',
+              'placeholder:text-[var(--text-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-app)]',
+              invalid
+                ? 'border-[var(--semantic-danger)]'
+                : 'enabled:hover:border-[var(--control-border-hover)] focus-visible:border-[var(--focus-ring)]',
+              'disabled:cursor-not-allowed disabled:border-[var(--border-default)] disabled:bg-[var(--surface-2)] disabled:text-[var(--text-secondary)] disabled:opacity-100',
+              icon && 'ps-10',
+              suffix && 'pe-10',
               className,
             )}
-            aria-invalid={error ? 'true' : undefined}
-            aria-describedby={error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined}
+            aria-invalid={error ? 'true' : ariaInvalid}
+            aria-describedby={describedBy}
             {...props}
           />
-          {suffix && <span className="absolute right-3 top-1/2 -translate-y-1/2">{suffix}</span>}
+          {suffix && <span className="absolute end-3 top-1/2 -translate-y-1/2">{suffix}</span>}
         </div>
-        {error && <p id={`${inputId}-error`} className="text-xs text-red-500">{error}</p>}
-        {hint && !error && <p id={`${inputId}-hint`} className="text-xs text-[var(--text-muted)]">{hint}</p>}
+        {error && <p id={`${inputId}-error`} role="alert" className="break-words text-xs text-[var(--semantic-danger)]">{error}</p>}
+        {hint && !error && <p id={`${inputId}-hint`} className="break-words text-xs text-[var(--text-muted)]">{hint}</p>}
       </div>
     );
   },

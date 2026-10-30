@@ -1,16 +1,22 @@
-import { useMemo } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
 import {
-  MapPin, Compass, Gauge, Clock, Home, Briefcase,
-  Link2, Navigation, Route, Fence, LocateFixed, AlertCircle,
+  MapPin, Clock, Home, Briefcase,
+  Link2, Navigation, Route, Fence, LocateFixed,
+  Gauge, Compass, Info, Battery, Zap,
 } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { VehicleSelect } from '@/components/forms';
-import { GlassPanel, Badge, Button, DataTable, type Column } from '@/components/ui';
-import { MetricCard, LiveIndicator, DataFreshnessAuto, TimeStamp } from '@/components/data-display';
-import { Skeleton, EmptyState, AlertBanner, LiveStaleDataBanner } from '@/components/feedback';
+import { PageLayout, LayoutCard } from '@/components/layout';
+import { deriveDataState } from '@/api/dataState';
+
+import {
+  GlassPanel, Badge, DataTable, Text, IconButton, CopyButton, Drawer, PanelTitle, TabNav,
+  type Column, type MobileDataTablePresentation,
+} from '@/components/ui';
+import { TripReplayReadout } from '@/features/trips/components/TripReplayReadout';
+import { TimeStamp, FreshnessDotAuto } from '@/components/data-display';
+import { Skeleton, EmptyState, QueryError, AlertBanner, LiveStaleDataBanner, DataSourceNotice, StaleRefreshWarning } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
 import {
   MapContainer, Marker, Popup, Polyline,
@@ -27,60 +33,78 @@ import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useUnits } from '@/hooks/useUnits';
 import { useUrlEnum } from '@/hooks/useUrlState';
 import { NoVehicleSelected } from '@/features/onboarding/components/NoVehicleSelected';
-import { formatDateTime } from '@/lib/dateFormat';
-import { fmtNumber } from '@/lib/numberFormat';
+
 import { cn } from '@/lib/cn';
-import { getErrorMessage } from '@/lib/errorMessage';
-import { convertSpeedFromSI } from '@/lib/unitConversion';
+import { headingToCardinal } from '@/lib/heading';
+import { typography } from '@/lib/tokens';
 import { request } from '@/api/client';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useMotionPreference } from '@/hooks/useMotionPreference';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { useGuardedNavigate } from '@/hooks/useNavigationGuard';
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
 /* ------------------------------------------------------------------ */
 
 interface LocationSnapshot {
-  id: number;
-  vehicle_id: number;
-  located_at_home: boolean;
-  located_at_work: boolean;
-  locatedAtHome?: boolean;
-  locatedAtWork?: boolean;
-  homelink_nearby: boolean;
-  active_route: boolean;
-  destination_name: string;
-  created_at: string;
+  located_at_home?: boolean | null;
+  located_at_work?: boolean | null;
+  locatedAtHome?: boolean | null;
+  locatedAtWork?: boolean | null;
+  homelink_nearby?: boolean | null;
 }
 
+/**
+ * Shape returned by `GET /vehicles/{id}/positions`. The handler aliases
+ * `ts → created_at` and `speed_mph → speed`; `odometer`, `power`,
+ * `battery_level` and `elevation` are not currently emitted by the Fleet
+ * Telemetry signal mappings, so they are optional and read null-safe.
+ */
 interface PositionRecord {
-  id: number;
-  vehicle_id: number;
+  id: string;
+  vehicle_id?: number;
   latitude: number;
   longitude: number;
   speed: number | null;
-  power: number | null;
+  power?: number | null;
   heading: number | null;
-  elevation: number | null;
-  odometer: number;
-  battery_level: number;
+  elevation?: number | null;
+  odometer?: number | null;
+  battery_level?: number | null;
   created_at: string;
 }
 
 /* ------------------------------------------------------------------ */
-/*  Helpers                                                            */
+/*  Local presentational helper                                        */
 /* ------------------------------------------------------------------ */
+
+/** One icon + label + trailing (badge/value) row inside Location Details. */
+function StatusRow({ icon, label, children }: { icon: ReactNode; label: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="shrink-0" aria-hidden="true">{icon}</span>
+      <Text variant="bodySm" className="flex-1">{label}</Text>
+      {children}
+    </div>
+  );
+}
 
 /* ------------------------------------------------------------------ */
 /*  Component                                                          */
 /* ------------------------------------------------------------------ */
 
 export default function MapOverviewPage() {
+  const { fmtScientificNumber, fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('maps');
-  usePageTitle(t('mapOverview.pageTitle', 'Map Overview'));
+  const { formatDateTime, formatRelativeTime } = useDateFormat();
+  const navigate = useGuardedNavigate();
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  usePageTitle(t('mapOverview.pageTitle', 'Map overview'));
 
-  /* ---- unit prefs ---- */
-  const { unitPrefs } = useUnits();
-  const speedUnit = unitPrefs.speed;
-  const distanceUnit = unitPrefs.distance;
+  /* ---- unit prefs: format at the display boundary from SI ---- */
+  const { formatSpeed, formatDistance, formatPower } = useUnits();
+  const { reduce } = useMotionPreference();
 
   /* ---- vehicle selector: header VehiclePicker is the source of truth ---- */
   const { vehicleId } = useSelectedVehicle();
@@ -90,59 +114,82 @@ export default function MapOverviewPage() {
     ['dark', 'satellite', 'streets', 'terrain'] as const,
     'dark',
   );
+  // Hero mode lives in the URL for the same reason. Live shows the current
+  // position; Recent route replays the 50-point history on the same surface.
+  const [mode, setMode] = useUrlEnum<'live' | 'recent'>(
+    'mode',
+    ['live', 'recent'] as const,
+    'live',
+  );
+  // Playback cursor observed from the shared RoutePlayback widget (Recent
+  // mode only). The widget owns the clock; the panel only renders this.
+  const [recentPosition, setRecentPosition] = useState<{ point: PlaybackPoint; index: number } | null>(null);
 
   /* ---- queries ---- */
   const vehiclesQuery = useVehicles();
   const {
     data: vehicles,
     isLoading: vehiclesLoading,
-    error: vehiclesError,
   } = vehiclesQuery;
+  const vehiclesState = deriveDataState(vehiclesQuery);
 
   const selectedId = vehicleId != null ? String(vehicleId) : '';
 
-  const {
-    data: latest,
-    isLoading: latestLoading,
-    error: latestError,
-  } = useQuery<PositionRecord>({
+  const latestQuery = useQuery<PositionRecord | null>({
     queryKey: ['position-latest', selectedId],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       request<PositionRecord[]>(
         `/vehicles/${selectedId}/positions?limit=1`,
+        { signal },
       ).then((arr) => arr?.[0] ?? null),
     enabled: selectedId !== '',
     refetchInterval: 15_000,
   });
+  const { data: latest } = latestQuery;
+  const latestState = deriveDataState(latestQuery, {
+    provenance: 'historical',
+    unavailable: latestQuery.isSuccess && latest == null,
+  });
+  const latestLoading = latestState.status === 'initial';
+  const latestError = latestState.fatalError;
 
-  const {
-    data: history,
-    isLoading: historyLoading,
-    error: historyError,
-  } = useQuery<PositionRecord[]>({
+  const historyQuery = useQuery<PositionRecord[]>({
     queryKey: ['position-history', selectedId],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       request<PositionRecord[]>(
         `/vehicles/${selectedId}/positions?limit=50`,
+        { signal },
       ),
     enabled: selectedId !== '',
   });
+  const { data: history } = historyQuery;
+  const historyState = deriveDataState(historyQuery, {
+    provenance: 'historical',
+    unavailable: historyQuery.isSuccess && (history?.length ?? 0) === 0,
+  });
+  const historyLoading = historyState.status === 'initial';
+  const historyError = historyState.fatalError;
 
-  const {
-    data: locationDetails,
-  } = useQuery<LocationSnapshot>({
+  const locationQuery = useQuery<LocationSnapshot | null>({
     queryKey: ['location-latest', selectedId],
-    queryFn: () =>
-      request<LocationSnapshot>(
+    queryFn: ({ signal }) =>
+      request<LocationSnapshot | null>(
         `/location-snapshots/latest?vehicle_id=${selectedId}`,
+        { signal },
       ),
     enabled: selectedId !== '',
   });
+  const { data: locationDetails } = locationQuery;
+  const locationState = deriveDataState(locationQuery, {
+    provenance: 'unknown',
+    unavailable: locationQuery.isSuccess && locationDetails == null,
+  });
+  const locationLoading = locationState.status === 'initial';
+  const locationError = locationState.fatalError;
 
   /* ---- derived ---- */
-  const anyError = [vehiclesError, latestError, historyError].find(Boolean);
-  const isLoading = vehiclesLoading || latestLoading;
-  const hasValidLocation = latest != null
+  const historyRows = history ?? [];
+  const hasValidLocation = !!latest
     && typeof latest.latitude === 'number'
     && typeof latest.longitude === 'number'
     && (latest.latitude !== 0 || latest.longitude !== 0);
@@ -155,7 +202,7 @@ export default function MapOverviewPage() {
   );
 
   /* Time-ordered points for the optional `<RoutePlayback>` widget. The
-     /positions endpoint returns most-recent-first, so we reverse here. */
+     /positions endpoint returns most-recent-first, so we sort ascending. */
   const playbackPoints = useMemo<PlaybackPoint[]>(() => {
     const list = (history ?? [])
       .filter(
@@ -173,12 +220,27 @@ export default function MapOverviewPage() {
         soc: s.battery_level ?? undefined,
         power: s.power ?? undefined,
       }));
-    /* Sort ascending by timestamp so playback runs forward in time. */
     list.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
     return list;
   }, [history]);
 
   const vehicle = vehicles?.find((v) => String(v.id) === selectedId);
+
+  /* ---- location details (tri-state, null-safe) ---- */
+  const atHome = locationDetails?.located_at_home ?? locationDetails?.locatedAtHome;
+  const atWork = locationDetails?.located_at_work ?? locationDetails?.locatedAtWork;
+  const homelinkNearby = locationDetails?.homelink_nearby;
+  const briefScope = t('mapOverview.brief.scope', 'Selected vehicle · latest position only. Map trail and playback use a separate latest-50-position history request.');
+  const coordinateLine = hasValidLocation && latest
+    ? `${fmtScientificNumber(latest.latitude, 4)}, ${fmtScientificNumber(latest.longitude, 4)}`
+    : null;
+  const positionMapLabel = t('mapOverview.positionMap', 'Recorded location map');
+  const sourceLine = `${positionMapLabel}: ${t('provenance.historical', 'Historical')}`;
+
+  const triLabel = (v: boolean | null | undefined): string =>
+    v === true ? t('mapOverview.yes', 'Yes')
+      : v === false ? t('mapOverview.no', 'No')
+        : t('mapOverview.unknown', 'Unknown');
 
   /* ---- history table columns ---- */
   const historyColumns: Column<PositionRecord>[] = useMemo(
@@ -187,344 +249,446 @@ export default function MapOverviewPage() {
         key: 'time',
         header: t('mapOverview.colTime', 'Time'),
         render: (r) => (
-          <TimeStamp value={r.created_at} className="text-xs whitespace-nowrap" />
+          <TimeStamp value={r.created_at} className={cn('whitespace-nowrap', typography.size.xs)} />
         ),
       },
       {
         key: 'latitude',
+        align: 'right',
         header: t('mapOverview.colLat', 'Lat'),
         render: (r) => (
-          <span className="font-mono text-xs">
-            {r.latitude !== 0 || r.longitude !== 0 ? fmtNumber(r.latitude, 5) : '—'}
-          </span>
+          <Text variant="code">
+            {r.latitude !== 0 || r.longitude !== 0 ? fmtScientificNumber(r.latitude, 5) : '—'}
+          </Text>
         ),
       },
       {
         key: 'longitude',
+        align: 'right',
         header: t('mapOverview.colLon', 'Lon'),
         render: (r) => (
-          <span className="font-mono text-xs">
-            {r.latitude !== 0 || r.longitude !== 0 ? fmtNumber(r.longitude, 5) : '—'}
-          </span>
+          <Text variant="code">
+            {r.latitude !== 0 || r.longitude !== 0 ? fmtScientificNumber(r.longitude, 5) : '—'}
+          </Text>
         ),
       },
       {
         key: 'speed',
+        align: 'right',
         header: t('mapOverview.colSpeed', 'Speed'),
         render: (r) => (
-          <span className="text-xs">
-            {fmtNumber(convertSpeedFromSI(r.speed ?? 0, speedUnit), 1)}{' '}
-            {t('mapOverview.speedUnitValue', { defaultValue: '{{unit}}', unit: speedUnit })}
-          </span>
+          <Text variant="bodySm">{formatSpeed(r.speed ?? null)}</Text>
         ),
       },
       {
         key: 'heading',
+        align: 'right',
         header: t('mapOverview.colHeading', 'Heading'),
         render: (r) => (
-          <span className="text-xs">
-            {r.heading != null ? `${fmtNumber(r.heading, 0)}°` : '—'}
-          </span>
+          <Text variant="bodySm">{r.heading != null ? `${fmtNumber(r.heading)}°` : '—'}</Text>
         ),
       },
     ],
-    [t, speedUnit],
+    [t, formatSpeed, fmtNumber, fmtScientificNumber],
   );
 
-  // Defensive guard: no vehicle selected.
-  if (vehicleId == null) {
-    return <NoVehicleSelected pageTitle={t('mapOverview.title', 'Map Overview')} />;
+  const historyMobilePresentation = useMemo<MobileDataTablePresentation<PositionRecord>>(
+    () => ({
+      variant: 'keyValue',
+      roles: { time: 'title', speed: 'primary', heading: 'meta', latitude: 'hidden', longitude: 'hidden' },
+      displayValue: (row, key) => {
+        switch (key) {
+          case 'time': return formatDateTime(row.created_at);
+          case 'speed': return formatSpeed(row.speed ?? null);
+          case 'heading': return row.heading != null ? `${fmtNumber(row.heading)}°` : '—';
+          case 'latitude': return row.latitude !== 0 || row.longitude !== 0 ? fmtScientificNumber(row.latitude, 5) : null;
+          case 'longitude': return row.latitude !== 0 || row.longitude !== 0 ? fmtScientificNumber(row.longitude, 5) : null;
+          default: return null;
+        }
+      },
+    }),
+    [formatDateTime, formatSpeed, fmtNumber, fmtScientificNumber],
+  );
+
+  // An initial paused read has not established an empty fleet.
+  if (vehicleId == null && vehiclesQuery.isSuccess && vehicles?.length === 0) {
+    return <NoVehicleSelected pageTitle={t('mapOverview.title', 'Map overview')} />;
   }
 
   /* ---- render ---- */
   return (
-    <PageContainer
-      title={t('mapOverview.title', 'Map Overview')}
+    <PageLayout
+      title={t('mapOverview.title', 'Map overview')}
       subtitle={t(
-        'mapOverview.subtitle',
-        'Live vehicle location and recent history',
+        'mapOverview.historicalSubtitle',
+        'Latest recorded vehicle position and recent history',
       )}
-      loading={vehiclesLoading}
-      error={vehiclesError as Error | null}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          <DataFreshnessAuto query={vehiclesQuery} />
-          <LiveIndicator variant="compact" />
-        </div>
-      }
+      loading={vehiclesLoading && !latestState.hasData && !historyState.hasData && !locationState.hasData}
+      error={!latestState.hasData && !historyState.hasData && !locationState.hasData ? vehiclesState.fatalError : null}
+      query={latestQuery}
+      dataSources={[
+        { id: 'vehicles', label: t('mapOverview.vehicle', 'Vehicle'), query: vehiclesQuery },
+        { id: 'latest-position', label: t('mapOverview.positionMap', 'Recorded location map'), query: latestQuery, enabled: selectedId !== '' },
+        { id: 'position-history', label: t('mapOverview.recentHistory', 'Recent location history'), query: historyQuery, enabled: selectedId !== '' },
+        { id: 'location-details', label: t('mapOverview.locationDetails', 'Location details'), query: locationQuery, enabled: selectedId !== '' },
+      ]}
     >
       <LiveStaleDataBanner />
-      {anyError && (
-        <AlertBanner variant="danger" icon={<AlertCircle className="h-5 w-5" />}>
-          {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
-        </AlertBanner>
-      )}
 
-      {/* ---- GPS data warning ---- */}
-      {!hasValidLocation && latest && (
+      {/* GPS data warning — surfaces when the vehicle reports no fix. */}
+      {latest && !hasValidLocation && (
         <AlertBanner variant="info">
           {t('mapOverview.noGps', 'GPS coordinates not available. Location data requires Fleet Telemetry HTTP streaming.')}
         </AlertBanner>
       )}
 
-      {/* ---- Map ---- */}
-      <FadeIn>
-        <GlassPanel className="relative overflow-hidden h-[400px]">
-          {hasValidLocation ? (
-            <>
-              <MapLayerSwitcher current={mapStyle} onChange={setMapStyle} />
-              <MapContainer
-                center={[latest!.latitude, latest!.longitude]}
-                zoom={15}
-                scrollWheelZoom
-                className="h-full w-full"
-              >
-                <MapTileLayer style={mapStyle} />
-                <MapInvalidator />
-                <Marker position={[latest!.latitude, latest!.longitude]} icon={vehicleIcon()}>
-                  <Popup>{vehicle?.display_name ?? t('mapOverview.vehicle', 'Vehicle')}</Popup>
-                </Marker>
-                {trailPositions.length > 1 && (
-                  <Polyline positions={trailPositions} color="#00f0ff" weight={3} opacity={0.7} />
-                )}
-              </MapContainer>
-            </>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<MapPin className="h-8 w-8" />}
-              message={t(
-                'mapOverview.noLocation',
-                'No GPS data available. Location data requires Fleet Telemetry streaming.',
-              )}
-            />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ---- Recent route playback ---- */}
-      {playbackPoints.length > 1 && (
-        <FadeIn delay={0.04}>
-          <GlassPanel className="p-4">
-            <span className="mb-3 block text-sm font-semibold text-[var(--text-primary)]">
-              {t('mapOverview.recentPlayback', 'Recent Route Playback')}
-            </span>
-            <RoutePlayback
-              points={playbackPoints}
-              height={360}
-              ariaLabel={t('mapOverview.playbackLabel', 'Recent route playback map')}
-            />
-          </GlassPanel>
-        </FadeIn>
-      )}
-
-      {/* ---- Vehicle status metric cards ---- */}
-      {isLoading ? (
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <Skeleton key={i} height={88} className="rounded-xl" />
-          ))}
-        </div>
-      ) : latest ? (
-        <FadeIn delay={0.05}>
-          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-            <MetricCard
-              label={t('mapOverview.currentSpeed', 'Current Speed')}
-              value={`${fmtNumber(convertSpeedFromSI(latest.speed ?? 0, speedUnit), 1)} ${t('mapOverview.speedUnitValue', { defaultValue: '{{unit}}', unit: speedUnit })}`}
-              icon={<Gauge className="h-4 w-4" />}
-              color="cyan"
-            />
-            <MetricCard
-              label={t('mapOverview.heading', 'Heading')}
-              value={latest.heading != null ? `${fmtNumber(latest.heading, 0)}°` : '—'}
-              icon={<Compass className="h-4 w-4" />}
-              color="purple"
-            />
-            <MetricCard
-              label={t('mapOverview.latLon', 'Lat / Lon')}
-              value={hasValidLocation ? `${fmtNumber(latest!.latitude, 4)}, ${fmtNumber(latest!.longitude, 4)}` : '—'}
-              icon={<MapPin className="h-4 w-4" />}
-              color="green"
-            />
-            <MetricCard
-              label={t('mapOverview.lastUpdated', 'Last Updated')}
-              value={formatDateTime(latest.created_at)}
-              icon={<Clock className="h-4 w-4" />}
-              subtitle={t('mapOverview.autoRefresh', 'Auto-refreshes every 15 s')}
+      {/* 1 — Hero: recorded position map + info panel in ONE surface (trip replay model). */}
+      <FadeIn delay={0.05}>
+        <GlassPanel className="overflow-hidden p-0">
+          <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5 sm:px-5">
+            <TabNav
+              tabs={[
+                { key: 'live', label: t('mapOverview.modeLive', 'Live') },
+                { key: 'recent', label: t('mapOverview.modeRecent', 'Recent route') },
+              ]}
+              active={mode}
+              onChange={(key) => { if (key === 'live' || key === 'recent') setMode(key); }}
+              ariaLabel={t('mapOverview.mapMode', 'Map mode')}
             />
           </div>
-        </FadeIn>
-      ) : null}
-
-      {/* ---- Location details ---- */}
-      <FadeIn delay={0.1}>
-        <GlassPanel className="p-5">
-          <span className="mb-4 block text-sm font-semibold text-[var(--text-primary)]">
-            {t('mapOverview.locationDetails', 'Location Details')}
-          </span>
-          {(latest || locationDetails) ? (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {/* Home */}
-              <div className="flex items-center gap-3">
-                <Home
-                  className={cn(
-                    'h-5 w-5',
-                    (locationDetails?.located_at_home ?? locationDetails?.locatedAtHome) ? 'text-emerald-400' : 'text-[var(--text-muted)]',
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,13fr)_minmax(300px,7fr)]" data-testid="map-overview-hero">
+          {/* Recorded position map — the hero visual. */}
+          {mode === 'live' ? (
+          <div
+            role="region"
+            aria-label={positionMapLabel}
+            className="relative h-[380px] overflow-hidden sm:h-[460px] lg:h-auto lg:min-h-[560px]"
+          >
+            {latestLoading && !latest ? (
+              <>
+                <DataSourceNotice sources={[{ id: 'latest-position', label: t('mapOverview.positionMap', 'Recorded location map'), query: latestQuery, enabled: selectedId !== '' }]} />
+                <Skeleton height="100%" className="h-full w-full rounded-none" />
+              </>
+            ) : latestError ? (
+              <div className="flex h-full items-center justify-center p-6">
+                <QueryError error={latestError} onRetry={() => latestQuery.refetch()} />
+              </div>
+            ) : hasValidLocation && latest ? (
+              <>
+                <MapLayerSwitcher current={mapStyle} onChange={setMapStyle} />
+                <MapContainer
+                  key={`position-map:${selectedId}`}
+                  center={[latest.latitude, latest.longitude]}
+                  zoom={15}
+                  scrollWheelZoom
+                  zoomAnimation={!reduce}
+                  fadeAnimation={!reduce}
+                  markerZoomAnimation={!reduce}
+                  className="h-full w-full"
+                >
+                  <MapTileLayer style={mapStyle} />
+                  <MapInvalidator />
+                  <Marker position={[latest.latitude, latest.longitude]} icon={vehicleIcon()}>
+                    <Popup>{vehicle?.display_name ?? t('mapOverview.vehicle', 'Vehicle')}</Popup>
+                  </Marker>
+                  {trailPositions.length > 1 && (
+                    <Polyline positions={trailPositions} color="var(--semantic-info)" weight={3} opacity={0.7} />
+                  )}
+                </MapContainer>
+              </>
+            ) : (
+              <div className="flex h-full items-center justify-center">
+                <EmptyState /* no-action: transient empty state — surfaces when GPS data is missing */
+                  icon={<MapPin className="h-8 w-8" aria-hidden="true" />}
+                  message={t(
+                    'mapOverview.noLocation',
+                    'No GPS data available. Location data requires Fleet Telemetry streaming.',
                   )}
                 />
-                <span className="flex-1 text-sm text-[var(--text-secondary)]">
-                  {t('mapOverview.atHome', 'At Home')}
-                </span>
-                <Badge
-                  variant={(locationDetails?.located_at_home ?? locationDetails?.locatedAtHome) === true ? 'success' : 'neutral'}
-                  size="sm"
-                  dot
-                >
-                  {(locationDetails?.located_at_home ?? locationDetails?.locatedAtHome) === true
-                    ? t('mapOverview.yes', 'Yes')
-                    : (locationDetails?.located_at_home ?? locationDetails?.locatedAtHome) === false
-                      ? t('mapOverview.no', 'No')
-                      : t('mapOverview.unknown', 'Unknown')}
-                </Badge>
               </div>
-
-              {/* Work */}
-              <div className="flex items-center gap-3">
-                <Briefcase
-                  className={cn(
-                    'h-5 w-5',
-                    (locationDetails?.located_at_work ?? locationDetails?.locatedAtWork) ? 'text-emerald-400' : 'text-[var(--text-muted)]',
-                  )}
-                />
-                <span className="flex-1 text-sm text-[var(--text-secondary)]">
-                  {t('mapOverview.atWork', 'At Work')}
-                </span>
-                <Badge
-                  variant={(locationDetails?.located_at_work ?? locationDetails?.locatedAtWork) === true ? 'success' : 'neutral'}
-                  size="sm"
-                  dot
-                >
-                  {(locationDetails?.located_at_work ?? locationDetails?.locatedAtWork) === true
-                    ? t('mapOverview.yes', 'Yes')
-                    : (locationDetails?.located_at_work ?? locationDetails?.locatedAtWork) === false
-                      ? t('mapOverview.no', 'No')
-                      : t('mapOverview.unknown', 'Unknown')}
-                </Badge>
-              </div>
-
-              {/* HomeLink nearby */}
-              <div className="flex items-center gap-3">
-                <Link2
-                  className={cn(
-                    'h-5 w-5',
-                    locationDetails?.homelink_nearby ? 'text-cyan-400' : 'text-[var(--text-muted)]',
-                  )}
-                />
-                <span className="flex-1 text-sm text-[var(--text-secondary)]">
-                  {t('mapOverview.homelinkNearby', 'HomeLink Nearby')}
-                </span>
-                <Badge
-                  variant={locationDetails?.homelink_nearby ? 'info' : 'neutral'}
-                  size="sm"
-                  dot
-                >
-                  {locationDetails?.homelink_nearby
-                    ? t('mapOverview.yes', 'Yes')
-                    : t('mapOverview.no', 'No')}
-                </Badge>
-              </div>
-
-              {/* Odometer */}
-              <div className="flex items-center gap-3">
-                <Navigation className="h-5 w-5 text-purple-400" />
-                <span className="flex-1 text-sm text-[var(--text-secondary)]">
-                  {t('mapOverview.odometer', 'Odometer')}
-                </span>
-                <span className="text-sm font-semibold text-[var(--text-primary)]">
-                  {latest && typeof latest.odometer === 'number'
-                    ? `${fmtNumber(latest.odometer, 1)} ${t('mapOverview.distanceUnitValue', { defaultValue: '{{unit}}', unit: distanceUnit })}`
-                    : '—'}
-                </span>
-              </div>
-            </div>
+            )}
+          </div>
           ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('mapOverview.noLocation', 'No location data available yet')} />
+          /* Recent route mode: the same surface replays the 50-point history.
+             Fixed heights (not min-heights) so the bare playback frame fills
+             the cell with the bar directly under the map at every width. */
+          <div
+            role="region"
+            aria-label={positionMapLabel}
+            className="relative flex h-[380px] flex-col overflow-hidden sm:h-[460px] lg:h-[560px]"
+          >
+            {historyLoading ? (
+              <>
+                <DataSourceNotice sources={[{ id: 'position-history', label: t('mapOverview.recentHistory', 'Recent location history'), query: historyQuery, enabled: selectedId !== '' }]} />
+                <Skeleton height="100%" className="h-full w-full rounded-none" />
+              </>
+            ) : historyError ? (
+              <div className="flex h-full items-center justify-center p-6">
+                <QueryError error={historyError} onRetry={() => historyQuery.refetch()} />
+              </div>
+            ) : playbackPoints.length > 1 ? (
+              <RoutePlayback
+                key={`position-playback:${selectedId}`}
+                bare
+                points={playbackPoints}
+                initialMapStyle={mapStyle}
+                onPositionChange={(point, index) => setRecentPosition({ point, index })}
+                ariaLabel={t('mapOverview.playbackLabel', 'Recent route playback map')}
+              />
+            ) : (
+              <div className="flex h-full items-center justify-center">
+                <EmptyState /* no-action: transient empty state — not enough GPS points to replay */
+                  icon={<Navigation className="h-8 w-8" aria-hidden="true" />}
+                  message={t('mapOverview.noPlayback', 'Not enough GPS points to replay a route yet.')}
+                />
+              </div>
+            )}
+          </div>
           )}
+
+          {/* Info panel: latest observation, location status, coordinates —
+              or the playback position's stats in Recent route mode. */}
+          <section
+            aria-label={mode === 'live'
+              ? t('mapOverview.locationDetails', 'Location details')
+              : t('mapOverview.playbackPosition', 'Playback position')}
+            aria-busy={(mode === 'live' ? latestLoading : historyLoading) || undefined}
+            className="flex min-w-0 flex-col gap-4 border-t border-[var(--border-subtle)] p-4 sm:p-5 lg:border-s lg:border-t-0"
+          >
+            <header className="flex min-w-0 flex-wrap items-center gap-2">
+              <PanelTitle className="mb-0 min-w-0 flex-1">
+                {mode === 'live'
+                  ? t('mapOverview.locationDetails', 'Location details')
+                  : t('mapOverview.playbackPosition', 'Playback position')}
+              </PanelTitle>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <IconButton icon={<Route className="h-4 w-4" aria-hidden="true" />} label={t('mapOverview.navRoute', 'Navigation route')} onClick={() => { void navigate('/navigation'); }} />
+                <IconButton icon={<Fence className="h-4 w-4" aria-hidden="true" />} label={t('mapOverview.geofences', 'Geofences')} onClick={() => { void navigate('/geofences'); }} />
+                <IconButton icon={<LocateFixed className="h-4 w-4" aria-hidden="true" />} label={t('mapOverview.locations', 'Locations')} onClick={() => { void navigate('/locations'); }} />
+                <IconButton icon={<Info className="h-4 w-4" aria-hidden="true" />} label={t('mapOverview.details', 'Details')} onClick={() => setDetailsOpen(true)} />
+                {mode === 'live' && (
+                  <FreshnessDotAuto query={latestQuery} refreshIntervalMs={15_000} source={positionMapLabel} />
+                )}
+              </div>
+            </header>
+            {mode === 'live' ? (
+            <>
+            <StaleRefreshWarning state={latestState} label={positionMapLabel} />
+            {latestLoading ? (
+              <Skeleton lines={3} height={20} />
+            ) : (
+              <div className="space-y-3">
+                <StatusRow
+                  icon={<Gauge className={cn('h-5 w-5', typography.color.muted)} />}
+                  label={t('mapOverview.observedSpeed', 'Observed speed')}
+                >
+                  <Text size="sm" weight="semibold" color="primary" className="tabular-nums">
+                    {formatSpeed(latest?.speed ?? null)}
+                  </Text>
+                </StatusRow>
+                <StatusRow
+                  icon={<Compass className={cn('h-5 w-5', typography.color.muted)} />}
+                  label={t('mapOverview.heading', 'Heading')}
+                >
+                  <Text size="sm" weight="semibold" color="primary" className="tabular-nums">
+                    {latest?.heading != null
+                      ? t('mapOverview.headingValue', '{{cardinal}} ({{degrees}}°)', {
+                        cardinal: headingToCardinal(latest.heading),
+                        degrees: Math.round(latest.heading),
+                      })
+                      : '—'}
+                  </Text>
+                </StatusRow>
+                <StatusRow
+                  icon={<Clock className={cn('h-5 w-5', typography.color.muted)} />}
+                  label={t('mapOverview.lastObserved', 'Last observed')}
+                >
+                  {latest?.created_at ? (
+                    <span className="text-right">
+                      <Text size="sm" weight="semibold" color="primary" className="tabular-nums">
+                        {formatDateTime(latest.created_at)}
+                      </Text>{' '}
+                      <Text as="span" variant="caption" color="muted" className="tabular-nums">
+                        · {formatRelativeTime(latest.created_at)}
+                      </Text>
+                    </span>
+                  ) : (
+                    <Text size="sm" weight="semibold" color="primary">—</Text>
+                  )}
+                </StatusRow>
+              </div>
+            )}
+            <div className="space-y-3">
+                  <DataSourceNotice sources={[{ id: 'location-details', label: t('mapOverview.locationDetails', 'Location details'), query: locationQuery, enabled: selectedId !== '' }]} />
+                  {locationLoading && <Skeleton lines={3} height={20} />}
+                  {locationError && <QueryError error={locationError} onRetry={() => locationQuery.refetch()} />}
+                  {/* Home */}
+                  <StatusRow
+                    icon={<Home className={cn('h-5 w-5', typography.color.muted)} />}
+                    label={t('mapOverview.atHome', 'At home')}
+                  >
+                    <Badge variant={atHome === true ? 'success' : 'neutral'} size="sm" dot>
+                      {triLabel(atHome)}
+                    </Badge>
+                  </StatusRow>
+
+                  {/* Work */}
+                  <StatusRow
+                    icon={<Briefcase className={cn('h-5 w-5', typography.color.muted)} />}
+                    label={t('mapOverview.atWork', 'At work')}
+                  >
+                    <Badge variant={atWork === true ? 'success' : 'neutral'} size="sm" dot>
+                      {triLabel(atWork)}
+                    </Badge>
+                  </StatusRow>
+
+                  {/* HomeLink nearby */}
+                  <StatusRow
+                    icon={<Link2 className={cn('h-5 w-5', typography.color.muted)} />}
+                    label={t('mapOverview.homelinkNearby', 'HomeLink nearby')}
+                  >
+                    <Badge variant={homelinkNearby === true ? 'info' : 'neutral'} size="sm" dot>
+                      {triLabel(homelinkNearby)}
+                    </Badge>
+                  </StatusRow>
+
+                  {locationQuery.isSuccess && !locationDetails && !latest && (
+                    <EmptyState /* no-action: transient empty state — no location data yet */
+                      message={t('mapOverview.noLocation', 'No location data available yet')}
+                    />
+                  )}
+            </div>
+            {latestLoading ? (
+              <Skeleton lines={2} height={20} />
+            ) : (
+              <div className="space-y-3">
+                {/* Odometer */}
+                <StatusRow
+                  icon={<Navigation className={cn('h-5 w-5', typography.color.muted)} />}
+                  label={t('mapOverview.odometer', 'Odometer')}
+                >
+                  <Text size="sm" weight="semibold" color="primary" className="tabular-nums">
+                    {formatDistance(latest?.odometer ?? null)}
+                  </Text>
+                </StatusRow>
+                <StatusRow
+                  icon={<MapPin className={cn('h-5 w-5', typography.color.muted)} />}
+                  label={t('mapOverview.coordinates', 'Coordinates')}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Text size="sm" weight="semibold" color="primary" className="tabular-nums">
+                      {coordinateLine ?? '—'}
+                    </Text>
+                    {coordinateLine && (
+                      <CopyButton
+                        iconOnly
+                        text={coordinateLine}
+                        label={t('mapOverview.copyCoordinates', 'Copy coordinates')}
+                        title={t('mapOverview.copyCoordinates', 'Copy coordinates')}
+                      />
+                    )}
+                  </span>
+                </StatusRow>
+              </div>
+            )}
+            </>
+            ) : historyLoading ? (
+              <Skeleton lines={4} height={20} />
+            ) : historyError ? (
+              <Text as="p" variant="bodySm" color="secondary">
+                {t('mapOverview.recentRouteError', 'Recent route unavailable.')}
+              </Text>
+            ) : playbackPoints.length > 1 && recentPosition ? (
+              <>
+              <StaleRefreshWarning state={historyState} label={positionMapLabel} />
+              <div className="grid grid-cols-2 gap-x-2">
+                <TripReplayReadout
+                  label={t('mapOverview.colTime', 'Time')}
+                  value={formatDateTime(recentPosition.point.timestamp)}
+                  icon={<Clock className="h-4 w-4" aria-hidden="true" />}
+                />
+                <TripReplayReadout
+                  label={t('mapOverview.playbackSpeed', 'Speed')}
+                  value={formatSpeed(recentPosition.point.speed ?? null)}
+                  icon={<Gauge className="h-4 w-4" aria-hidden="true" />}
+                />
+                {recentPosition.point.soc != null && (
+                  <TripReplayReadout
+                    label={t('mapOverview.playbackBattery', 'Battery')}
+                    value={`${fmtNumber(recentPosition.point.soc)}%`}
+                    icon={<Battery className="h-4 w-4" aria-hidden="true" />}
+                  />
+                )}
+                {recentPosition.point.power != null && (
+                  <TripReplayReadout
+                    label={t('mapOverview.playbackPower', 'Power')}
+                    value={formatPower(recentPosition.point.power ?? null)}
+                    icon={<Zap className="h-4 w-4" aria-hidden="true" />}
+                  />
+                )}
+              </div>
+              </>
+            ) : playbackPoints.length > 1 ? (
+              <Skeleton lines={4} height={20} />
+            ) : (
+              <EmptyState /* no-action: transient empty state — no recent route to replay */
+                icon={<Navigation className="h-8 w-8" aria-hidden="true" />}
+                message={t('mapOverview.noRecentRoute', 'No recent route to replay yet.')}
+              />
+            )}
+          </section>
+          </div>
         </GlassPanel>
       </FadeIn>
+      <Drawer open={detailsOpen} onClose={() => setDetailsOpen(false)} title={t('mapOverview.sourcesTitle', 'Sources and method')}>
+        <div className="space-y-3">
+          <Text as="p" variant="bodySm" color="secondary">
+            {t('mapOverview.brief.description', 'Reported motion and coordinates from the latest position; missing GPS is not a measured zero.')}
+          </Text>
+          <Text as="p" variant="bodySm" color="secondary">{briefScope}</Text>
+          <Text as="p" variant="bodySm" color="secondary">
+            {t('mapOverview.observationFreshness', 'Stored observation time. Polling every 15 s checks for positions, not whether this observation is current.')}
+          </Text>
+          <Text as="p" variant="bodySm" color="secondary">{sourceLine}</Text>
+        </div>
+      </Drawer>
 
-      {/* ---- Quick links ---- */}
+      {/* 3 — Detail band: full-width recent location history table. */}
       <FadeIn delay={0.15}>
-        <GlassPanel className="flex flex-wrap gap-3 p-4">
-          <span className="w-full text-xs font-medium text-[var(--text-muted)]">
-            {t('mapOverview.quickLinks', 'Quick Links')}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            icon={<Route className="h-4 w-4" />}
-            onClick={() => {
-              window.location.hash = '#/maps/navigation-route';
-            }}
-          >
-            {t('mapOverview.navRoute', 'Navigation Route')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            icon={<Fence className="h-4 w-4" />}
-            onClick={() => {
-              window.location.hash = '#/maps/geofences';
-            }}
-          >
-            {t('mapOverview.geofences', 'Geofences')}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            icon={<LocateFixed className="h-4 w-4" />}
-            onClick={() => {
-              window.location.hash = '#/maps/locations';
-            }}
-          >
-            {t('mapOverview.locations', 'Locations')}
-          </Button>
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ---- Recent location history table ---- */}
-      <FadeIn delay={0.2}>
-        <GlassPanel className="p-5">
-          <span className="mb-4 block text-sm font-semibold text-[var(--text-primary)]">
-            {t('mapOverview.recentHistory', 'Recent Location History')}
-          </span>
-
+        <LayoutCard title={t('mapOverview.recentHistory', 'Recent location history')}>
           {historyLoading ? (
-            <Skeleton lines={6} height={16} className="mt-2" />
-          ) : history && history.length > 0 ? (
+            <>
+              <DataSourceNotice sources={[{ id: 'position-history', label: t('mapOverview.recentHistory', 'Recent location history'), query: historyQuery, enabled: selectedId !== '' }]} />
+              <Skeleton lines={6} height={16} className="mt-2" />
+            </>
+          ) : historyError ? (
+            <QueryError error={historyError} onRetry={() => historyQuery.refetch()} />
+          ) : historyRows.length > 0 ? (
             <DataTable<PositionRecord>
               tableId="maps:overview-history"
+              variant="embedded"
               columns={historyColumns}
-              data={history}
+              mobileColumns={['time', 'latitude', 'longitude', 'speed', 'heading']}
+              mobilePresentation={historyMobilePresentation}
+              data={historyRows}
               keyExtractor={(r) => r.id}
-              emptyMessage={t(
-                'mapOverview.noHistory',
-                'No location history found.',
-              )}
+              emptyMessage={t('mapOverview.noHistory', 'No location history found.')}
               compact
               pagination
             />
           ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Clock className="h-8 w-8" />}
-              message={t(
-                'mapOverview.noHistory',
-                'No location history found.',
+            // no-action: location history appears automatically after valid GPS reports.
+            <EmptyState
+              icon={<Clock className="h-8 w-8" aria-hidden="true" />}
+              message={t('mapOverview.noHistory', 'No location history found.')}
+              description={t(
+                'mapOverview.noHistoryDescription',
+                'Location history appears after the selected vehicle reports valid GPS positions.',
               )}
             />
           )}
-        </GlassPanel>
+        </LayoutCard>
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

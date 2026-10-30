@@ -1,0 +1,196 @@
+{
+  "onboarding": {
+    "pageTitle": "Welcome to TeslaSync",
+    "welcome": "Welcome to TeslaSync",
+    "subtitle": "Three quick steps before your dashboard is ready.",
+    "workspaceProfile": {
+      "title": "Tailor your workspace",
+      "description": "Choose the perspective that best matches your work. TeslaSync will prioritize navigation and discovery without hiding features or changing permissions.",
+      "label": "Primary use"
+    },
+    "intro": {
+      "title": "Setup checklist",
+      "desc": "TeslaSync runs entirely on your hardware. No data leaves your install, and you can revisit this page from Settings any time."
+    },
+    "tesla": {
+      "title": "Connect your Tesla account",
+      "desc": "TeslaSync needs Fleet API access to read vehicle data. Sign in with your Tesla account to authorize the connection.",
+      "cta": "Connect Tesla account"
+    },
+    "vehicle": {
+      "title": "Wait for vehicles to appear",
+      "desc": "Vehicles linked to your Tesla account will sync automatically. This usually takes less than a minute after connecting.",
+      "cta": "Refresh",
+      "checking": "Checking…"
+    },
+    "telemetry": {
+      "title": "Wait for telemetry data",
+      "desc": "Once your vehicle uploads its first signal batch (usually within 5 minutes of driving), live data will appear across the app. See the Fleet Telemetry setup guide if it does not arrive.",
+      "docs": "Setup guide"
+    },
+    "ready": "You are all set — your dashboard is ready.",
+    "polling": "This page refreshes automatically every 30 seconds.",
+    "checkAgain": "Check again",
+    "continue": "Continue to dashboard",
+    "skip": "Skip for now",
+    "skipHint": "Explore the app — you can finish setup later from this page.",
+    "footer": {
+      "help": "Need help? See the",
+      "account": "Tesla account page",
+      "or": " or the ",
+      "docs": "documentation"
+    },
+    "syncTitle": "Sync your vehicles",
+    "title": "Welcome to TeslaSync",
+    "syncDesc": "Your Tesla account is connected. Sync your vehicles to start tracking.",
+    "desc": "The next-generation Tesla fleet intelligence platform. Connect your Tesla account to start real-time monitoring, analytics, and vehicle control.",
+    "sync": "Sync vehicles",
+    "connect": "Connect Tesla account",
+    "tracking": "Real-time Tracking",
+    "drives": "Drive history",
+    "charging": "Charge analytics",
+    "control": "Vehicle control",
+    "status": {
+      "sectionLabel": "Setup status",
+      "tesla": {
+        "label": "Tesla account",
+        "connected": "Connected",
+        "pending": "Not connected",
+        "hintDone": "Fleet API access authorized",
+        "hint": "Sign in to authorize access"
+      },
+      "vehicles": {
+        "label": "Vehicles synced",
+        "hintDone": "Synced from the Fleet API",
+        "hint": "Waiting for the first sync"
+      },
+      "telemetry": {
+        "label": "Telemetry",
+        "flowing": "Flowing",
+        "waiting": "Waiting",
+        "hintDone": "Live signals arriving",
+        "hint": "No signals received yet",
+        "stale": "Interrupted",
+        "hintStale": "Stored history remains available"
+      },
+      "loading": "Loading status…"
+    },
+    "progress": {
+      "label": "Setup progress",
+      "value": "{{done}}/{{total}}",
+      "hint": "Steps complete",
+      "allDone": "All steps complete",
+      "stepOf": "Step {{current}} of {{total}}"
+    },
+    "resources": {
+      "title": "Resources & help",
+      "privacy": "TeslaSync runs entirely on your hardware. No data ever leaves your install.",
+      "account": {
+        "title": "Tesla account",
+        "desc": "Connect or manage your Fleet API access."
+      },
+      "guide": {
+        "title": "Fleet Telemetry setup guide",
+        "desc": "Configure streaming so live data starts arriving."
+      },
+      "docs": {
+        "title": "Documentation",
+        "desc": "Guides, reference, and troubleshooting."
+      },
+      "newTab": "(opens in a new tab)"
+    },
+    "unlock": {
+      "title": "What you'll unlock",
+      "tracking": "Follow location, speed, and state live on the map.",
+      "drives": "Every trip logged with route, efficiency, and stats.",
+      "charging": "Track sessions, costs, and battery health over time.",
+      "control": "Climate, charging, and locks — all from one place."
+    },
+    "subtitleComplete": "Your setup stays complete even when a live service is temporarily unavailable.",
+    "brief": {
+      "missing": "Setup status has not been received; no completed-step or vehicle count is known.",
+      "eyebrow": "First-run setup",
+      "description": "Account authorization, synced vehicles, and telemetry readiness from the existing setup check.",
+      "unavailable": "Setup status unavailable",
+      "retained": "Retained setup status",
+      "notReceived": "Setup status not yet received",
+      "scope": "This installation · 3 setup anchors",
+      "lastTelemetry": "Last telemetry: {{time}}",
+      "noTelemetryTime": "Last telemetry time not supplied",
+      "provenance": "Existing onboarding status response; completed setup remains complete during a live-service outage. Telemetry health is not a status-fetch timestamp."
+    },
+    "stepper": {
+      "status": {
+        "current": "In progress",
+        "done": "Completed",
+        "pending": "Not started"
+      },
+      "empty": "No setup steps to show right now.",
+      "label": "Onboarding steps"
+    },
+    "next": "Next",
+    "stepAccount": "Connect Tesla account",
+    "runtimeHealth": {
+      "systemStatus": "View system status",
+      "telemetryLastSeen": "Fleet Telemetry is stale. The last signal arrived {{time}}.",
+      "telemetryStale": "Fleet Telemetry is stale and live values may be out of date.",
+      "title": "Setup is complete, but a live service needs attention",
+      "access": "You can keep using TeslaSync and viewing stored history while live services recover.",
+      "teslaAuth": "Your Tesla account authorization is unavailable and may need to be renewed.",
+      "reconnect": "Reconnect Tesla account",
+      "alerts": "Configure health alerts"
+    },
+    "close": "Close and skip introduction",
+    "getStarted": "Get Started",
+    "trackingHelp": "See current vehicle state and data freshness.",
+    "drivesHelp": "Review routes, efficiency, and driving patterns.",
+    "chargingHelp": "Understand charging cost and battery health.",
+    "controlHelp": "Manage alerts, automations, and vehicle actions.",
+    "stepAccountHelp": "Authorize TeslaSync through the account settings.",
+    "stepVehicles": "Sync vehicle inventory",
+    "stepVehiclesHelp": "Import the vehicles available to your account.",
+    "stepWorkspace": "Activate your workspace",
+    "stepWorkspaceHelp": "Live dashboards populate as telemetry arrives.",
+    "accountConnected": "Account connected",
+    "setupRequired": "Workspace setup",
+    "explore": "Explore capabilities",
+    "privateTitle": "Private by design",
+    "privateHelp": "Your fleet data stays in the infrastructure you control.",
+    "tasks": {
+      "optOut": "Stop showing setup tips",
+      "dismiss": "Dismiss this tip",
+      "linkVehicle": {
+        "title": "Link a vehicle to start collecting data",
+        "body": "Nothing is recorded until at least one vehicle is linked to your Tesla account."
+      },
+      "liveTelemetry": {
+        "title": "Turn on live telemetry for second-by-second signals",
+        "body": "Without streaming telemetry this page can only show polled snapshots, which arrive minutes apart."
+      },
+      "chargingCost": {
+        "title": "Set an electricity price to see charging costs",
+        "body": "Charging sessions are recorded without a price until a tariff is configured, so cost columns stay empty."
+      },
+      "automation": {
+        "title": "Create your first automation",
+        "body": "Automations react to vehicle state — for example, notify when charging stops below a target."
+      },
+      "notificationChannel": {
+        "title": "Add a notification channel so alerts can reach you",
+        "body": "Automations and alerts evaluate normally, but nothing is delivered until a channel exists."
+      }
+    },
+    "welcome.title": "Welcome to TeslaSync",
+    "connect.title": "Connect Your Tesla",
+    "configure": {
+      "title": "Configure Settings",
+      "desc": "Customize your polling interval, distance units, energy cost per kWh, notification preferences, and MQTT integration to match your setup."
+    },
+    "done": {
+      "title": "You're All Set!",
+      "desc": "Your dashboard is ready. Explore drives, charging sessions, efficiency analytics, and more. You can always revisit settings to fine-tune your experience."
+    },
+    "welcome.desc": "Your all-in-one Tesla fleet management dashboard. Track drives, monitor battery health, analyze energy usage, and control your vehicles — all in one place.",
+    "connect.desc": "Head to Settings and link your Tesla account via OAuth. TeslaSync will securely poll your vehicle data and keep everything in sync automatically."
+  }
+}

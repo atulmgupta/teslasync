@@ -26,7 +26,6 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertCircle,
-  ArrowUpDown,
   Bell,
   Database,
   GitCompare,
@@ -37,15 +36,17 @@ import {
   RefreshCw,
 } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel, Badge, Button, Select, HelpTooltip, CopyButton, TabNav, Accordion } from '@/components/ui';
-import { RangePicker, VehicleSelect } from '@/components/forms';
-import { StatCard, BulkActionsToolbar, SavedViewMenu } from '@/components/data-display';
-import type { BulkAction } from '@/components/data-display/BulkActionsToolbar';
-import { EmptyState, AlertBanner, Skeleton } from '@/components/feedback';
+import { PageLayout, SourceContent } from '@/components/layout';
+import { GlassPanel, Badge, Button, Select, HelpTooltip, CopyButton, TabNav, Accordion, Label, Caption, GlossaryTerm } from '@/components/ui';
+
+import { OperationalBrief, BulkActionsToolbar, SavedViewMenu, type BulkAction } from '@/components/data-display';
+import { EmptyState, EmptyStateGuidanceDetails, AlertBanner, Skeleton, StaleRefreshWarning } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { cn } from '@/lib/cn';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useDataState } from '@/hooks/useDataState';
+import { useProductPreferences } from '@/hooks/useProductPreferences';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useUrlArray, useUrlBoolean, useUrlNumber, useUrlString } from '@/hooks/useUrlState';
 import { useRangeState } from '@/hooks/useRangeState';
@@ -54,7 +55,7 @@ import { useSignals, useSignalDiffServer, type SignalDiffRow } from '@/api/hooks
 import { usePinned, useTogglePin } from '@/api/hooks/usePinned';
 import { request } from '@/api/client';
 import { getErrorMessage } from '@/lib/errorMessage';
-import { fmtInt } from '@/lib/numberFormat';
+
 import { downloadCSV, objectsToCSV } from '@/lib/csvExport';
 import type { SignalHistoryResp } from '@/api/types';
 import { adaptSignalHistoryResp, type SignalLogEntry } from '@/components/SignalQueryControls';
@@ -73,6 +74,9 @@ import {
 } from '../components/SignalCompareControls';
 import { useLiveSignalStream, type SignalStat } from '../hooks/useLiveSignalStream';
 import { pLimit } from '@/lib/pLimit';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
+import { signalsWorkspaceSummary, signalsDiffSummary } from '../components/statstrip-signals-mqtt/signalsSummary';
 
 // Bound the parallel signal-history fetches so a "select all 80 signals"
 // click can't fire 80 simultaneous requests at the backend. 6 keeps the
@@ -95,9 +99,11 @@ const PER_PAGE_OPTIONS = [
 type CombinedHistoryRow = SignalLogEntry;
 
 export default function SignalsWorkspacePage() {
+  const { locale } = useNumberFormatting();
   const { t } = useTranslation();
   const navigate = useNavigate();
   usePageTitle(t('signalsWorkspace.title', 'Signals'));
+  const { preferences } = useProductPreferences();
 
   // ── Vehicle context ───────────────────────────────────────────
   const { vehicleId: storeVehicleId } = useSelectedVehicle();
@@ -108,7 +114,9 @@ export default function SignalsWorkspacePage() {
 
   // ── Selection state (URL-synced) ─────────────────────────────
   const [selectedSignals, setSelectedSignals] = useUrlArray('signals');
-  const { data: availableSignals, error: signalsError } = useSignals(vehicleId);
+  const signalsQuery = useSignals(vehicleId);
+  const { data: availableSignals } = signalsQuery;
+  const catalogState = useDataState(signalsQuery);
 
   // ── Catalog tree state (URL-synced) ──────────────────────────
   const [catalogSearch, setCatalogSearch] = useUrlString('catq', '');
@@ -126,12 +134,9 @@ export default function SignalsWorkspacePage() {
   );
 
   // ── Time range ───────────────────────────────────────────────
-  const { start, end, setRange } = useRangeState({
-    persistKey: 'signals-workspace.range',
-    defaultPresetId: 'today',
-  });
-  const fromIso = useMemo(() => (start ? new Date(`${start}T00:00:00`).toISOString() : ''), [start]);
-  const toIso   = useMemo(() => (end   ? new Date(`${end}T23:59:59.999`).toISOString() : ''), [end]);
+  const { start, end, startInstant, endInstantExclusive } = useRangeState({ defaultPresetId: preferences.defaultAnalysisRange });
+  const fromIso = startInstant;
+  const toIso = endInstantExclusive;
 
   // ── Pagination ───────────────────────────────────────────────
   const [page, setPage]       = useUrlNumber('page', 1);
@@ -183,13 +188,15 @@ export default function SignalsWorkspacePage() {
     () => (availableSignals && availableSignals.length > 0 ? availableSignals.join(',') : ''),
     [availableSignals],
   );
-  const { data: diffResp, isLoading: diffLoading, error: diffError } = useSignalDiffServer(
+  const diffQuery = useSignalDiffServer(
     vehicleId,
     atAIso,
     atBIso,
     signalsCsv,
     { enabled: isCompare && vehicleId > 0 && Boolean(atAIso) && Boolean(atBIso) },
   );
+  const { data: diffResp, isLoading: diffLoading } = diffQuery;
+  const diffState = useDataState(diffQuery, { provenance: 'historical' });
   const diffAllRows: SignalDiffRow[] = diffResp?.data ?? [];
   const diffFilteredRows = useMemo(() => {
     let rows = diffAllRows;
@@ -214,7 +221,7 @@ export default function SignalsWorkspacePage() {
     setExploreKey(Date.now());
   }, [canExplore, setPage]);
 
-  const { data: historicalRows, isLoading: historicalLoading, isFetching: historicalFetching, error: historicalError } = useQuery<CombinedHistoryRow[]>({
+  const historicalQuery = useQuery<CombinedHistoryRow[]>({
     queryKey: ['signals-workspace-history', vehicleId, exploreKey],
     queryFn: async () => {
       // Bound parallel signal fetches: a "select all" with 80 signals
@@ -236,6 +243,8 @@ export default function SignalsWorkspacePage() {
     },
     enabled: !isLive && !isCompare && exploreKey !== null,
   });
+  const { data: historicalRows, isLoading: historicalLoading, isFetching: historicalFetching } = historicalQuery;
+  const historicalState = useDataState(historicalQuery, { provenance: 'historical' });
 
   // ── Live SSE — chart + tail share one subscription ───────────
   const live = useLiveSignalStream({
@@ -356,24 +365,40 @@ export default function SignalsWorkspacePage() {
     return `${window.location.origin}${window.location.pathname}?${currentQuery}`;
   }, [currentQuery]);
 
-  const anyError = signalsError ?? historicalError ?? diffError;
+  const anyError = catalogState.fatalError
+    ?? (isCompare ? diffState.fatalError : !isLive && exploreKey !== null ? historicalState.fatalError : null);
   const hasHistorical = exploreKey !== null;
+  const workspaceSummary = signalsWorkspaceSummary({
+    selected: selectedSignals.length, pinned: pinnedSignals.size, isLive, isCompare,
+    rate: live.tailRate, connected: live.connected, locale,
+  }, t);
+  const diffUnavailable = !diffResp || diffState.fatalError != null;
+  const diffSummary = signalsDiffSummary({
+    changed: diffUnavailable ? null : diffAllRows.length,
+    visible: diffUnavailable ? null : diffFilteredRows.length,
+    pinned: pinnedSignals.size, atA: atAIso, atB: atBIso,
+  }, t);
+  const workspaceBriefMetrics = useOperationalMetrics(workspaceSummary.metrics);
+  const diffBriefMetrics = useOperationalMetrics(diffSummary.metrics);
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('signalsWorkspace.title', 'Signals')}
       subtitle={t(
         'signalsWorkspace.subtitle',
         'Browse the live catalog, inspect history, monitor live, or compare snapshots — all in one place.',
       )}
-      actions={
+      metadataActions={
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <VehicleSelect />
           {isLive ? (
-            <Badge variant={live.connected ? 'success' : 'danger'} dot>
+            <Badge variant={live.connected ? 'success' : 'neutral'} dot>
               {live.connected ? t('liveMonitor.connected', 'Connected') : t('liveMonitor.disconnected', 'Disconnected')}
             </Badge>
           ) : null}
+        </div>
+      }
+      overflowActions={
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <SavedViewMenu route="/signals" currentQuery={currentQuery} onApply={apply} />
           {permalinkUrl ? (
             <CopyButton text={permalinkUrl} label={t('signalsWorkspace.share', 'Share')} size="sm" />
@@ -386,6 +411,10 @@ export default function SignalsWorkspacePage() {
           {t('error.loadFailed', 'Failed to load data')}: {getErrorMessage(anyError)}
         </AlertBanner>
       ) : null}
+      <StaleRefreshWarning state={catalogState} label={t('dataSources.labels.signalCatalog', 'Signal catalog')} />
+      {!isLive && !isCompare && hasHistorical && (
+        <StaleRefreshWarning state={historicalState} label={t('signalsWorkspace.historyTitle', 'Signal history')} />
+      )}
 
       {vehicleId === 0 ? (
         // no-action: vehicle picker is in the page header; no inline CTA needed.
@@ -396,30 +425,34 @@ export default function SignalsWorkspacePage() {
         />
       ) : null}
 
-      {/* ── Headline strip ─────────────────────────────────────── */}
+      {/* HELP-03. Signal freshness is routinely misread as a health alarm: a
+          sleeping vehicle produces stale signals by design and waking it costs
+          range, so "stale" needs a definition next to the data it labels. */}
+      <p
+        className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]"
+        data-testid="signals-glossary-strip"
+      >
+        <span>{t('signalsWorkspace.glossary.lead', 'Terms on this page:')}</span>
+        <GlossaryTerm term="signal_freshness" />
+        <GlossaryTerm term="soc" />
+      </p>
+
+      {/* ── KPI headline strip ─────────────────────────────────── */}
       <FadeIn>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 sm:gap-4">
-          <StatCard
-            label={t('signalsWorkspace.selected', 'Selected')}
-            value={fmtInt(selectedSignals.length)}
-            icon={<ArrowUpDown className="h-4 w-4" />}
+        <section aria-label={t('signalsWorkspace.kpis', 'Workspace summary')}>
+          <OperationalBrief
+            compact
+            testId="signals-workspace-summary"
+            eyebrow={t('signalsWorkspace.title', 'Signals')}
+            title={t('signalsWorkspace.summary.title', 'Selection and stream context')}
+            description={workspaceSummary.period.kind === 'snapshot' ? workspaceSummary.period.provenance : workspaceSummary.period.label}
+            metrics={workspaceBriefMetrics}
+            scope={workspaceSummary.period.label}
+            statusLabel={isCompare ? t('signalsWorkspace.compare', 'Compare')
+              : isLive ? t('signalsWorkspace.live', 'Live') : t('signalsWorkspace.historical', 'Historical')}
+            freshness={isLive ? live.connected ? t('liveMonitor.connected', 'Connected') : t('liveMonitor.disconnected', 'Disconnected') : undefined}
           />
-          <StatCard
-            label={t('signalsWorkspace.mode', 'Mode')}
-            value={isCompare ? t('signalsWorkspace.compare', 'Compare') : isLive ? t('signalsWorkspace.live', 'Live') : t('signalsWorkspace.historical', 'Historical')}
-            icon={isCompare ? <GitCompare className="h-4 w-4" /> : isLive ? <Radio className="h-4 w-4" /> : <Database className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('signalsWorkspace.liveRate', 'Live rate')}
-            value={isLive ? `${fmtInt(live.tailRate)} /s` : '—'}
-            icon={<Radio className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('signalsWorkspace.pinned', 'Pinned signals')}
-            value={fmtInt(pinnedSignals.size)}
-            icon={<Pin className="h-4 w-4" />}
-          />
-        </div>
+        </section>
       </FadeIn>
 
       {/* ── Master / detail layout ─────────────────────────────── */}
@@ -453,30 +486,14 @@ export default function SignalsWorkspacePage() {
           />
         </Accordion>
 
-        {/* Workspace toolbar — Time range / Per page / Run / Live / Compare.
+        {/* Workspace toolbar — Per page / Run / Live / Compare.
             Signal selection lives entirely in the "Add signals" Accordion above. */}
         <GlassPanel className="p-4 sm:p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
               <div className="flex flex-wrap items-end gap-2">
-                {!isCompare ? (
-                  <label className="space-y-1">
-                    <span className="block text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                      {t('Time Range')}
-                    </span>
-                    <RangePicker
-                      value={{ start, end }}
-                      onChange={setRange}
-                      presetIds={['today', 'yesterday', '7d', '30d', '90d', 'all']}
-                      align="start"
-                      triggerTestId="signals-workspace-range"
-                    />
-                  </label>
-                ) : null}
-              </div>
-              <div className="flex flex-wrap items-end gap-2">
                 {!isLive && !isCompare ? (
                   <Select
-                    label={t('Per Page')}
+                    label={t('signalsWorkspace.perPage', 'Per page')}
                     value={String(perPage)}
                     onChange={(e) => { setPerPage(Number(e.target.value)); setPage(1); }}
                     options={PER_PAGE_OPTIONS}
@@ -495,29 +512,26 @@ export default function SignalsWorkspacePage() {
                   </Button>
                 ) : null}
                 <Button
-                  variant={isLive ? 'danger' : 'outline'}
+                  variant={isLive ? 'secondary' : 'outline'}
                   icon={<Radio className="h-4 w-4" />}
                   onClick={toggleLive}
+                  aria-pressed={isLive}
                   disabled={selectedSignals.length === 0 && !isLive}
                 >
-                  {isLive ? (
-                    <span className="flex items-center gap-1.5">
-                      <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
-                      {t('signalsWorkspace.stopLive', 'Stop live')}
-                    </span>
-                  ) : t('signalsWorkspace.live', 'Live')}
+                  {isLive ? t('signalsWorkspace.stopLive', 'Stop live') : t('signalsWorkspace.live', 'Live')}
                 </Button>
                 <Button
                   variant={isCompare ? 'primary' : 'outline'}
                   icon={<GitCompare className="h-4 w-4" />}
                   onClick={toggleCompare}
+                  aria-pressed={isCompare}
                 >
                   {isCompare ? t('signalsWorkspace.exitCompare', 'Exit compare') : t('signalsWorkspace.compare', 'Compare')}
                 </Button>
                 <HelpTooltip
                   i18nKey="help.signal.live"
                   defaultValue="Live mode streams real-time signal values via SSE. Maintains a rolling 5-minute window throttled to 2 Hz updates. Compare mode swaps in two-snapshot diff."
-                  ariaLabel={t('help.signal.live.aria', { defaultValue: 'More info about live and compare modes' })}
+                  ariaLabel={t('signalsWorkspace.liveCompareHelpAria', { defaultValue: 'More info about live and compare modes' })}
                   placement="left"
                 />
               </div>
@@ -539,21 +553,26 @@ export default function SignalsWorkspacePage() {
               />
 
               <FadeIn delay={0.05}>
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <StatCard label={t('signalDiff.totalChanged', 'Changed signals')} value={diffLoading ? '—' : String(diffAllRows.length)} />
-                  <StatCard label={t('signalDiff.visible', 'Visible after filter')} value={diffLoading ? '—' : String(diffFilteredRows.length)} />
-                  <StatCard label={t('signalDiff.pinnedCount', 'Pinned')} value={String(pinnedSignals.size)} />
-                  <StatCard
-                    label={t('signalDiff.windowSpan', 'Window span')}
-                    value={atAIso && atBIso
-                      ? `${Math.abs(new Date(atBIso).getTime() - new Date(atAIso).getTime()) / 1000} s`
-                      : '—'}
-                  />
-                </div>
+                <OperationalBrief
+                  compact
+                  testId="signals-diff-summary"
+                  eyebrow={t('signalsWorkspace.compare', 'Compare')}
+                  title={t('signalDiff.tableTitle', 'Signal differences')}
+                  description={diffSummary.period.kind === 'unknown' ? diffSummary.period.reason ?? diffSummary.period.label : diffSummary.period.label}
+                  metrics={diffBriefMetrics}
+                  scope={diffSummary.period.label}
+                  statusLabel={diffLoading && !diffResp ? t('common.loading', "Loading...")
+                    : diffState.fatalError ? t('error.loadFailed', 'Failed to load data')
+                      : diffState.refreshError || diffState.isRefreshBlocked ? t('developerReference.stats.state.retained', 'Showing retained measurements')
+                        : diffResp ? t('signalsWorkspace.summary.diffAvailable', 'Snapshot comparison available')
+                          : t('signalsWorkspace.summary.diffUnavailable', 'Snapshot comparison unavailable')}
+                  statusTone={diffState.fatalError ? 'danger' : diffState.refreshError || diffState.isRefreshBlocked ? 'warning' : 'neutral'}
+                />
               </FadeIn>
 
               <BulkActionsToolbar
                 selectedIds={diffBulkSelection}
+                selectionScope="selected"
                 total={diffFilteredRows.length}
                 onClear={() => setDiffBulkSelection([])}
                 actions={diffBulkActions}
@@ -561,17 +580,24 @@ export default function SignalsWorkspacePage() {
 
               <FadeIn delay={0.1}>
                 <GlassPanel className="p-4 sm:p-5">
+                  <SourceContent
+                    state={vehicleId === 0 ? 'empty' : diffState.fatalError ? 'error' : diffState.refreshError || diffState.isRefreshBlocked ? 'retained' : 'ready'}
+                    label={t('signalDiff.tableTitle', 'Signal differences')}
+                    error={diffState.fatalError}
+                    errorMessage={t('error.loadFailed', 'Failed to load data')}
+                    emptyMessage={t('signalsWorkspace.noVehicleDesc', 'Pick a vehicle from the picker above to see its signals.')}
+                    errorRecovery={{ onRetry: diffState.retry ?? undefined }}
+                  >
                   {diffLoading && !diffResp ? (
                     <div className="space-y-2">
                       {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} height={36} />)}
                     </div>
                   ) : diffAllRows.length === 0 && !diffFilterActive && atAIso && atBIso ? (
-                    <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
-                      <GitCompare className="h-10 w-10 text-[var(--text-muted)] opacity-30" />
-                      <p className="text-sm text-[var(--text-muted)]">
-                        {t('signalDiff.noChanges', 'No signals changed between the two snapshots')}
-                      </p>
-                    </div>
+                    // no-action: gated on !diffFilterActive — filters are confirmed off here, so this is genuinely zero diffs between the two snapshots, not a filtered-away result.
+                    <EmptyState
+                      icon={<GitCompare className="h-8 w-8" aria-hidden="true" />}
+                      message={t('signalDiff.noChanges', 'No signals changed between the two snapshots')}
+                    />
                   ) : (
                     <SignalDiffTable
                       rows={diffFilteredRows}
@@ -583,11 +609,12 @@ export default function SignalsWorkspacePage() {
                       pinnedSignals={pinnedSignals}
                     />
                   )}
+                  </SourceContent>
                   {pinnedSignals.size > 0 ? (
                     <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3">
-                      <span className="text-xs text-[var(--text-muted)]">
+                      <Caption>
                         {t('signalDiff.pinnedLabel', 'Pinned:')}
-                      </span>
+                      </Caption>
                       {Array.from(pinnedSignals).sort().map((s) => (
                         <Badge key={s} variant="neutral">{s}</Badge>
                       ))}
@@ -598,25 +625,26 @@ export default function SignalsWorkspacePage() {
             </>
           ) : null}
 
-          {/* LIVE / HISTORICAL — chart + stats + tail or history */}
+          {/* LIVE / HISTORICAL — chart hero + stats rail, detail band below */}
           {!isCompare ? (
             <>
-              {(hasHistorical || isLive) && selectedSignals.length > 0 ? (
-                <SignalStatsPanel
-                  stats={activeStats}
-                  selectedSignals={selectedSignals}
-                  loading={historicalLoading && !isLive}
-                />
-              ) : null}
-
               {hasHistorical || isLive ? (
-                <>
-                  {selectedSignals.length >= 2 ? (
-                    <div className="flex items-center justify-end">
-                      <div className="inline-flex items-center gap-2">
-                        <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                          {t('signalsWorkspace.chartMode', 'Chart layout')}
-                        </span>
+                <section
+                  aria-label={t('signalsWorkspace.explorer', 'Signal explorer')}
+                  className="grid grid-cols-1 gap-4 xl:grid-cols-3 3xl:grid-cols-4"
+                >
+                  {/* Hero chart — spans most of the width on wide screens */}
+                  <div
+                    className={cn(
+                      'min-w-0 max-w-full space-y-3',
+                      selectedSignals.length > 0
+                        ? 'xl:col-span-2 3xl:col-span-3'
+                        : 'xl:col-span-3 3xl:col-span-4',
+                    )}
+                  >
+                    {selectedSignals.length >= 2 ? (
+                      <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+                        <Label>{t('signalsWorkspace.chartMode', 'Chart layout')}</Label>
                         <TabNav
                           tabs={[
                             { key: 'auto', label: t('signalsWorkspace.chartAuto', 'Auto') },
@@ -627,21 +655,37 @@ export default function SignalsWorkspacePage() {
                           onChange={(k) => setChartMode(k as SignalChartMode)}
                         />
                       </div>
+                    ) : null}
+                    <SignalChartPanel
+                      selectedSignals={selectedSignals}
+                      data={activeChart}
+                      stats={activeStats}
+                      isLive={isLive}
+                      loading={historicalLoading && !isLive}
+                      error={!isLive ? historicalState.fatalError : null}
+                      onRetry={historicalState.retry ?? undefined}
+                      pointsLoaded={historicalRows?.length}
+                      liveEventCount={live.chartPointCount}
+                      chartMode={chartMode}
+                    />
+                  </div>
+
+                  {/* Stats rail — sits beside the chart on wide screens */}
+                  {selectedSignals.length > 0 ? (
+                    <div className="min-w-0 xl:col-span-1">
+                      <SignalStatsPanel
+                        stats={activeStats}
+                        selectedSignals={selectedSignals}
+                        loading={historicalLoading && !isLive}
+                        error={!isLive ? historicalState.fatalError : null}
+                        onRetry={historicalState.retry ?? undefined}
+                      />
                     </div>
                   ) : null}
-                  <SignalChartPanel
-                    selectedSignals={selectedSignals}
-                    data={activeChart}
-                    stats={activeStats}
-                    isLive={isLive}
-                    loading={historicalLoading && !isLive}
-                    pointsLoaded={historicalRows?.length}
-                    liveEventCount={live.chartPointCount}
-                    chartMode={chartMode}
-                  />
-                </>
+                </section>
               ) : null}
 
+              {/* Detail band — full-width live tail / history table / prompt */}
               {isLive ? (
                 <LiveSignalTail
                   entries={live.tailEntries}
@@ -650,7 +694,7 @@ export default function SignalsWorkspacePage() {
                   onPauseToggle={() => live.setTailPaused((p) => !p)}
                   onClear={live.clearTail}
                   bufferMax={LIVE_TAIL_MAX}
-                  title={t('liveMonitor.title', 'Live tail')}
+                  title={t('liveMonitor.title', "Live monitor")}
                   maxHeight="55vh"
                 />
               ) : hasHistorical ? (
@@ -662,6 +706,8 @@ export default function SignalsWorkspacePage() {
                   totalRows={totalTableRows}
                   onPageChange={setPage}
                   loading={historicalLoading}
+                  error={historicalState.fatalError}
+                  onRetry={historicalState.retry ?? undefined}
                   title={t('signalsWorkspace.historyTitle', 'Signal history')}
                 />
               ) : (
@@ -669,12 +715,20 @@ export default function SignalsWorkspacePage() {
                   <GlassPanel className="p-4 sm:p-5">
                     {/* no-action: signal-catalog picker, range, and Run/Live controls are in the panel above this state. */}
                     <EmptyState
-                      icon={<Database className="h-8 w-8" />}
+                      icon={<Database className="h-8 w-8" aria-hidden="true" />}
                       title={t('signalsWorkspace.emptyTitle', 'Pick signals and run a query')}
                       message={t(
                         'signalsWorkspace.emptyDesc',
-                        'Pick signals from the catalog, choose a time range, then click Run for historical data — or toggle Live to stream in real time.',
+                        'Pick signals from the catalog, choose a time range, then click run for historical data — or toggle live to stream in real time.',
                       )}
+                    />
+                    {/* HELP-02 — a sleeping vehicle is the single most common
+                        reason live signals are absent, and it is benign.
+                        Saying so stops users waking the car (which costs
+                        range) to chase a non-problem. */}
+                    <EmptyStateGuidanceDetails
+                      guidanceId="signals.live"
+                      className="mx-auto"
                     />
                   </GlassPanel>
                 </FadeIn>
@@ -683,11 +737,11 @@ export default function SignalsWorkspacePage() {
           ) : null}
 
           {/* Helper footer for catalog refresh tip */}
-          <div className="text-[10px] text-[var(--text-muted)] text-right">
-            <RefreshCw className="inline h-3 w-3 mr-1" />
-            {t('signalGap.refreshInterval', 'Catalog refreshes every 5s')}
+          <div className="flex items-center justify-end gap-1">
+            <RefreshCw className="h-3 w-3 text-[var(--text-muted)]" aria-hidden="true" />
+            <Caption>{t('signalGap.refreshInterval', "Refreshes every 5s")}</Caption>
           </div>
       </div>
-    </PageContainer>
+    </PageLayout>
   );
 }

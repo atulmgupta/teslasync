@@ -18,8 +18,8 @@ We deliberately do not use a "rebuild everything on every change" workflow becau
 
 ## Requirements
 
-- **Go 1.25.0** — match the `toolchain` in `go.mod`. Older Go works for some changes but the build pipeline expects 1.25.
-- **Node 20+** — the frontend and docs both expect a modern Node.
+- **Go 1.27.1+** — match the minimum in `go.mod`; this includes required standard-library security fixes.
+- **Node 26+** — matches the frontend engine requirement, CI, and container builds. Vitest workers use jsdom's browser storage rather than Node's process-wide Web Storage.
 - **Docker + Compose v2** — for the data plane (postgres, redis, mosquitto) and the optional service profiles.
 - **psql** (optional but useful) — for inspecting the database while developing
 - **gh** (optional) — for the GitHub CLI workflow we use for PRs
@@ -177,6 +177,50 @@ The docs config (`docs/.vitepress/config.ts`) controls navigation, sidebar, and 
 | audit-violations skill   | `bash .github/skills/audit-violations/audit.sh` | Inline styles, raw HTML, wrong imports |
 
 The pre-PR baseline is "everything in this table passes". CI runs the same set.
+
+### CI parallel execution
+
+CI scales out across hosted runners rather than oversubscribing one machine:
+
+- Go race tests use eight disjoint package shards, balanced by test-source size.
+  Packages without tests are retained. Each shard has its own TimescaleDB service.
+- Vitest uses eight native shards with two workers per runner. The merge job
+  checks all shard artifacts against full test-file discovery before merging
+  Vitest's coverage maps. Go profiles merge atomic block counts, not percentages.
+- Lint, architecture checks, individual Go binary builds, frontend builds,
+  database replay/rollback, and all five Docker image builds start alongside
+  unit tests. The final CI gate requires generated artifacts, backend, frontend,
+  and Docker to succeed; failed tests or incomplete coverage merges still fail
+  CI without delaying image builds.
+- Browser jobs reuse one hermetic build. Chromium responsive/smoke tests and
+  Windows visual snapshots each use four shards. Accessibility and performance
+  run on separate runners with one worker each; Firefox and WebKit remain independent.
+
+The existing **Backend (lint + test + build)**, **Frontend (lint + test + build)**,
+Chromium quality, and Windows snapshot check names remain aggregate gates. The new
+**CI (generated + backend + frontend + Docker)** gate requires all four outcomes
+to succeed. Failed, cancelled, skipped, or incomplete required shards cannot
+turn those gates green.
+`backend-coverage` and `frontend-coverage` still contain the merged reports; raw
+shard artifacts remain available for diagnosis. The pre-existing telemetry replay
+`continue-on-error` exception is unchanged; this parallelization adds no new waivers
+and does not change coverage thresholds.
+
+To reproduce a frontend shard locally from `web/`:
+
+```bash
+npx vitest run --shard=1/8 --maxWorkers=2 --coverage --coverage.reporter=json --reporter=blob
+```
+
+To reproduce a browser shard using the existing build/preview wrapper:
+
+```bash
+npm run e2e:quality -- --shard=1/4
+```
+
+Changes to shard counts must update the workflow matrix and corresponding count
+together. The report validators deliberately reject missing artifacts rather than
+publishing partial coverage as a complete run.
 
 ## Debugging tips
 

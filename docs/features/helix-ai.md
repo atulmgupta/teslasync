@@ -18,7 +18,7 @@ Helix is a separate layer with its own:
 
 If you never enable a Helix feature, the platform is unchanged from how it worked before AI was added. That is a feature, not an accident.
 
-## The 54 features, grouped
+## The 56 features, grouped
 
 Rather than list them alphabetically, here is what they actually do:
 
@@ -48,7 +48,11 @@ Log summarisation, trace summarisation, feedback queue prioritisation, data-repa
 
 ### The chatbot
 
-A single feature ID — `chatbot-llm` — wires the **Helix** sidebar entry to a chat surface that has access to a curated tool set (fleet lookup, drive lookup, charging lookup, alert lookup, automation lookup, RAG over the docs corpus). The chatbot is the most visible Helix feature but it is also just one of the 54.
+A single feature ID — `chatbot-llm` — wires the **Helix** sidebar entry to a chat surface that has access to a curated tool set (fleet lookup, drive lookup, charging lookup, alert lookup, automation lookup, RAG over the docs corpus). The chatbot is the most visible Helix feature but it is also just one of the 56.
+
+For application-help questions, Helix searches the documentation bundled with the running deployment. After a response, **Inspect retrieved sources** shows the exact source file, chunk number, and a short excerpt returned by retrieval. A source is marked **Cited in answer** only when the answer names that returned file; other matches are marked **Retrieved, not cited**. Publication dates are not available for bundled documents, and a retrieved match is not proof that every claim in the answer is correct. The ordinary Sources links on non-AI chat replies remain navigation links, not RAG citations.
+
+The Helix icon at the right edge of the status bar opens a side chat without leaving the current view. On desktop the page narrows beside the chat; on smaller screens it opens as a drawer. When **Include visible page text** is on, each question includes a bounded snapshot of the current route, page title, and visible main-content text. Form entries, hidden panels, and the rest of the browser are not captured. Switch the toggle off before sending to ask without page context. Page snapshots are supplied only to an enabled `chatbot-llm` request and are not stored as chat messages; the usual AI provider, budget, and redaction controls still apply.
 
 Plus 3 ops-only registry entries (`__usage__`, `__redaction_bypass__`, `ai-provider-health`) that aren't user-toggleable — they exist so the platform itself can call the AI infrastructure without violating the off-by-default contract.
 
@@ -60,7 +64,7 @@ Helix is provider-agnostic. The same feature works against any of these:
 | ----------------------- | --------- | ---------------------------------------------------------- |
 | Ollama                  | Local     | Privacy-first deployments, no per-token cost, latency-bound by hardware |
 | OpenAI                  | Cloud     | Strong general models, broad tool-use support              |
-| Azure OpenAI / Foundry  | Cloud     | Enterprise customers with Azure agreements                 |
+| Microsoft Foundry v1   | Cloud     | Chat Completions or Responses with Azure-hosted deployments |
 | Anthropic               | Cloud     | Long-context narratives, structured prose                  |
 | Mock                    | Dev only  | Tests; never used at runtime                               |
 

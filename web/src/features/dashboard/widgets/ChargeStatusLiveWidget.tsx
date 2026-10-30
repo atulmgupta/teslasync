@@ -1,101 +1,130 @@
-import { useMemo } from 'react';
+import { Zap, BatteryCharging, Plug } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Zap, BatteryCharging, Plug, Timer, Gauge } from 'lucide-react';
-import { Badge } from '@/components/ui';
-import { AnimatedNumber } from '@/components/data-display';
 import { EmptyState } from '@/components/feedback';
-import { useVehicles, useVehicleState } from '@/api/hooks/useVehicles';
-import { useChargingSessionsPaginated } from '@/api/hooks/useCharging';
+import { deriveDataState, knownNumber } from '@/api/dataState';
+import { useChargingTelemetryLatest, useVehicles, useVehicleState } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useDateFormat } from '@/hooks/useDateFormat';
+
 import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid } from './shared';
+import { dashboardTokens } from '../lib/dashboardTokens';
 import type { WidgetProps } from './types';
-import { convertDistanceFromSI, convertEnergyFromSI } from '@/lib/unitConversion';
+import { convertEnergyFromSI, convertPowerFromSI } from '@/lib/unitConversion';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+
+/**
+ * Format an "hours until full charge" value into a compact "Hh Mm" label.
+ *
+ * Exported for unit testing. Two edge cases are handled that the naive inline
+ * version got wrong:
+ *   - Non-finite input (a dropped / garbled `time_to_full_charge` reading)
+ *     resolves to the em-dash placeholder rather than rendering "NaNh NaNm".
+ *   - The minute-rounding rollover: `Math.round((hours - h) * 60)` can yield
+ *     60 for values like 1.999, which must read "2h" — never "1h 60m".
+ */
+export function formatTimeRemaining(hours: number | null): string {
+  if (hours == null || !Number.isFinite(hours) || hours < 0) return '—';
+  let h = Math.floor(hours);
+  let m = Math.round((hours - h) * 60);
+  if (m === 60) {
+    h += 1;
+    m = 0;
+  }
+  if (h === 0) return `${m}m`;
+  if (m === 0) return `${h}h`;
+  return `${h}h ${m}m`;
+}
 
 export default function ChargeStatusLiveWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
-  const { data: stateData, isLoading: stateLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = useVehicleState(id, {
+  const stateQuery = useVehicleState(id, {
     refetchInterval: 5_000, });
-  const { data: sessions, isLoading: sessionsLoading } = useChargingSessionsPaginated(
-    id > 0 ? id : null, { limit: 1 }, );
+  const { data: stateData, isLoading: stateLoading, isFetching, isStale, isError, error, dataUpdatedAt, refetch } = stateQuery;
+  const telemetryQuery = useChargingTelemetryLatest(id, 5_000);
+  const { data: telemetry, isLoading: telemetryLoading, isFetching: telemetryFetching, isStale: telemetryStale, isError: telemetryError } = telemetryQuery;
 
   const { unitPrefs } = useUnits();
-  const toDistanceDisplay = (value: number) => convertDistanceFromSI(value, unitPrefs.distance);
-
-  const distanceUnit = unitPrefs.distance;
+  const { formatTime } = useDateFormat();
+  const { fmtNumber } = useNumberFormatting();
 
   const state = stateData?.state;
-  const latestSession = (sessions ?? [])[0];
-  const isLoading = stateLoading || sessionsLoading;
+  const idleLabel = state?.is_charging === false
+    ? t('widget.notCharging', 'Not charging')
+    : t('widget.chargingSchedule.modeUnknown', 'Unknown');
+  const isLoading = (stateLoading || telemetryLoading) && !stateData && !telemetry;
 
   const isCompact = size.cols <= 1 && size.rows <= 1;
-  const isTall = size.rows >= 2;
-
-  // Derive charging metrics from live state + latest session
-  const metrics = useMemo(() => {
-    const power = state?.charger_power ?? 0;
-    const voltage = null;
-    const amps = null;
-    const energyAdded = latestSession?.total_energy_added_wh ?? 0;
-    const timeToFull = state?.time_to_full_charge ?? 0;
-    const chargeRate = state?.charge_rate ?? 0;
-    const batteryLevel = state?.battery_level ?? 0;
-
-    return { power, voltage, amps, energyAdded, timeToFull, chargeRate, batteryLevel };
-  }, [state, latestSession]);
-
-  const formatTime = (hours: number): string => {
-    if (hours <= 0) return '—';
-    const h = Math.floor(hours);
-    const m = Math.round((hours - h) * 60);
-    if (h === 0) return `${m}m`;
-    if (m === 0) return `${h}h`;
-    return `${h}h ${m}m`;
+  const telemetryPower = knownNumber(telemetry?.charger_power_w);
+  const statePowerKilowatts = knownNumber(state?.charger_power);
+  const powerWatts = telemetryPower ?? (statePowerKilowatts == null ? null : statePowerKilowatts * 1000);
+  const metrics = {
+    power: powerWatts,
+    voltage: knownNumber(telemetry?.charger_voltage),
+    amps: knownNumber(telemetry?.charger_actual_current),
+    energyAdded: knownNumber(telemetry?.charge_energy_added_wh),
+    timeToFull: knownNumber(state?.time_to_full_charge),
+    batteryLevel: knownNumber(state?.battery_level),
+    doneAt: (() => {
+      const hours = knownNumber(state?.time_to_full_charge);
+      return hours != null && Number.isFinite(hours) && hours >= 0
+        ? formatTime(Date.now() + hours * 3_600_000)
+        : null;
+    })(),
   };
+  const hasChargingData = telemetry != null || state != null;
+  const statusIsCharging = state
+    ? state.is_charging === true
+    : telemetry?.charging_state === 'Charging';
 
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.chargeStatusLive', 'Charge Status')}
+      title={isCompact ? undefined : t('widget.chargeStatusLive', 'Charge status')}
       icon={
         isCompact ? undefined : (
           <Zap className="h-3.5 w-3.5 text-neon-green" />
         )
       }
       loading={isLoading}
+      error={!stateData && isError ? String(error ?? 'Request failed') : null}
+      dataState={stateData ? deriveDataState({
+        ...stateQuery,
+        isError: isError || telemetryError,
+        error: error ?? telemetryQuery.error,
+      }, { provenance: stateData.live ? 'live' : 'cached' }) : undefined}
       updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
+      refreshIntervalMs={5_000}
+      isFetching={isFetching || telemetryFetching}
+      isStale={isStale || telemetryStale}
+      isError={isError || telemetryError}
+      onRefresh={() => { void refetch(); void telemetryQuery.refetch?.(); }}
     >
-      {state ? (
-        state.is_charging ? (
+      {hasChargingData ? (
+        statusIsCharging ? (
           isCompact ? (
             <CompactChargingView power={metrics.power} batteryLevel={metrics.batteryLevel} />
           ) : (
             <FullChargingView
               metrics={metrics}
-              isTall={isTall}
-              toDistanceDisplay={toDistanceDisplay}
-              distanceUnit={distanceUnit}
-              formatTime={formatTime}
+              unitPrefs={unitPrefs}
+              fmtNumber={fmtNumber}
               t={t}
             />
           )
         ) : isCompact ? (
-          <CompactIdleView batteryLevel={metrics.batteryLevel} t={t} />
+          <CompactIdleView batteryLevel={metrics.batteryLevel} statusLabel={idleLabel} />
         ) : (
           <IdleView
             metrics={metrics}
-            latestSession={latestSession}
-            t={t}
+            statusLabel={idleLabel}
           />
         )
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<Zap className="h-5 w-5" />}
           message={t('widget.noChargeData', 'No charge data')}
           className="py-4"
@@ -106,23 +135,31 @@ export default function ChargeStatusLiveWidget({ vehicleId, size }: WidgetProps)
 }
 
 /* ── Compact: charging ── */
-function CompactChargingView({ power, batteryLevel }: { power: number; batteryLevel: number }) {
+function CompactChargingView({ power, batteryLevel }: { power: number | null; batteryLevel: number | null }) {
+  const { fmtNumber } = useNumberFormatting();
+  const { unitPrefs } = useUnits();
   return (
     <div className="h-full flex flex-col items-center justify-center gap-1">
-      <BatteryCharging className="h-5 w-5 text-neon-green animate-pulse" />
-      <AnimatedNumber value={power} decimals={1} suffix=" kW" className="text-lg font-bold text-neon-green" />
-      <span className="text-[10px] text-[var(--text-muted)]">{batteryLevel}%</span>
+      <BatteryCharging className="h-5 w-5 text-emerald-300 animate-pulse" />
+      <WidgetBigNumber
+        value={power == null ? null : fmtNumber(convertPowerFromSI(power, unitPrefs.power), 0)}
+        unit={unitPrefs.power}
+        animated={false}
+        align="center"
+        size="secondary"
+      />
+      <span className={dashboardTokens.metricLabel}>{batteryLevel == null ? '—' : `${fmtNumber(batteryLevel, 0)}%`}</span>
     </div>
   );
 }
 
 /* ── Compact: idle ── */
-function CompactIdleView({ batteryLevel, t }: { batteryLevel: number; t: (k: string, f: string) => string }) {
+function CompactIdleView({ batteryLevel, statusLabel }: { batteryLevel: number | null; statusLabel: string }) {
+  const { fmtNumber } = useNumberFormatting();
   return (
     <div className="h-full flex flex-col items-center justify-center gap-1">
       <Plug className="h-5 w-5 text-[var(--text-muted)]" />
-      <span className="text-lg font-bold text-[var(--text-primary)]">{batteryLevel}%</span>
-      <span className="text-[10px] text-[var(--text-muted)]">{t('widget.notCharging', 'Not Charging')}</span>
+      <WidgetBigNumber value={batteryLevel == null ? null : `${fmtNumber(batteryLevel, 0)}%`} label={statusLabel} animated={false} align="center" size="secondary" />
     </div>
   );
 }
@@ -130,86 +167,57 @@ function CompactIdleView({ batteryLevel, t }: { batteryLevel: number; t: (k: str
 /* ── Full: actively charging ── */
 interface FullChargingViewProps {
   metrics: {
-    power: number;
+    power: number | null;
     voltage: number | null;
     amps: number | null;
-    energyAdded: number;
-    timeToFull: number;
-    chargeRate: number;
-    batteryLevel: number;
+    energyAdded: number | null;
+    timeToFull: number | null;
+    batteryLevel: number | null;
+    doneAt: string | null;
   };
-  isTall: boolean;
-  toDistanceDisplay: (km: number) => number;
-  distanceUnit: string;
-  formatTime: (h: number) => string;
+  unitPrefs: ReturnType<typeof useUnits>['unitPrefs'];
+  fmtNumber: (value: unknown, decimals?: number, locale?: string) => string;
   t: (k: string, f: string) => string;
 }
 
-function FullChargingView({ metrics, isTall, toDistanceDisplay, distanceUnit, formatTime, t }: FullChargingViewProps) {
-  const { power, voltage, amps, energyAdded, timeToFull, chargeRate, batteryLevel } = metrics;
+function FullChargingView({ metrics, unitPrefs, fmtNumber, t }: FullChargingViewProps) {
+  const { power, voltage, amps, energyAdded, timeToFull, doneAt } = metrics;
 
   return (
-    <div className="h-full flex flex-col justify-center gap-3">
-      {/* Status header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <BatteryCharging className="h-4 w-4 text-neon-green animate-pulse" />
-          <Badge variant="success" size="sm">
-            {t('widget.charging', 'Charging')}
-          </Badge>
-        </div>
-        <span className="text-xs text-[var(--text-secondary)]">{batteryLevel}%</span>
-      </div>
-
-      {/* Primary metric: power */}
-      <div className="text-center">
-        <AnimatedNumber
-          value={power}
-          decimals={1}
-          suffix=" kW"
-          className="text-2xl font-bold text-emerald-300"
-        />
-      </div>
-
-      {/* Secondary metrics grid */}
-      <div className="grid grid-cols-2 gap-2">
-        <MetricCell
-          icon={<Gauge className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.voltage', 'Voltage')}
-          value={voltage != null ? `${fmtNumber(voltage, 0)} V` : '—'}
-        />
-        <MetricCell
-          icon={<Zap className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.amps', 'Current')}
-          value={amps != null ? `${fmtNumber(amps, 0)} A` : '—'}
-        />
-        <MetricCell
-          icon={<Timer className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.timeRemaining', 'Time Left')}
-          value={formatTime(timeToFull)}
-        />
-        <MetricCell
-          icon={<Zap className="h-3 w-3 text-[var(--text-muted)]" />}
-          label={t('widget.energyAdded', 'Added')}
-          value={`${fmtNumber(convertEnergyFromSI(energyAdded, 'kWh'), 1)} kWh`}
-        />
-      </div>
-
-      {/* Extra row when tall */}
-      {isTall && (
-        <div className="grid grid-cols-2 gap-2 pt-1 border-t border-white/[0.06]">
-          <MetricCell
-            icon={<Gauge className="h-3 w-3 text-[var(--text-muted)]" />}
-            label={t('widget.chargeRate', 'Rate')}
-            value={`${fmtNumber(toDistanceDisplay(chargeRate), 0)} ${distanceUnit}/h`}
-          />
-          <MetricCell
-            icon={<BatteryCharging className="h-3 w-3 text-[var(--text-muted)]" />}
-            label={t('widget.batteryLevel', 'Battery')}
-            value={`${batteryLevel}%`}
-          />
-        </div>
-      )}
+    <div className="h-full flex min-w-0 flex-col justify-center gap-3">
+      <WidgetStatGrid
+        cols={3}
+        stats={[
+          {
+            label: t('widget.chargingTelemetry.power', 'Power'),
+            value: power == null ? null : fmtNumber(convertPowerFromSI(power, unitPrefs.power), 0),
+            unit: unitPrefs.power,
+          },
+          {
+            label: t('widget.chargingTelemetry.current', 'Current'),
+            value: amps == null ? null : fmtNumber(amps, 0),
+            unit: 'A',
+          },
+          {
+            label: t('widget.voltage', 'Voltage'),
+            value: voltage == null ? null : fmtNumber(voltage, 0),
+            unit: 'V',
+          },
+          {
+            label: t('widget.energyAdded', 'Energy added'),
+            value: energyAdded == null ? null : fmtNumber(convertEnergyFromSI(energyAdded, unitPrefs.energy), 0),
+            unit: unitPrefs.energy,
+          },
+          {
+            label: t('widget.timeRemaining', 'Time left'),
+            value: formatTimeRemaining(timeToFull),
+          },
+          {
+            label: t('widget.doneAt', 'Done'),
+            value: doneAt ?? null,
+          },
+        ]}
+      />
     </div>
   );
 }
@@ -217,48 +225,26 @@ function FullChargingView({ metrics, isTall, toDistanceDisplay, distanceUnit, fo
 /* ── Full: not charging ── */
 interface IdleViewProps {
   metrics: {
-    power: number;
-    energyAdded: number;
-    batteryLevel: number;
+    power: number | null;
+    energyAdded: number | null;
+    batteryLevel: number | null;
   };
-  latestSession: { total_energy_added_wh: number } | undefined;
+  statusLabel: string;
   t: (k: string, f: string) => string;
 }
 
-function IdleView({ metrics, latestSession, t }: IdleViewProps) {
+function IdleView({ metrics, statusLabel }: Omit<IdleViewProps, 't'>) {
+  const { fmtNumber } = useNumberFormatting();
   return (
     <div className="h-full flex flex-col items-center justify-center gap-3">
       <Plug className="h-6 w-6 text-[var(--text-muted)]" />
       <div className="text-center">
-        <p className="text-sm font-medium text-[var(--text-primary)]">
-          {t('widget.notCharging', 'Not Charging')}
+        <p className={dashboardTokens.metricLabel}>
+          {statusLabel}
         </p>
-        <p className="text-xs text-[var(--text-muted)] mt-0.5">
-          {metrics.batteryLevel}%
+        <p className={dashboardTokens.secondaryMetric}>
+          {metrics.batteryLevel == null ? '—' : `${fmtNumber(metrics.batteryLevel, 0)}%`}
         </p>
-      </div>
-      {latestSession && (
-        <div className="text-center p-2 rounded-lg bg-white/[0.03] border border-white/[0.06] w-full">
-          <p className="text-[10px] text-[var(--text-muted)] mb-0.5">
-            {t('widget.lastSession', 'Last Session')}
-          </p>
-          <p className="text-xs font-medium text-[var(--text-secondary)]">
-            +{fmtNumber(convertEnergyFromSI(latestSession.total_energy_added_wh, 'kWh'), 1)} kWh
-          </p>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ── Tiny metric cell ── */
-function MetricCell({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
-  return (
-    <div className="flex items-start gap-1.5 min-w-0">
-      <span className="mt-0.5 shrink-0">{icon}</span>
-      <div className="min-w-0">
-        <p className="text-[10px] text-[var(--text-muted)] truncate">{label}</p>
-        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">{value}</p>
       </div>
     </div>
   );

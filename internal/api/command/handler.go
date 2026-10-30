@@ -3,8 +3,10 @@ package command
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ev-dev-labs/teslasync/internal/api/apiparams"
 	"github.com/ev-dev-labs/teslasync/internal/api/httpx"
@@ -19,6 +21,8 @@ import (
 	"github.com/ev-dev-labs/teslasync/internal/signal"
 	"github.com/ev-dev-labs/teslasync/internal/tesla"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // CommandHandler handles vehicle command HTTP requests.
@@ -223,6 +227,37 @@ func (h *CommandHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Fleet API daily budget errors are a distinct, structured failure mode:
+	// they cannot succeed by retrying the same request (ErrBudgetExceeded
+	// cannot clear until the next UTC reset) or indicate the budget evidence
+	// store itself is unreachable (ErrBudgetUnavailable). Surface both as
+	// their real HTTP status instead of falling through to the generic
+	// network/500 classification below, matching WriteTeslaTokenExpired's
+	// precedent for distinguishing Tesla sentinel errors.
+	if cmdErr != nil {
+		if failure, matched := httpx.ClassifyTeslaBudgetError(cmdErr); matched {
+			fsm.MarkFailed(&cmdFSM.CommandError{
+				StatusCode: failure.StatusCode,
+				Message:    failure.Message,
+				Category:   failure.Category,
+			})
+			cl := &vehiclemodel.CommandLog{
+				VehicleID: vehicleID,
+				Command:   body.Command,
+				Params:    string(paramsJSON),
+				Status:    "failed",
+				Error:     cmdErr.Error(),
+			}
+			if logErr := h.commandRepo.Create(r.Context(), cl); logErr != nil {
+				log.Error().Err(logErr).Msg("failed to log command")
+			}
+			log.Warn().Err(cmdErr).Int64("vehicle_id", vehicleID).Str("command", body.Command).
+				Str("category", failure.Category).Msg("Tesla command rejected: Fleet API budget constraint")
+			httpx.WriteError(w, failure.StatusCode, failure.Message)
+			return
+		}
+	}
+
 	if cmdErr != nil {
 		category := "network"
 		fsm.MarkFailed(&cmdFSM.CommandError{
@@ -291,8 +326,11 @@ func (h *CommandHandler) LatestCommands(w http.ResponseWriter, r *http.Request) 
 	httpx.WriteJSON(w, http.StatusOK, items)
 }
 
-// CommandHistory returns recent command logs for a vehicle.
+// CommandHistory returns recent command logs, or cursor-paged attempts in a
+// requested time window for complete reliability analysis.
 func (h *CommandHandler) CommandHistory(w http.ResponseWriter, r *http.Request) {
+	ctx, span := otel.Tracer("api").Start(r.Context(), "commands.history")
+	defer span.End()
 	vehicleID, err := apiparams.URLParamInt64(r, "vehicleID")
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid vehicle ID")
@@ -306,9 +344,29 @@ func (h *CommandHandler) CommandHistory(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	items, err := h.commandRepo.GetHistoryByVehicle(r.Context(), vehicleID, limit)
+	var items []*vehiclemodel.CommandLog
+	q := r.URL.Query()
+	if q.Has("from") || q.Has("to") {
+		from, until, before, beforeID, scopeErr := parseCommandHistoryWindow(
+			q.Get("from"), q.Get("to"), q.Get("before_created_at"), q.Get("before_id"),
+		)
+		if scopeErr != nil {
+			httpx.WriteError(w, http.StatusBadRequest, scopeErr.Error())
+			return
+		}
+		items, err = h.commandRepo.GetHistoryByVehicleRange(ctx, vehicleID, from, until, before, beforeID, limit)
+	} else {
+		if q.Has("before_created_at") || q.Has("before_id") {
+			httpx.WriteError(w, http.StatusBadRequest, "command cursor requires from and to")
+			return
+		}
+		items, err = h.commandRepo.GetHistoryByVehicle(ctx, vehicleID, limit)
+	}
 	if err != nil {
-		log.Error().Err(err).Int64("vehicle_id", vehicleID).Msg("failed to get command history")
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "command history failed")
+		log.Ctx(ctx).Error().Err(err).Int64("vehicle_id", vehicleID).
+			Str("trace_id", span.SpanContext().TraceID().String()).Msg("failed to get command history")
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to fetch command history")
 		return
 	}
@@ -316,4 +374,49 @@ func (h *CommandHandler) CommandHistory(w http.ResponseWriter, r *http.Request) 
 		items = []*vehiclemodel.CommandLog{}
 	}
 	httpx.WriteJSON(w, http.StatusOK, items)
+}
+
+func parseCommandHistoryWindow(fromRaw, toRaw, beforeRaw, idRaw string) (time.Time, time.Time, *time.Time, int64, error) {
+	from, until, err := parseCommandHistoryBounds(fromRaw, toRaw)
+	if err != nil {
+		return time.Time{}, time.Time{}, nil, 0, err
+	}
+	if beforeRaw == "" && idRaw == "" {
+		return from, until, nil, 0, nil
+	}
+	if beforeRaw == "" || idRaw == "" {
+		return time.Time{}, time.Time{}, nil, 0, fmt.Errorf("before_created_at and before_id must be provided together")
+	}
+	before, err := time.Parse(time.RFC3339Nano, beforeRaw)
+	if err != nil {
+		return time.Time{}, time.Time{}, nil, 0, fmt.Errorf("invalid before_created_at: %w", err)
+	}
+	id, err := strconv.ParseInt(idRaw, 10, 64)
+	if err != nil || id <= 0 {
+		return time.Time{}, time.Time{}, nil, 0, fmt.Errorf("before_id must be a positive integer")
+	}
+	return from, until, &before, id, nil
+}
+
+func parseCommandHistoryBounds(fromRaw, toRaw string) (time.Time, time.Time, error) {
+	if len(fromRaw) == len(time.DateOnly) && len(toRaw) == len(time.DateOnly) {
+		from, fromErr := time.Parse(time.DateOnly, fromRaw)
+		to, toErr := time.Parse(time.DateOnly, toRaw)
+		if fromErr != nil || toErr != nil || from.Format(time.DateOnly) != fromRaw || to.Format(time.DateOnly) != toRaw {
+			return time.Time{}, time.Time{}, fmt.Errorf("from and to must be valid YYYY-MM-DD dates")
+		}
+		if to.Before(from) || to.Sub(from) >= 50*365*24*time.Hour {
+			return time.Time{}, time.Time{}, fmt.Errorf("date range must be ordered and at most 50 years")
+		}
+		return from, to.AddDate(0, 0, 1), nil
+	}
+	from, fromErr := time.Parse(time.RFC3339Nano, fromRaw)
+	to, toErr := time.Parse(time.RFC3339Nano, toRaw)
+	if fromErr != nil || toErr != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("from and to must both be YYYY-MM-DD or RFC3339 instants")
+	}
+	if !to.After(from) || to.Sub(from) >= 50*365*24*time.Hour {
+		return time.Time{}, time.Time{}, fmt.Errorf("time range must be ordered and at most 50 years")
+	}
+	return from, to, nil
 }

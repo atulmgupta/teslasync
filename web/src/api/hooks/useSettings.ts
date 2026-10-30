@@ -4,13 +4,21 @@ import { useMutationToast } from './_toastHelpers';
 import { safeArray } from '@/lib/safeArray';
 import { INTERVALS, STALE_TIMES } from '@/lib/constants';
 import { invalidateAndBroadcast } from '@/lib/queryBroadcast';
-import type { AppSettings, GasPriceStatus } from '@/api/types';
+import { fleetSetupKeys } from './fleetSetupKeys';
+import type {
+  AppSettings,
+  GasPriceStatus,
+  GasPriceHistory,
+  UpdateCheckResult,
+  VersionInfo,
+} from '@/api/types';
 
 export const settingsKeys = {
   settings: ['settings'] as const,
   authStatus: ['auth-status'] as const,
   vehicles: ['vehicles'] as const,
   gasPriceStatus: ['gas-price-status'] as const,
+  gasPriceHistory: ['gas-price-history'] as const,
   carPrefs: (vehicleId: number | null) => ['car-prefs', vehicleId] as const,
   dashboardLayouts: ['dashboard-layouts'] as const,
 };
@@ -34,7 +42,11 @@ export function useSaveSettings() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       }),
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      // Push the saved settings into the cache synchronously so every
+      // subscriber (including all display-timezone formatters) re-renders
+      // in the same tick, without waiting for the confirmation refetch.
+      qc.setQueryData(settingsKeys.settings, saved);
       invalidateAndBroadcast(qc, { queryKey: settingsKeys.settings });
       success('toast.settings.save.success', 'Settings saved');
     },
@@ -59,6 +71,9 @@ export function useAuthStatus() {
 export function useAuthURL() {
   const { success, error } = useMutationToast();
   return useMutation({
+    // Recovery remains available in historical views, but must never queue or retry.
+    networkMode: 'always',
+    retry: false,
     mutationFn: () => request<{ auth_url: string }>('/auth/url', { method: 'POST' }),
     onSuccess: () => {
       success('toast.settings.auth.url.success', 'Auth URL generated');
@@ -71,9 +86,12 @@ export function useRefreshAuth() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
+    networkMode: 'always',
+    retry: false,
     mutationFn: () => request<void>('/auth/refresh', { method: 'POST' }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: settingsKeys.authStatus });
+      invalidateAndBroadcast(qc, { queryKey: fleetSetupKeys.apiInfo });
       success('toast.settings.auth.refresh.success', 'Auth refreshed');
     },
     onError: (e) => error(e, 'toast.settings.auth.refresh.error', 'Failed to refresh auth'),
@@ -84,9 +102,12 @@ export function useDisconnectAuth() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
+    networkMode: 'always',
+    retry: false,
     mutationFn: () => request<void>('/auth/disconnect', { method: 'POST' }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: settingsKeys.authStatus });
+      invalidateAndBroadcast(qc, { queryKey: fleetSetupKeys.apiInfo });
       success('toast.settings.auth.disconnect.success', 'Tesla account disconnected');
     },
     onError: (e) => error(e, 'toast.settings.auth.disconnect.error', 'Failed to disconnect'),
@@ -112,7 +133,11 @@ export function useSyncVehicles() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: () => request<{ synced: number }>('/vehicles/sync', { method: 'POST' }),
+    mutationFn: () =>
+      request<{ synced: number }>('/vehicles/sync', {
+        method: 'POST',
+        requiresLiveMode: true,
+      }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: settingsKeys.vehicles });
       success('toast.settings.vehicles.sync.success', 'Vehicles synced');
@@ -139,21 +164,48 @@ export function useCarPreferences(vehicleId: number | null) {
 // ─── Gas Price ───────────────────────────────────────────────────────────────
 
 export function useGasPriceStatus(enabled = true) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: settingsKeys.gasPriceStatus,
-    queryFn: ({ signal }) => request<GasPriceStatus>('/gas-price/status', { signal }),
+    queryFn: async ({ signal }) => {
+      const previous = qc.getQueryData<GasPriceStatus>(settingsKeys.gasPriceStatus);
+      const status = await request<GasPriceStatus>('/gas-price/status', { signal });
+      // The worker advances this timestamp only after committing the price.
+      if (previous && Date.parse(status.last_poll_time) > Date.parse(previous.last_poll_time)) {
+        void qc.invalidateQueries({ queryKey: settingsKeys.gasPriceHistory });
+      }
+      return status;
+    },
     enabled,
     retry: false,
     refetchInterval: enabled ? INTERVALS.STANDARD : false,
   });
 }
 
+export function useGasPriceHistory(enabled = true) {
+  return useQuery({
+    queryKey: settingsKeys.gasPriceHistory,
+    queryFn: ({ signal }) => request<GasPriceHistory[]>('/gas-price/history', { signal }),
+    enabled,
+    retry: false,
+    staleTime: STALE_TIMES.STANDARD,
+    select: (rows) => safeArray(rows),
+  });
+}
+
 export function usePollGasPrice() {
+  const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: () => request<{ status: string }>('/gas-price/poll', { method: 'POST' }),
+    networkMode: 'always',
+    retry: false,
+    mutationFn: () => request<{ status: string }>('/gas-price/poll', {
+      method: 'POST',
+      requiresLiveMode: true,
+    }),
     onSuccess: () => {
-      success('toast.settings.gasPrice.poll.success', 'Gas prices updated');
+      qc.invalidateQueries({ queryKey: settingsKeys.gasPriceStatus });
+      success('gas.pollTriggered', 'Gas price poll triggered');
     },
     onError: (e) => error(e, 'toast.settings.gasPrice.poll.error', 'Failed to poll gas prices'),
   });
@@ -163,9 +215,12 @@ export function useToggleGasPrice() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
+    networkMode: 'always',
+    retry: false,
     mutationFn: (enabled: boolean) =>
       request<{ enabled: boolean }>('/gas-price/toggle', {
         method: 'POST',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       }),
@@ -184,9 +239,12 @@ export function useUpdateGasPriceConfig() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
+    networkMode: 'always',
+    retry: false,
     mutationFn: (pollInterval: string) =>
       request<{ poll_interval: string }>('/gas-price/config', {
         method: 'PUT',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ poll_interval: pollInterval }),
       }),
@@ -239,6 +297,7 @@ export function useToggleAPISuspend() {
     mutationFn: (suspended: boolean) =>
       request<{ api_suspended: boolean }>('/settings/suspend-api', {
         method: 'POST',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ suspended }),
       }),
@@ -254,6 +313,10 @@ export function useToggleAPISuspend() {
 }
 
 export interface PollingConfig {
+  auto_polling_enabled: boolean;
+  fleet_endpoints: Record<string, boolean>;
+  auto_endpoints: Record<string, boolean>;
+  endpoint_catalog: FleetEndpoint[];
   vehicle_discovery: boolean;
   charge_state: boolean;
   climate_state: boolean;
@@ -276,7 +339,14 @@ export interface PollingConfig {
   commands: boolean;
   telemetry_capture: boolean;
   telemetry_capture_retention_days: number;
-  [key: string]: boolean | number;
+}
+
+export interface FleetEndpoint {
+  key: string;
+  method: string;
+  path: string;
+  category: string;
+  pollable: boolean;
 }
 
 export function usePollingConfig() {
@@ -291,13 +361,17 @@ export function useUpdatePollingConfig() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
-    mutationFn: (pc: PollingConfig) =>
-      request<PollingConfig>('/settings/polling-config', {
+    mutationFn: async (pc: PollingConfig) => {
+      const { pollingConfigUpdate } = await import('../pollingConfigUpdate');
+      return request<PollingConfig>('/settings/polling-config', {
         method: 'PUT',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(pc),
-      }),
-    onSuccess: () => {
+        body: JSON.stringify(pollingConfigUpdate(pc)),
+      });
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(['polling-config'], updated);
       qc.invalidateQueries({ queryKey: ['polling-config'] });
       qc.invalidateQueries({ queryKey: ['capture-stats'] });
       success('toast.settings.polling.success', 'Polling config saved');
@@ -320,24 +394,21 @@ export function useCaptureStats() {
   });
 }
 
-interface VersionInfo {
-  chart_version: string;
-  go_version: string;
-  os: string;
-  arch: string;
-  endpoints: Record<string, string>;
-  // Server-declared GDPR / ePrivacy gate.
-  // When true, the SPA mounts the cookie consent banner on first
-  // visit and gates optional client-side reporting (web vitals,
-  // error reporter) on the user's stored consent. Default false on
-  // every existing self-hosted install.
-  require_cookie_consent?: boolean;
-}
-
-export function useVersionInfo() {
+export function useVersionInfo(options?: { refetchInterval?: number | false }) {
   return useQuery({
     queryKey: ['version'] as const,
     queryFn: ({ signal }) => request<VersionInfo>('/system/version', { signal }),
     staleTime: STALE_TIMES.STANDARD,
+    refetchInterval: options?.refetchInterval,
+  });
+}
+
+export function useUpdateCheck() {
+  return useQuery({
+    queryKey: ['update-check'] as const,
+    queryFn: ({ signal }) =>
+      request<UpdateCheckResult>('/system/update-check', { signal }),
+    staleTime: 3_600_000,
+    refetchInterval: 3_600_000,
   });
 }

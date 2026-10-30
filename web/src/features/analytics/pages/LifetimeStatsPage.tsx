@@ -2,42 +2,58 @@ import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Car, Zap, DollarSign, Leaf, Globe, Moon,
-  Clock, Award, Flame, TreePine, Home,
-  Trophy, Gauge, BatteryCharging,
+  Car, DollarSign, Globe,
+  Clock, Award,
+  Gauge, BatteryCharging,
 } from 'lucide-react';
 
-import { PageContainer, Grid } from '@/components/layout';
-import { GlassPanel, HelpTooltip, type HelpTooltipProps } from '@/components/ui';
-import { StatCard, AnimatedNumber, ProgressRing, Currency, DataFreshnessAuto } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
+import { Grid, PageLayout, Section, CardGrid, LayoutCard, SourceContent } from '@/components/layout';
+import {
+  GlassPanel, Text, Caption, HelpTooltip, Icon,
+} from '@/components/ui';
+import {
+  AnimatedNumber, FreshnessDotAuto, Currency, KVList,
+} from '@/components/data-display';
+import { EmptyState, Skeleton } from '@/components/feedback';
 import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
-import { VehicleSelect } from '@/components/forms';
+
 
 import { useLifetimeStats } from '@/api/hooks/useAnalytics';
+import { deriveDataState } from '@/api/dataState';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useUnits } from '@/hooks/useUnits';
-import { useFormatting } from '@/hooks/useFormatting';
 import { convertDistanceFromSI, convertSpeedFromSI } from '@/lib/unitConversion';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
 
+import { cn } from '@/lib/cn';
+import { neonColorMap, typography } from '@/lib/tokens';
+
+import {
+  SectionCard, HeroChip, SavingsBar, RecordCard, lifetimeSectionState,
+} from '../components/lifetime-modernization';
+import { LifetimeBrief as LifetimeKeyStats } from '../components/operationalbrief-a-m/LifetimeBrief';
+import { LifetimeContextBrief } from '../components/operationalbrief-a-m/LifetimeContextBrief';
 import { AchievementBadge } from '../components/AchievementBadge';
-import { AILifetimeStatsQA } from '@/components/ai/AILifetimeStatsQA';
+import { AILifetimeStatsQA } from '@/components/ai';
 import { useMotionPreference } from '@/hooks/useMotionPreference';
 import { useDateFormat } from '@/hooks/useDateFormat';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 const SECONDS_PER_HOUR = 3600;
 const METERS_PER_KM = 1000;
+const LIFETIME_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+const hasReading = (value: number | null | undefined): value is number =>
+  value != null && Number.isFinite(value);
 
 /* ── Page ─────────────────────────────────────────────────────────── */
 
 export default function LifetimeStatsPage() {
+  const { fmtInt, fmtNumber, precision: displayPrecision } = useNumberFormatting();
   const { t } = useTranslation();
   const { formatDate: fmtDate } = useDateFormat();
-  usePageTitle(t('lifetime.title', 'Lifetime Stats'));
+  usePageTitle(t('lifetime.title', 'Lifetime stats'));
   const { unitPrefs } = useUnits();
-  const { formatCurrency } = useFormatting();
   const distanceUnit = unitPrefs.distance;
   const speedUnit = unitPrefs.speed;
   // backend `total_distance_km` and `longest_drive_record.value` are SI km;
@@ -47,16 +63,36 @@ export default function LifetimeStatsPage() {
 
   const { vehicleId } = useSelectedVehicle();
   const lifetimeQuery = useLifetimeStats(vehicleId != null ? String(vehicleId) : undefined);
-  const { data, isLoading, error } = lifetimeQuery;
+  const { data: stats, isLoading, error } = lifetimeQuery;
+  const source = deriveDataState({ ...lifetimeQuery, data: stats ?? (lifetimeQuery.isSuccess ? null : undefined) }, {
+    provenance: 'historical', maxAgeMs: LIFETIME_MAX_AGE_MS,
+    unavailable: lifetimeQuery.isSuccess && stats == null,
+  });
+  const retry = () => { void lifetimeQuery.refetch(); };
 
-  const stats = data;
   const achievements = stats?.achievements ?? [];
   const unlockedCount = achievements.filter(a => a.unlocked).length;
+
+  // Per-section state resolver — one query feeds the page, but every panel
+  // renders its own loading / error / empty independently (never gate the
+  // whole page behind a single `{data && …}`).
+  const hasData = stats != null;
+  const fatalError = source.fatalError != null;
+  const sectionState = (empty: boolean) => lifetimeSectionState({
+    hasData, isLoading: isLoading && !hasData,
+    isError: fatalError || source.status === 'stale', empty,
+  });
+
+  const heroDistance = hasReading(stats?.total_distance_km) ? fromKm(stats.total_distance_km) : null;
+  const hasSavingsComparison = hasReading(stats?.total_charging_cost)
+    && hasReading(stats?.gas_equivalent_cost) && hasReading(stats?.total_savings)
+    && hasReading(stats?.co2_offset_kg)
+    && stats.total_charging_cost >= 0 && stats.gas_equivalent_cost > 0;
 
   // Deep-link `?achievement={id}`.
   // When the lifetime page mounts (or the query param changes) with a target
   // achievement id, scroll the matching badge into view and apply a 3-second
-  // pulse highlight. After the pulse, strip the query param via `replace`
+  // static highlight. After the cue, strip only that query param via `replace`
   // navigation so refreshes don't re-pulse and so the address bar matches the
   // user's mental model ("I'm just looking at the page now").
   const [searchParams] = useSearchParams();
@@ -85,301 +121,231 @@ export default function LifetimeStatsPage() {
       setPulsedId(targetAchievementId);
     });
 
-    // Strip the query param + clear the pulse after 3 seconds. We do BOTH in
+    // Strip the query param + clear the cue after 3 seconds. We do BOTH in
     // the same timeout so the URL bar and the visual cue stay in sync.
     const timeout = window.setTimeout(() => {
       setPulsedId(null);
-      navigate(location.pathname, { replace: true });
+      const remainingParams = new URLSearchParams(location.search);
+      remainingParams.delete('achievement');
+      const search = remainingParams.toString();
+      navigate({ pathname: location.pathname, search: search ? `?${search}` : '', hash: location.hash }, { replace: true });
     }, 3000);
 
     return () => {
       cancelAnimationFrame(raf);
       window.clearTimeout(timeout);
     };
-  }, [targetAchievementId, achievements.length, navigate, location.pathname, reduceMotion]);
+  }, [targetAchievementId, achievements.length, navigate, location.pathname, location.search, location.hash, reduceMotion]);
 
   return (
-    <PageContainer
-      title={t('lifetime.title', 'Lifetime Stats')}
+    <PageLayout
+      title={t('lifetime.title', 'Lifetime stats')}
       subtitle={t('lifetime.subtitle', 'Your all-time driving achievements and milestones')}
-      loading={isLoading}
-      error={error instanceof Error ? error : error ? new Error(String(error)) : null}
-      actions={
+      metadataActions={
         <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
           {/* Lifetime stats are cagg-driven; force amber after 6h. */}
-          <DataFreshnessAuto query={lifetimeQuery} forceStaleAfterMs={6 * 60 * 60 * 1000} />
+          <FreshnessDotAuto query={lifetimeQuery} forceStaleAfterMs={LIFETIME_MAX_AGE_MS} />
+          <HelpTooltip
+            i18nKey="lifetime.brief.description"
+            defaultValue="Server lifetime aggregates with recorded driving hours, charging sessions, and savings versus gasoline."
+            ariaLabel={t('lifetime.title', 'Lifetime stats')}
+          />
         </div>
       }
     >
-      {/* ── Hero Section ─────────────────────────────────────────── */}
+      {/* ── Hero — headline lifetime distance ────────────────────── */}
       <FadeIn>
-        <GlassPanel className="p-8 text-center">
-          <div className="flex items-center justify-center gap-3 mb-2">
-            <Car className="h-8 w-8 text-neon-cyan" />
-            <span className="text-4xl md:text-5xl font-bold text-[var(--text-primary)]">
-              <AnimatedNumber
-                value={stats ? fromKm(stats.total_distance_km) : 0}
-                duration={1.5}
-                decimals={0}
-              />
-            </span>
-            <span className="text-lg text-[var(--text-secondary)]">{distanceUnit}</span>
-          </div>
-          <p className="text-[var(--text-muted)] text-lg">
-            {t('lifetime.heroSubtitle', 'driven across {{drives}} drives', {
-              drives: fmtInt(stats?.total_drives ?? 0),
-            })}
-          </p>
-          {stats && stats.earth_circumferences > 0 && (
-            <p className="mt-2 text-neon-cyan/80 text-sm">
-              🌎 {t('lifetime.earthCompare', "That's {{x}}x around the Earth!", {
-                x: fmtNumber(stats.earth_circumferences, 2),
-              })}
-            </p>
-          )}
-          {stats && stats.ownership_days > 0 && (
-            <p className="mt-1 text-[var(--text-muted)] text-xs">
-              {t('lifetime.since', 'Tracking since {{date}} ({{days}} days)', {
-                date: fmtDate(stats.first_drive_date),
-                days: fmtInt(stats.ownership_days),
-              })}
-            </p>
-          )}
-        </GlassPanel>
+        <section aria-label={t('lifetime.title', 'Lifetime stats')}>
+          <GlassPanel className="p-6 sm:p-8">
+            <SourceContent state={sectionState(!stats)}
+              label={t('lifetime.title', 'Lifetime stats')}
+              emptyMessage={t('lifetime.noData', 'No driving data yet')}
+              errorMessage={t('error.loadFailed', 'Failed to load data')}
+              error={error} errorRecovery={{ onRetry: retry }}
+              loadingContent={<Skeleton height={96} />}
+              emptyContent={
+                <div className="text-center">
+                  <EmptyState
+                    message={t('lifetime.noData', 'No driving data yet')}
+                    action={{ label: t('common.refresh', 'Refresh'), onClick: retry }}
+                  />
+                  <Text as="p" size="lg" color="muted">
+                    {t('lifetime.heroSubtitle', 'driven across {{drives}} drives', {
+                      drives: '—',
+                    })}
+                  </Text>
+                </div>
+              }
+            >
+              <div className="flex flex-col items-center gap-6 text-center xl:flex-row xl:justify-between xl:text-start">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center justify-center gap-3 xl:justify-start">
+                    <Icon icon={Car} size="xl" className={neonColorMap.cyan.text} />
+                    <span className="flex min-w-0 flex-wrap items-baseline justify-center gap-2 xl:justify-start">
+                      <Text
+                        as="span"
+                        variant="metricValue"
+                      >
+                        {heroDistance != null
+                          ? <AnimatedNumber value={heroDistance} duration={1.5} decimals={displayPrecision} />
+                          : '—'}
+                      </Text>
+                      <Text as="span" size="lg" color="secondary">{distanceUnit}</Text>
+                    </span>
+                  </div>
+                  <Text as="p" size="lg" color="muted" className="mt-2">
+                    {t('lifetime.heroSubtitle', 'driven across {{drives}} drives', {
+                      drives: hasReading(stats?.total_drives) ? fmtInt(stats.total_drives) : '—',
+                    })}
+                  </Text>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 xl:justify-end">
+                  {stats && stats.earth_circumferences > 0 && (
+                    <HeroChip icon={<Icon icon={Globe} size="sm" />}>
+                      {t('lifetime.earthCompare', "That's {{x}}x around the Earth!", {
+                        x: fmtNumber(stats.earth_circumferences),
+                      })}
+                    </HeroChip>
+                  )}
+                  {stats && stats.ownership_days > 0 && (
+                    <HeroChip icon={<Icon icon={Clock} size="sm" />}>
+                      {t('lifetime.since', 'Tracking since {{date}} ({{days}} days)', {
+                        date: fmtDate(stats.first_drive_date),
+                        days: fmtInt(stats.ownership_days),
+                      })}
+                    </HeroChip>
+                  )}
+                </div>
+              </div>
+            </SourceContent>
+          </GlassPanel>
+        </section>
+      </FadeIn>
+
+      {/* ── KPI band — core lifetime metrics ─────────────────────── */}
+      <FadeIn delay={0.05}>
+        <Section id="lifetime-key-stats" title={t('lifetime.keyStats', 'Key stats')}>
+          <LifetimeKeyStats
+            stats={stats}
+            loading={isLoading}
+            fatalError={fatalError}
+            error={error}
+            onRetry={retry}
+          />
+        </Section>
       </FadeIn>
 
       {/* ── AI Q&A (opt-in; absent when AI is off) ───────────────── */}
-      <div className="mt-6">
-        <AILifetimeStatsQA vehicleId={vehicleId ?? undefined} />
-      </div>
-
-      {/* ── Key Stats Grid ───────────────────────────────────────── */}
-      <FadeIn delay={0.05}>
-        <Grid cols={{ default: 2, md: 4 }} gap={4} className="mt-6">
-          <StatCard
-            label={t('lifetime.totalDrives', 'Total Drives')}
-            value={fmtInt(stats?.total_drives ?? 0)}
-            icon={<Car className="h-4 w-4" />}
-            sublabel={`${fmtNumber(stats?.total_driving_hours ?? 0, 1)} ${t('lifetime.hours', 'hrs')}`}
-          />
-          <StatCard
-            label={t('lifetime.totalDistance', 'Total Distance')}
-            value={fmtNumber(stats ? fromKm(stats.total_distance_km) : 0, 0)}
-            unit={distanceUnit}
-            icon={<Gauge className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('lifetime.totalEnergy', 'Total Energy')}
-            value={fmtNumber(stats?.total_energy_kwh ?? 0, 1)}
-            unit="kWh"
-            icon={<Zap className="h-4 w-4" />}
-            sublabel={`${fmtInt(stats?.total_charge_sessions ?? 0)} ${t('lifetime.sessions', 'sessions')}`}
-          />
-          <StatCard
-            label={t('lifetime.totalSavings', 'Total Savings')}
-            value={formatCurrency(stats?.total_savings ?? 0, 0)}
-            icon={<DollarSign className="h-4 w-4" />}
-            sublabel={t('lifetime.vsGas', 'vs gasoline')}
-          />
-        </Grid>
-      </FadeIn>
-
-      {/* ── Fun Facts ────────────────────────────────────────────── */}
       <FadeIn delay={0.1}>
-        <GlassPanel className="mt-6 p-6">
-          <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4 flex items-center gap-2">
-            <Flame className="h-5 w-5 text-orange-400" />
-            {t('lifetime.funFacts', 'Fun Facts')}
-          </h2>
-          {stats ? (
-            <Grid cols={{ default: 2, md: 4 }} gap={4}>
-              <FunFactCard
-                icon={<Globe className="h-6 w-6 text-blue-400" />}
-                value={fmtNumber(stats.earth_circumferences * 100, 1)}
-                unit="%"
-                label={t('lifetime.earthProgress', 'around the Earth')}
-              />
-              <FunFactCard
-                icon={<Moon className="h-6 w-6 text-[var(--text-secondary)]" />}
-                value={fmtNumber(stats.moon_trips * 100, 2)}
-                unit="%"
-                label={t('lifetime.moonProgress', 'to the Moon')}
-              />
-              <FunFactCard
-                icon={<TreePine className="h-6 w-6 text-green-400" />}
-                value={fmtInt(stats.trees_equivalent)}
-                unit=""
-                label={t('lifetime.treesPlanted', 'trees equivalent planted')}
-              />
-              <FunFactCard
-                icon={<Home className="h-6 w-6 text-amber-400" />}
-                value={fmtNumber(stats.homes_equivalent_days, 1)}
-                unit={t('lifetime.days', 'days')}
-                label={t('lifetime.homesPowered', 'of home energy used')}
-              />
-            </Grid>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noData', 'No driving data yet')} />
-          )}
-        </GlassPanel>
+        <section aria-label={t('lifetime.aiQA.title', 'Ask about your lifetime stats')}>
+          <AILifetimeStatsQA vehicleId={vehicleId ?? undefined} />
+        </section>
       </FadeIn>
 
-      {/* ── Savings Comparison ───────────────────────────────────── */}
+      {/* ── Bento A — Fun Facts (hero) + Savings comparison ──────── */}
       <FadeIn delay={0.15}>
-        <GlassPanel className="mt-6 p-6">
-          <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4 flex items-center gap-2">
-            <DollarSign className="h-5 w-5 text-green-400" />
-            {t('lifetime.savingsComparison', 'Savings vs Gasoline')}
-          </h2>
-          {stats && stats.gas_equivalent_cost > 0 ? (
-            <SavingsBar
-              evCost={stats.total_charging_cost}
-              gasCost={stats.gas_equivalent_cost}
-              savings={stats.total_savings}
-              co2Kg={stats.co2_offset_kg}
-            />
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noSavingsData', 'Complete some drives to see savings')} />
-          )}
-        </GlassPanel>
+        <CardGrid label={t('lifetime.funFacts', 'Fun facts')} items={[
+          { id: 'lifetime-fun-facts', size: 'half', content: (
+          <LifetimeContextBrief mode="funfacts" stats={stats} source={source} onRetry={retry} />
+          ) },
+          { id: 'lifetime-savings-comparison', size: 'half', content: (
+          <SectionCard
+            title={t('lifetime.savingsComparison', 'Savings vs gasoline')}
+            icon={<Icon icon={DollarSign} size="lg" className={typography.color.secondary} />}
+            state={sectionState(!stats)}
+            error={error}
+            onRetry={retry}
+            emptyMessage={t('lifetime.noSavingsData', 'Complete some drives to see savings')}
+            skeletonHeight={160}
+          >
+            {hasSavingsComparison && stats ? (
+              <SavingsBar
+                evCost={stats.total_charging_cost}
+                gasCost={stats.gas_equivalent_cost}
+                savings={stats.total_savings}
+                co2Kg={stats.co2_offset_kg}
+              />
+            ) : (
+              <div className="space-y-4">
+                <KVList layout="responsive" items={[
+                  { id: 'electric-cost', label: t('lifetime.electricCost', 'Electric cost'), value: <Currency value={stats?.total_charging_cost} precision={displayPrecision} /> },
+                  { id: 'gas-cost', label: t('lifetime.gasCost', 'Gasoline equivalent'), value: <Currency value={stats?.gas_equivalent_cost} precision={displayPrecision} /> },
+                  { id: 'savings', label: t('lifetime.youSaved', 'You saved'), value: <Currency value={stats?.total_savings} precision={displayPrecision} /> },
+                  { id: 'co2', label: t('lifetime.co2Offset', 'CO₂ offset'), value: hasReading(stats?.co2_offset_kg) ? `${fmtNumber(stats.co2_offset_kg)} kg` : '—' },
+                ]} />
+                {stats?.gas_equivalent_cost === 0 && (
+                  <Text as="p" color="muted">
+                    {t('carbon.evidence.netUnavailable', 'Baseline comparison unavailable')}
+                    {' — '}{t('lifetime.gasCost', 'Gasoline equivalent')}{': '}
+                    <Currency value={stats.gas_equivalent_cost} precision={displayPrecision} />
+                  </Text>
+                )}
+              </div>
+            )}
+          </SectionCard>
+          ) },
+        ]} />
       </FadeIn>
 
-      {/* ── Environmental Impact ─────────────────────────────────── */}
+      {/* ── Bento B — Environmental / Records / Activity ─────────── */}
       <FadeIn delay={0.2}>
-        <GlassPanel className="mt-6 p-6">
-          <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4 flex items-center gap-2">
-            <Leaf className="h-5 w-5 text-green-400" />
-            {t('lifetime.environmentalImpact', 'Environmental Impact')}
-          </h2>
-          {stats ? (
-            <Grid cols={{ default: 1, md: 3 }} gap={4}>
-              <div className="flex items-center gap-4">
-                <ProgressRing
-                  value={Math.min((stats.co2_offset_kg / 1000) * 100, 100)}
-                  size={64}
-                  strokeWidth={5}
-                  color="#22c55e"
-                />
-                <div>
-                  <p className="text-2xl font-bold text-[var(--text-primary)]">
-                    <AnimatedNumber value={stats.co2_offset_kg} decimals={0} suffix=" kg" />
-                  </p>
-                  <p className="text-sm text-[var(--text-muted)]">{t('lifetime.co2Offset', 'CO₂ offset')}</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-4">
-                <span className="text-4xl">🌳</span>
-                <div>
-                  <p className="text-2xl font-bold text-[var(--text-primary)]">{fmtInt(stats.trees_equivalent)}</p>
-                  <p className="text-sm text-[var(--text-muted)]">{t('lifetime.treesEquiv', 'trees equivalent')}</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-4">
-                <span className="text-4xl">☕</span>
-                <div>
-                  <p className="text-2xl font-bold text-[var(--text-primary)]">
-                    {fmtInt(Math.round(stats.total_savings / 5))}
-                  </p>
-                  <p className="text-sm text-[var(--text-muted)]">{t('lifetime.coffeesEquiv', 'cups of coffee saved')}</p>
-                </div>
-              </div>
+        <CardGrid label={t('lifetime.activitySummary', 'Activity summary')} items={[
+          { id: 'lifetime-environmental-impact', size: 'third', content: (
+          <LifetimeContextBrief mode="environment" stats={stats} source={source} onRetry={retry} />
+          ) },
+          { id: 'lifetime-personal-records', size: 'third', content: (
+          <SectionCard
+            title={t('lifetime.personalRecords', 'Personal records')}
+            icon={<Icon icon={Award} size="lg" className={typography.color.secondary} />}
+            state={sectionState(!stats)}
+            error={error}
+            onRetry={retry}
+            emptyMessage={t('lifetime.noData', 'No driving data yet')}
+            skeletonHeight={200}
+          >
+            <Grid minItemWidth="standard" gap={3}>
+              <RecordCard
+                title={t('lifetime.longestDrive', 'Longest drive')}
+                value={hasReading(stats?.longest_drive_record?.value) ? `${fmtNumber(fromKm(stats.longest_drive_record.value))} ${distanceUnit}` : '—'}
+                date={stats?.longest_drive_record?.date}
+                icon={<Icon icon={Car} size="lg" className={typography.color.secondary} />}
+              />
+              <RecordCard
+                title={t('lifetime.highestSpeed', 'Highest speed')}
+                value={hasReading(stats?.highest_speed_record?.value) ? `${fmtNumber(fromKmh(stats.highest_speed_record.value))} ${speedUnit}` : '—'}
+                date={stats?.highest_speed_record?.date}
+                icon={<Icon icon={Gauge} size="lg" className={typography.color.secondary} />}
+              />
+              <RecordCard
+                title={t('lifetime.biggestCharge', 'Biggest charge')}
+                value={hasReading(stats?.max_charge_record?.value) ? `${fmtNumber(stats.max_charge_record.value)} kWh` : '—'}
+                date={stats?.max_charge_record?.date}
+                icon={<Icon icon={BatteryCharging} size="lg" className={typography.color.secondary} />}
+              />
             </Grid>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noData', 'No driving data yet')} />
-          )}
-        </GlassPanel>
+          </SectionCard>
+          ) },
+          { id: 'lifetime-activity-summary', size: 'third', content: (
+          <LifetimeContextBrief mode="activity" stats={stats} source={source} onRetry={retry} />
+          ) },
+        ]} />
       </FadeIn>
 
-      {/* ── Personal Records ─────────────────────────────────────── */}
+      {/* ── Achievement Gallery — full-width detail band ─────────── */}
       <FadeIn delay={0.25}>
-        <GlassPanel className="mt-6 p-6">
-          <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4 flex items-center gap-2">
-            <Award className="h-5 w-5 text-yellow-400" />
-            {t('lifetime.personalRecords', 'Personal Records')}
-          </h2>
-          {stats ? (
-            <Grid cols={{ default: 1, md: 3 }} gap={4}>
-              <RecordCard
-                title={t('lifetime.longestDrive', 'Longest Drive')}
-                value={`${fmtNumber(fromKm(stats.longest_drive_record?.value ?? 0), 1)} ${distanceUnit}`}
-                date={stats.longest_drive_record?.date}
-                icon={<Car className="h-5 w-5 text-cyan-400" />}
-              />
-              <RecordCard
-                title={t('lifetime.highestSpeed', 'Highest Speed')}
-                value={`${fmtNumber(fromKmh(stats.highest_speed_record?.value ?? 0), 0)} ${speedUnit}`}
-                date={stats.highest_speed_record?.date}
-                icon={<Gauge className="h-5 w-5 text-red-400" />}
-              />
-              <RecordCard
-                title={t('lifetime.biggestCharge', 'Biggest Charge')}
-                value={`${fmtNumber(stats.max_charge_record?.value ?? 0, 1)} kWh`}
-                date={stats.max_charge_record?.date}
-                icon={<BatteryCharging className="h-5 w-5 text-green-400" />}
-              />
-            </Grid>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noData', 'No driving data yet')} />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Activity Summary ─────────────────────────────────────── */}
-      <FadeIn delay={0.3}>
-        <GlassPanel className="mt-6 p-6">
-          <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-4 flex items-center gap-2">
-            <Clock className="h-5 w-5 text-sky-400" />
-            {t('lifetime.activitySummary', 'Activity Summary')}
-          </h2>
-          {stats ? (
-            <Grid cols={{ default: 2, md: 4 }} gap={4}>
-              <MiniStat
-                label={t('lifetime.mostActiveDay', 'Most Active Day')}
-                value={stats.most_active_day_of_week || '—'}
-              />
-              <MiniStat
-                label={t('lifetime.mostActiveHour', 'Peak Hour')}
-                value={stats.most_active_hour != null
-                  ? `${stats.most_active_hour}:00`
-                  : '—'}
-              />
-              <MiniStat
-                label={t('lifetime.daysOnRoad', 'Days on Road')}
-                value={fmtNumber(stats.days_on_road, 1)}
-              />
-              <MiniStat
-                label={t('lifetime.avgEfficiency', 'Avg Efficiency')}
-                value={stats.avg_efficiency_wh_km > 0
-                  ? `${fmtNumber(stats.avg_efficiency_wh_km, 0)} Wh/km`
-                  : '—'}
-                help={{
-                  i18nKey: 'help.lifetime.avgEfficiency',
-                  defaultValue:
-                    'Average energy used per unit distance across the whole driving history (Wh/km). Lower is better — temperature, speed, and terrain are the main drivers.',
-                }}
-              />
-            </Grid>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noData', 'No driving data yet')} />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Achievement Gallery ──────────────────────────────────── */}
-      <FadeIn delay={0.35}>
-        <GlassPanel className="mt-6 p-6">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <Trophy className="h-5 w-5 text-yellow-400" />
-              {t('lifetime.achievements', 'Achievements')}
-            </h2>
-            <span className="text-sm text-[var(--text-muted)]">
-              {unlockedCount}/{achievements.length} {t('lifetime.unlocked', 'unlocked')}
-            </span>
-          </div>
-          {achievements.length > 0 ? (
-            <StaggerContainer className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+        <LayoutCard title={t('lifetime.achievements', 'Achievements')}
+          actions={<Caption>
+            {stats?.achievements != null ? `${unlockedCount}/${achievements.length}` : '—/—'} {t('lifetime.unlocked', 'unlocked')}
+          </Caption>}
+        >
+          <SourceContent state={sectionState(achievements.length === 0)}
+            label={t('lifetime.achievements', 'Achievements')}
+            emptyMessage={t('lifetime.noAchievements', 'Start driving to unlock achievements')}
+            errorMessage={t('error.loadFailed', 'Failed to load data')}
+            error={error} errorRecovery={{ onRetry: retry }}
+            loadingContent={<Skeleton height={200} />}
+          >
+            <StaggerContainer className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 3xl:grid-cols-8">
               {achievements.map(a => {
                 const isPulsing = pulsedId === a.id;
                 return (
@@ -389,13 +355,10 @@ export default function LifetimeStatsPage() {
                         if (node) badgeRefs.current.set(a.id, node);
                         else badgeRefs.current.delete(a.id);
                       }}
-                      className={
-                        isPulsing
-                          ? (reduceMotion
-                              ? 'rounded-xl ring-2 ring-yellow-400/80'
-                              : 'rounded-xl ring-2 ring-yellow-400/80 animate-pulse')
-                          : 'rounded-xl'
-                      }
+                      className={cn(
+                        'rounded-xl',
+                        isPulsing && cn('ring-2', neonColorMap.cyan.ring),
+                      )}
                       data-achievement-id={a.id}
                     >
                       <AchievementBadge achievement={a} size="md" />
@@ -404,111 +367,9 @@ export default function LifetimeStatsPage() {
                 );
               })}
             </StaggerContainer>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('lifetime.noAchievements', 'Start driving to unlock achievements')} />
-          )}
-        </GlassPanel>
+          </SourceContent>
+        </LayoutCard>
       </FadeIn>
-    </PageContainer>
-  );
-}
-
-/* ── Sub-components ───────────────────────────────────────────────── */
-
-function FunFactCard({ icon, value, unit, label }: {
-  icon: React.ReactNode; value: string; unit: string; label: string;
-}) {
-  return (
-    <div className="flex items-center gap-3 rounded-lg bg-white/[0.03] p-3">
-      {icon}
-      <div>
-        <p className="text-xl font-bold text-[var(--text-primary)]">
-          {value}<span className="text-sm text-[var(--text-muted)] ml-1">{unit}</span>
-        </p>
-        <p className="text-xs text-[var(--text-muted)]">{label}</p>
-      </div>
-    </div>
-  );
-}
-
-function SavingsBar({ evCost, gasCost, savings, co2Kg }: {
-  evCost: number; gasCost: number; savings: number; co2Kg: number;
-}) {
-  const { t } = useTranslation();
-  const maxCost = Math.max(evCost, gasCost, 1);
-  const evPct = Math.round((evCost / maxCost) * 100);
-  const gasPct = Math.round((gasCost / maxCost) * 100);
-
-  return (
-    <div className="space-y-4">
-      <div>
-        <div className="flex justify-between text-sm mb-1">
-          <span className="text-green-400">{t('lifetime.electricCost', 'Electric Cost')}</span>
-          <Currency value={evCost} className="text-[var(--text-secondary)]" />
-        </div>
-        <div className="h-6 rounded-full bg-white/[0.05] overflow-hidden">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-green-500 to-emerald-400 transition-all duration-slow"
-            style={{ width: `${evPct}%` }}
-          />
-        </div>
-      </div>
-      <div>
-        <div className="flex justify-between text-sm mb-1">
-          <span className="text-red-400">{t('lifetime.gasCost', 'Gasoline Equivalent')}</span>
-          <Currency value={gasCost} className="text-[var(--text-secondary)]" />
-        </div>
-        <div className="h-6 rounded-full bg-white/[0.05] overflow-hidden">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-red-500 to-orange-400 transition-all duration-slow"
-            style={{ width: `${gasPct}%` }}
-          />
-        </div>
-      </div>
-      <div className="flex items-center justify-between pt-2 border-t border-white/[0.06]">
-        <span className="text-green-400 font-semibold text-lg">
-          {t('lifetime.youSaved', 'You saved')} <Currency value={savings} />
-        </span>
-        <span className="text-sm text-[var(--text-muted)]">
-          {fmtNumber(co2Kg, 0)} kg CO₂ {t('lifetime.avoided', 'avoided')}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-function RecordCard({ title, value, date, icon }: {
-  title: string; value: string; date: string | null | undefined; icon: React.ReactNode;
-}) {
-  const { formatDate: fmtDate } = useDateFormat();
-  return (
-    <div className="flex items-center gap-4 rounded-lg bg-white/[0.03] p-4">
-      {icon}
-      <div>
-        <p className="text-xs text-[var(--text-muted)]">{title}</p>
-        <p className="text-lg font-bold text-[var(--text-primary)]">{value}</p>
-        {date && (
-          <p className="text-xs text-[var(--text-muted)]">{fmtDate(date)}</p>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function MiniStat({ label, value, help }: { label: string; value: string; help?: HelpTooltipProps }) {
-  return (
-    <div className="rounded-lg bg-white/[0.03] p-3 text-center">
-      <p className="mb-1 inline-flex items-center gap-1 text-xs text-[var(--text-muted)]">
-        <span>{label}</span>
-        {help && (
-          <HelpTooltip
-            size="xs"
-            {...help}
-            ariaLabel={help.ariaLabel ?? `More info about ${label}`}
-          />
-        )}
-      </p>
-      <p className="text-lg font-semibold text-[var(--text-primary)]">{value}</p>
-    </div>
+    </PageLayout>
   );
 }

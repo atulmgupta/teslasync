@@ -1,20 +1,32 @@
 import { type ReactNode, type HTMLAttributes } from 'react'
+import { useTranslation } from 'react-i18next'
 import { cn } from '../../lib/cn'
+import { Button } from '@/components/ui/runtime'
+import { Text } from '@/components/ui/Typography'
+import { severityTokens } from '@/lib/tokens'
 import { X } from 'lucide-react'
 
-interface AlertBannerProps extends HTMLAttributes<HTMLDivElement> {
-  variant: 'info' | 'success' | 'warning' | 'danger'
+export type AlertVariant = 'info' | 'success' | 'warning' | 'danger'
+
+export interface AlertBannerProps extends HTMLAttributes<HTMLDivElement> {
+  variant: AlertVariant
   title?: string
   children: ReactNode
   onClose?: () => void
   icon?: ReactNode
+  /**
+   * Accessible label for the dismiss control. Defaults to a translated
+   * "Dismiss"; pass a more specific label (e.g. "Dismiss offline warning")
+   * when several banners can share the screen.
+   */
+  closeLabel?: string
 }
 
-const alertVariantMap: Record<string, { border: string; bg: string; text: string; titleText: string }> = {
-  info:    { border: 'border-neon-cyan/20',   bg: 'bg-neon-cyan/5',   text: 'text-neon-cyan/80',   titleText: 'text-neon-cyan' },
-  success: { border: 'border-neon-green/20',  bg: 'bg-neon-green/5',  text: 'text-neon-green/80',  titleText: 'text-neon-green' },
-  warning: { border: 'border-neon-amber/20',  bg: 'bg-neon-amber/5',  text: 'text-neon-amber/80',  titleText: 'text-neon-amber' },
-  danger:  { border: 'border-neon-red/20',    bg: 'bg-neon-red/5',    text: 'text-neon-red/80',    titleText: 'text-neon-red' },
+const alertVariantMap = {
+  info: severityTokens.info,
+  success: severityTokens.success,
+  warning: severityTokens.warn,
+  danger: severityTokens.critical,
 }
 
 /**
@@ -36,19 +48,29 @@ const alertVariantMap: Record<string, { border: string; bg: string; text: string
  * (`@/components/feedback`). It wraps AlertBanner with the right copy,
  * threshold, and `useLiveConnection` wiring.
  */
-export function AlertBanner({ variant, title, children, onClose, icon, className, ...props }: AlertBannerProps) {
-  const v = alertVariantMap[variant]
+export function AlertBanner({ variant, title, children, onClose, icon, className, closeLabel, ...props }: AlertBannerProps) {
+  const { t } = useTranslation()
+  const v = alertVariantMap[variant] ?? alertVariantMap.info
   return (
-    <div className={cn('flex items-start gap-3 rounded-xl border p-4 backdrop-blur-sm', v.border, v.bg, className)} {...props}>
-      {icon && <div className={cn('shrink-0 mt-0.5', v.titleText)}>{icon}</div>}
-      <div className="flex-1 min-w-0">
-        {title && <p className={cn('text-sm font-medium', v.titleText)}>{title}</p>}
-        <div className={cn('text-xs', v.text, title && 'mt-0.5')}>{children}</div>
+    <div className={cn('flex min-w-0 items-start gap-3 rounded-panel border p-4 shadow-none forced-colors:bg-[Canvas] forced-colors:border-[CanvasText] forced-colors:text-[CanvasText]', v.border, v.bg, className)} {...props}>
+      {icon && <div className={cn('shrink-0 mt-0.5 forced-colors:text-[CanvasText]', v.fg)} aria-hidden>{icon}</div>}
+      <div className="flex-1 min-w-0 break-words">
+        {title && <Text as="p" size="sm" weight="semibold" color="primary" className="forced-colors:text-[CanvasText]">{title}</Text>}
+        <Text as="div" variant="body" className={cn('leading-relaxed forced-colors:text-[CanvasText]', title && 'mt-1')}>{children}</Text>
       </div>
       {onClose && (
-        <button onClick={onClose} className={cn('shrink-0 rounded-lg p-1.5 transition-colors hover:bg-white/[0.06]', v.text)}>
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={onClose}
+          aria-label={closeLabel ?? t('common.dismiss', 'Dismiss')}
+          className={cn(
+            'h-11 w-11 md:h-8 md:w-8 shrink-0 rounded-shape-sm p-0',
+          )}
+        >
+          <X className="h-4 w-4" aria-hidden />
+        </Button>
       )}
     </div>
   )

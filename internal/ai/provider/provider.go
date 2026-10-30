@@ -52,6 +52,9 @@ type Message struct {
 	// encoder iterates over both [Tool] (legacy) and [ToolCalls]
 	// (new) so callers can use either; dispatch sets ToolCalls.
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// ProviderState carries opaque, adapter-owned continuation items between
+	// tool turns. It is never serialized into API responses or stored history.
+	ProviderState json.RawMessage `json:"-"`
 }
 
 // ToolCall is the structural representation of a model-proposed tool
@@ -103,14 +106,21 @@ type ChatResponse struct {
 
 // Chunk is one frame of a streaming response from [Provider.Stream].
 //
-// Exactly one of Delta, ToolDelta, Done=true, or Err non-nil is set on
-// any single chunk. The producer closes the channel after the terminal
-// chunk (Done or Err); consumers MUST drain on cancellation.
+// Exactly one of Delta, ToolDelta, Done=true, or Err non-nil is set on any
+// single chunk. A Done chunk also carries normalized finish metadata and
+// best-effort token usage. ToolDelta always carries one complete, executable
+// tool call; provider adapters assemble vendor-specific argument fragments
+// before emitting it. The producer closes the channel after the terminal chunk
+// (Done or Err); consumers MUST drain on cancellation.
 type Chunk struct {
-	Delta     string
-	ToolDelta *ToolCall
-	Done      bool
-	Err       error
+	Delta         string
+	ToolDelta     *ToolCall
+	Done          bool
+	FinishReason  string
+	InputTokens   int
+	OutputTokens  int
+	Err           error
+	ProviderState json.RawMessage `json:"-"`
 }
 
 // EmbedRequest is the input to [Provider.Embed].

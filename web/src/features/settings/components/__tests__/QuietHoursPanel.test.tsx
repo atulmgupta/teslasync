@@ -16,13 +16,15 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 
 vi.mock('@/api/client', () => ({
   request: vi.fn(),
 }))
+
+
 
 vi.mock('react-i18next', async () => {
   const actual = await vi.importActual<typeof import('react-i18next')>('react-i18next')
@@ -120,6 +122,22 @@ describe('QuietHoursPanel', () => {
     expect(mockedRequest).toHaveBeenCalledTimes(1)
   })
 
+  it('requires confirmation before discarding an edited window', async () => {
+    mockedRequest.mockResolvedValueOnce({ windows: [] })
+    renderPanel()
+    fireEvent.click(await screen.findByTestId('quiet-hours-add'))
+    fireEvent.change(screen.getByLabelText('Start'), { target: { value: '22:00' } })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    const confirm = await screen.findByRole('dialog', { name: 'Unsaved changes' })
+    expect(screen.getByTestId('quiet-hours-form')).toBeInTheDocument()
+
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Discard changes' }))
+    await waitFor(() => {
+      expect(screen.queryByTestId('quiet-hours-form')).not.toBeInTheDocument()
+    })
+  })
+
   it('submits a valid payload via POST', async () => {
     mockedRequest
       .mockResolvedValueOnce({ windows: [] })
@@ -161,7 +179,9 @@ describe('QuietHoursPanel', () => {
     await waitFor(() => {
       expect(screen.getByTestId('quiet-hours-row-1')).toBeInTheDocument()
     })
-    fireEvent.click(screen.getByText('Delete'))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    const confirm = await screen.findByRole('dialog', { name: 'Delete this quiet-hours window?' })
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }))
     await waitFor(() => {
       expect(mockedRequest).toHaveBeenCalledWith(
         '/notifications/quiet-hours/1',

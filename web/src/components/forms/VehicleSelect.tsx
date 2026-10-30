@@ -2,10 +2,15 @@ import { useTranslation } from 'react-i18next';
 import { Car } from 'lucide-react';
 import { Select } from '@/components/ui';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import { useWorkspaceScope } from '@/hooks/useWorkspaceScope';
 import { cn } from '@/lib/cn';
+import {
+  WORKSPACE_SCOPED_CONTROL,
+  type WorkspaceScopedComponent,
+} from '@/lib/workspaceScope';
 
 /**
- * VehicleSelect — canonical per-page vehicle scope picker.
+ * VehicleSelect — fallback page vehicle picker for unmanaged or local scope.
  *
  * A drop-in `<Select>` wired to the global `useSelectedVehicle()` store.
  * Renders nothing when the fleet is empty (the page should already be
@@ -13,8 +18,8 @@ import { cn } from '@/lib/cn';
  * renders for fleets of ≥1 vehicle so the user has an explicit context
  * indicator even when they only own one car.
  *
- * Use this in `PageContainer.actions` BEFORE `<RangePicker>` so the
- * canonical action row reads `[Vehicle][RangePicker][...other]`.
+ * Managed routes use the workspace header instead; do not add this to new
+ * page actions when the header already owns vehicle selection.
  *
  * For multi-vehicle pickers (rule editors, alert scopes), use
  * {@link VehicleMultiSelect} instead.
@@ -30,6 +35,8 @@ export interface VehicleSelectProps {
   withIcon?: boolean;
   /** Test id forwarded to the `<select>`. Defaults to "vehicle-select". */
   'data-testid'?: string;
+  /** Use "local" only when this selection is intentionally independent of the shell vehicle. */
+  scope?: 'workspace' | 'local';
 }
 
 export function VehicleSelect({
@@ -38,11 +45,20 @@ export function VehicleSelect({
   id,
   withIcon = false,
   'data-testid': testId = 'vehicle-select',
+  scope = 'workspace',
 }: VehicleSelectProps) {
   const { t } = useTranslation();
+  const workspaceScope = useWorkspaceScope();
   const { vehicleId, vehicles, setVehicleId } = useSelectedVehicle();
 
-  if (vehicles.length === 0) return null;
+  if (
+    vehicles.length === 0 ||
+    (scope === 'workspace' &&
+      workspaceScope.managed &&
+      workspaceScope.vehicle)
+  ) {
+    return null;
+  }
 
   const options = vehicles.map((v) => ({
     value: String(v.id),
@@ -73,3 +89,7 @@ export function VehicleSelect({
     </div>
   );
 }
+
+(VehicleSelect as typeof VehicleSelect & WorkspaceScopedComponent)[
+  WORKSPACE_SCOPED_CONTROL
+] = 'vehicle';

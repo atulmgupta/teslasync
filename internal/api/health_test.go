@@ -1,11 +1,74 @@
 package api
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ev-dev-labs/teslasync/internal/resilience"
 	"github.com/sony/gobreaker"
 )
+
+func TestHealthHandlerIsProcessOnly(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+
+	HealthHandler()(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("body = %q, want process health response", rec.Body.String())
+	}
+}
+
+func TestHealthHandlerFailsForRestartRepairableProcessCheck(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+
+	HealthHandler(LivenessCheck{
+		Component: "mqtt_pipeline",
+		Check:     func() error { return errors.New("subscriber stopped") },
+	})(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+	if !strings.Contains(rec.Body.String(), "mqtt_pipeline unhealthy") {
+		t.Fatalf("body = %q, want failed process component", rec.Body.String())
+	}
+}
+
+func TestMQTTSystemStatusPrefersWatchdogState(t *testing.T) {
+	got := mqttSystemStatus(nil, map[string]*resilience.Component{
+		"mqtt": {
+			Status:      resilience.StatusDegraded,
+			ConsecFails: 4,
+			LastError:   "Fleet Telemetry MQTT subscriber is not connected and subscribed",
+		},
+	})
+
+	if got.Status != "degraded" {
+		t.Errorf("status = %q, want degraded", got.Status)
+	}
+	if got.ConsecFails != 4 {
+		t.Errorf("consecutive failures = %d, want 4", got.ConsecFails)
+	}
+	if got.LastError != "Fleet Telemetry MQTT subscriber is not connected and subscribed" {
+		t.Errorf("last error = %q, want subscriber health error", got.LastError)
+	}
+}
+
+func TestMQTTSystemStatusWithoutWatchdogOrClientIsDisabled(t *testing.T) {
+	got := mqttSystemStatus(nil, nil)
+	if got.Status != "disabled" {
+		t.Errorf("status = %q, want disabled", got.Status)
+	}
+}
 
 // TestUpstreamBreaker_ResetAt_TracksOpenTransition asserts that the
 // observer pins the open timestamp on the first call where the breaker

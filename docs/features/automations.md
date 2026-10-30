@@ -36,14 +36,33 @@ An action chain is an ordered sequence of typed actions that runs on each fire. 
 
 - **Command** — any of the [sixty-five remote commands](/guide/remote-commands) (lock, start charging, set climate, flash lights, sentry on/off, etc.)
 - **Notification** — fan out to any configured notification channel (push, email, webhook, Discord, etc.)
-- **Wait** — pause for a duration before running the next action
+- **Wait** — `action_wait` with `duration_s`, an integer from 1 through 3600 SI seconds. The builder defaults to 30 seconds. Waits run in the saved action order, respect cancellation, and are simulated without sleeping in **Test run**. Save, readback, export, and import preserve the typed duration.
 - **HTTP webhook** — POST to an external URL with a templated payload (for home-automation bridges, IFTTT, n8n, Home Assistant, etc.)
 
 Actions run sequentially. If one fails, the chain stops and the failure is recorded. The retry policy is per-automation and capped — no infinite loops, no thundering herds.
 
+A `condition_time_window` combines its clock window with `days_of_week`
+(0 = Sunday through 6 = Saturday). Empty days allow every day. Equal clocks
+(`00:00` to `00:00`) represent an all-day weekday filter; an omitted timezone
+defaults to UTC. Same-day windows include the start and exclude the end.
+Overnight windows use the **current local weekday**, including after midnight
+and across daylight-saving changes. Live execution and Test run use the same
+typed evaluator; the older JSON clock parser still rejects equal clocks.
+
+Geofence drafts retain the descriptive command names
+`cabin_overheat_protection_on` and `hvac_on` in storage, readback and history.
+The typed executor delegates these to the existing Tesla adapter's `cop_on`
+and `climate_on` commands respectively; no new Tesla endpoint is introduced.
+
+Migration `000255_automation_action_wait` must be applied before upgrading the
+API and workers. Enable wait-containing rules only after every reader/worker
+has upgraded. On binary rollback, disable those rules and leave the additive
+schema applied. Explicit schema rollback deletes wait steps and durations:
+export the rules first. PostgreSQL retains the unused enum label.
+
 ## Quick-start templates
 
-TeslaSync ships **twenty built-in presets** so you don't have to start from a blank canvas. They cover the patterns we see most often:
+TeslaSync ships **twenty built-in presets** so you don't have to start from a blank canvas. In **Automations**, expand Quick Start Templates to search by name or description and filter by the wrapping, counted category buttons. Open **Manage rules** for **Automation Rules**, where geofence routines sit alongside your rules: choose an enabled place before installing an arrival or departure routine. They cover the patterns we see most often:
 
 | Category   | Presets                                                                                                       |
 | ---------- | ------------------------------------------------------------------------------------------------------------- |
@@ -54,6 +73,8 @@ TeslaSync ships **twenty built-in presets** so you don't have to start from a bl
 | Lifecycle  | Close Windows When Vehicle Sleeps · Wake Vehicle Daily at 4 AM · Flash Lights on Wake                         |
 
 Each preset installs as an editable typed automation — change the schedule, swap the action, add a condition. Presets are a starting point, not a black box.
+
+The rule builder keeps each action on its own row with command and action type controls separated. Charge-limit, charging-current, and cabin-temperature commands offer labeled numeric inputs; arbitrary command parameters remain available under **Advanced parameters (JSON)**. Changing a command clears parameters belonging to the previous command. If a geofence trigger has no places to select, **Manage places** links to the place setup page.
 
 ## Helix natural-language drafting
 
@@ -71,11 +92,11 @@ Two automations that both try to **start charging at 11 PM** would race. Two aut
 
 The conflict view links to the offending rule so you can edit, disable, or accept the collision with a documented reason.
 
-## Live activity feed
+## Execution history
 
-Every automation execution is appended to the **Recent Activity** feed at the bottom of the Automations page. The feed streams live over SSE (with the usual polling fallback) and shows: which automation fired, which trigger matched, which actions succeeded or failed, and how long each took. You can click through to the per-execution detail with the action graph, the resolved parameters, and any error payloads.
+Open **Automation History** from the Automation navigation group to browse all recorded executions, not just the latest page. The shared header **View settings** date range applies to the history list, completed-run totals, and activity chart; filter by rule or outcome, page through older results, and open an execution for its action results and vehicle-state transitions. The Automations page continues to show which rules are firing live, without the old limited Recent Activity card.
 
-The same data is queryable through `GET /api/v1/automations/{id}/executions` — handy for grafana dashboards, audit exports, or wiring your own observability.
+`GET /api/v1/automations/history` and `GET /api/v1/automations/{id}/history` accept `limit`, `offset`, `status`, `since`, and `until`. Date-only `until` includes the full UTC day; RFC3339 `until` is an exclusive instant. Responses contain paginated `items`, total count, filtered `summary`, and UTC daily/status `trend` buckets computed over the full matching range, not only the loaded page.
 
 ## Failure handling
 

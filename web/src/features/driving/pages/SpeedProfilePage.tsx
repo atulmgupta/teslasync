@@ -1,61 +1,78 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Gauge, Zap, TrendingUp, Car } from 'lucide-react';
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel } from '@/components/ui/GlassPanel';
+import { Gauge, Zap, TrendingUp, Car, Activity } from 'lucide-react';
+
+import { PageLayout } from '@/components/layout';
+import { GlassPanel, PanelTitle, SectionTitle, Text, Caption } from '@/components/ui';
 import {
-  ChartContainer, ChartTooltip,
+  ChartTooltip,
   BarChart, Bar, ScatterChart, Scatter,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
+  LinearGauge, EmbeddedChart, axisTick,
 } from '@/components/charts';
-import { RadialGauge } from '@/components/charts/RadialGauge';
-import { FadeIn } from '@/components/motion/FadeIn';
-import { StaggerContainer } from '@/components/motion/StaggerContainer';
-import { StaggerItem } from '@/components/motion/StaggerItem';
-import { EmptyState } from '@/components/feedback/EmptyState';
-import { RangePicker, VehicleSelect } from '@/components/forms';
+import type { StatMetric } from '@/components/data-display/stat-reference';
+import { DrivingSummaryBrief } from '../components/operationalbrief-n-z/DrivingSummaryBrief';
+import { DynamicsPausedNotice } from '../components/driving-dynamics-modernization/DynamicsPausedNotice';
+import { FadeIn } from '@/components/motion';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning, SectionErrorBoundary } from '@/components/feedback';
+import { useDataState } from '@/hooks/useDataState';
+
+
 import { useRangeState } from '@/hooks/useRangeState';
-import { useSpeedProfile, useDrives } from '@/api/hooks/useDriving';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { useSpeedProfile, useDriveCalendarHistory } from '@/api/hooks/useDriving';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useUnits } from '@/hooks/useUnits';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { cn } from '@/lib/cn';
-import { fmtNumber } from '@/lib/numberFormat';
-import type { Drive } from '@/types/driving';
-import { convertSpeedFromSI } from '@/lib/unitConversion';
+import { getChartFontFamily, getChartFontSize } from '@/lib/chartTypography';
+
+import { getEfficiency } from '@/lib/drivesAggregation';
+import { neonColorMap, type NeonColor } from '@/lib/tokens';
+import { convertSpeedFromSI, convertSpeedToSI, convertEfficiencyFromSI } from '@/lib/unitConversion';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                           */
 /* ------------------------------------------------------------------ */
 
-function bucketColor(range: string): string {
-  if (range.startsWith('0') || range.includes('15')) return '#10b981';
-  if (range.startsWith('30') || range.includes('45')) return '#00f0ff';
-  if (range.startsWith('60') || range.includes('75')) return '#f59e0b';
-  return '#ef4444';
+/** Map a speed-bucket label to a semantic accent (chip neon + chart fill). */
+export function bucketAccent(range: string): { neon: NeonColor; fill: string } {
+  if (range.startsWith('0') || range.includes('15')) return { neon: 'green', fill: 'var(--semantic-success)' };
+  if (range.startsWith('30') || range.includes('45')) return { neon: 'cyan', fill: 'var(--semantic-info)' };
+  if (range.startsWith('60') || range.includes('75')) return { neon: 'amber', fill: 'var(--semantic-warning)' };
+  return { neon: 'red', fill: 'var(--semantic-danger)' };
 }
 
-function bucketTextClass(range: string): string {
-  if (range.startsWith('0') || range.includes('15')) return 'text-emerald-500';
-  if (range.startsWith('30') || range.includes('45')) return 'text-cyan-400';
-  if (range.startsWith('60') || range.includes('75')) return 'text-amber-500';
-  return 'text-red-500';
+export function bucketIcon(range: string) {
+  if (range.includes('30') || range.startsWith('0')) return <Car className="h-4 w-4" aria-hidden="true" />;
+  if (range.includes('60') || range.includes('90')) return <TrendingUp className="h-4 w-4" aria-hidden="true" />;
+  return <Gauge className="h-4 w-4" aria-hidden="true" />;
 }
 
-function categoryIcon(range: string): React.ReactNode {
-  if (range.includes('30') || range.startsWith('0')) return <Car className="h-5 w-5 text-green-400" />;
-  if (range.includes('60') || range.includes('90')) return <TrendingUp className="h-5 w-5 text-cyan-400" />;
-  return <Gauge className="h-5 w-5 text-amber-400" />;
+/** Toned 300-level accent for an efficiency figure (lower Wh = better). */
+export function efficiencyClass(eff: number): string {
+  if (eff < 160) return neonColorMap.green.text;
+  if (eff < 220) return neonColorMap.amber.text;
+  return neonColorMap.red.text;
 }
 
-function getEfficiency(drive: Drive): number | null {
-  if (!(drive.distanceM > 0)) return null;
-  if (drive.energyUsedWh != null && drive.energyUsedWh > 0) {
-    return drive.energyUsedWh / (drive.distanceM / 1000);
-  }
-  const battUsed = (drive.startBatteryPct ?? 0) - (drive.endBatteryPct ?? 0);
-  if (battUsed > 0) return (battUsed * 0.75 * 1000) / (drive.distanceM / 1000);
-  return null;
+export { getEfficiency };
+
+/**
+ * Efficiency bands for the scatter. Thresholds stay in raw SI (Wh/km) so a
+ * drive's band never depends on the viewer's distance unit; only the legend
+ * text converts them for display.
+ */
+export const EFFICIENCY_BANDS = [
+  { id: 'efficient', maxWhPerKm: 140, color: 'var(--semantic-success)', chip: 'bg-[var(--semantic-success)]', labelKey: 'speedProfile.efficient', fallback: 'Efficient' },
+  { id: 'typical', maxWhPerKm: 200, color: 'var(--semantic-info)', chip: 'bg-[var(--semantic-info)]', labelKey: 'speedProfile.typical', fallback: 'Typical' },
+  { id: 'moderate', maxWhPerKm: 260, color: 'var(--semantic-warning)', chip: 'bg-[var(--semantic-warning)]', labelKey: 'speedProfile.moderate', fallback: 'Moderate' },
+  { id: 'high', maxWhPerKm: Number.POSITIVE_INFINITY, color: 'var(--semantic-danger)', chip: 'bg-[var(--semantic-danger)]', labelKey: 'speedProfile.highConsumption', fallback: 'High consumption' },
+] as const;
+
+export function efficiencyBand(whPerKm: number) {
+  return EFFICIENCY_BANDS.find((band) => whPerKm < band.maxWhPerKm) ?? EFFICIENCY_BANDS[EFFICIENCY_BANDS.length - 1];
 }
 
 /* ------------------------------------------------------------------ */
@@ -63,280 +80,548 @@ function getEfficiency(drive: Drive): number | null {
 /* ------------------------------------------------------------------ */
 
 export default function SpeedProfilePage() {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
   usePageTitle(t('speedProfile.title', 'Speed Profile'));
 
   const { vehicleId } = useSelectedVehicle();
   const vehicleIdStr = vehicleId != null ? String(vehicleId) : undefined;
 
-  const { start, end, setRange } = useRangeState({
-    persistKey: 'speed-profile.range',
-    defaultPresetId: 'all',
-  });
+  const { tz } = useDateFormat();
+  const { start, end, startInstant, endInstantExclusive } = useRangeState({ timezone: tz });
 
-  const { data, isLoading, error } = useSpeedProfile(vehicleIdStr, start, end);
-  const { data: allDrives } = useDrives(vehicleIdStr);
-
-  // Narrow the drives feeding the per-bucket efficiency table and the
-  // scatter plot to the picked window so they stay visually consistent
-  // with the backend-side distribution/categories windows.
-  const drives = useMemo(() => {
-    if (!allDrives?.length) return allDrives;
-    const startMs = new Date(`${start}T00:00:00`).getTime();
-    const endMs = new Date(`${end}T23:59:59.999`).getTime();
-    return allDrives.filter((d) => {
-      if (!d.startTs) return false;
-      const t = new Date(d.startTs).getTime();
-      return t >= startMs && t <= endMs;
-    });
-  }, [allDrives, start, end]);
+  const profileQuery = useSpeedProfile(vehicleIdStr, startInstant, endInstantExclusive);
+  const drivesQuery = useDriveCalendarHistory(vehicleIdStr, startInstant, endInstantExclusive);
+  const profileState = useDataState(profileQuery, { provenance: 'historical' });
+  const drivesState = useDataState(drivesQuery, { provenance: 'historical' });
+  const missingSelection = vehicleId == null;
+  const data = missingSelection ? undefined : profileState.data;
+  const allDrives = missingSelection ? undefined : drivesState.data;
+  const profilePaused = !missingSelection && !profileState.hasData
+    && profileState.isRefreshBlocked && !profileState.fatalError;
+  const drivesPaused = !missingSelection && !drivesState.hasData
+    && drivesState.isRefreshBlocked && !drivesState.fatalError;
+  const isLoading = !missingSelection && profileState.status === 'initial' && !profilePaused;
+  const drivesLoading = !missingSelection && drivesState.status === 'initial' && !drivesPaused;
+  const error = missingSelection ? null : profileState.fatalError;
+  const drivesError = missingSelection ? null : drivesState.fatalError;
+  const { refetch } = profileQuery;
+  const { refetch: refetchDrives } = drivesQuery;
 
   const { unitPrefs } = useUnits();
-  const toSpeedDisplay = (value: number) => convertSpeedFromSI(value, unitPrefs.speed);
-
   const speedUnit = unitPrefs.speed;
   const efficiencyUnit = unitPrefs.distance === 'mi' ? 'Wh/mi' : 'Wh/km';
-  const toEfficiencyDisplay = (whPerKm: number) => unitPrefs.distance === 'mi' ? whPerKm * 1.609344 : whPerKm;
+  const chartTick = { ...axisTick, fontFamily: getChartFontFamily(), fontSize: getChartFontSize() };
+
+  const toSpeedDisplay = useCallback(
+    (value: number) => convertSpeedFromSI(value, unitPrefs.speed),
+    [unitPrefs.speed],
+  );
+  const toEfficiencyDisplay = useCallback(
+    (whPerKm: number) => convertEfficiencyFromSI(whPerKm, unitPrefs.distance),
+    [unitPrefs.distance],
+  );
+
+  // Narrow the drives feeding the scatter + per-bucket efficiency table to the
+  // picked window so they stay visually consistent with the backend-side
+  // distribution window.
+  const drives = useMemo(() => {
+    const list = allDrives ?? [];
+    if (list.length === 0) return list;
+    const startMs = Date.parse(startInstant);
+    const endMs = Date.parse(endInstantExclusive);
+    return list.filter((d) => {
+      if (!d.startTs) return false;
+      const ts = new Date(d.startTs).getTime();
+      return ts >= startMs && ts < endMs;
+    });
+  }, [allDrives, startInstant, endInstantExclusive]);
+  const authoritativeNoDrives = drivesState.hasData && allDrives?.length === 0;
+  const sampleNoMatch = (allDrives?.length ?? 0) > 0 && drives.length === 0;
+
+  const totalReadings = useMemo(
+    () => (data?.distribution ?? []).reduce((s, b) => s + (b.readings ?? 0), 0),
+    [data],
+  );
+
+  const distributionChartData = useMemo(
+    () =>
+      (data?.distribution ?? []).map((b) => ({
+        range: b.speedBucket ?? b.speed_bucket ?? '',
+        readings: b.readings ?? 0,
+      })),
+    [data],
+  );
+
+  const buckets = useMemo(
+    () =>
+      (data?.distribution ?? []).map((b) => {
+        const range = b.speedBucket ?? b.speed_bucket ?? '';
+        const readings = b.readings ?? 0;
+        return {
+          range,
+          readings,
+          pct: totalReadings > 0 ? (readings / totalReadings) * 100 : 0,
+        };
+      }),
+    [data, totalReadings],
+  );
 
   /* ---- Speed vs Efficiency scatter from drives ---- */
   const scatterData = useMemo(() => {
-    if (!drives) return [];
-    return drives
-      .filter((d) => d.avgSpeedMps && getEfficiency(d))
-      .map((d) => {
-        const eff = toEfficiencyDisplay(getEfficiency(d)!);
-        return {
-          speed: Math.round(toSpeedDisplay(d.avgSpeedMps!)),
-          efficiency: Math.round(eff),
-          color: eff < 140 ? '#10b981' : eff < 200 ? '#00f0ff' : eff < 260 ? '#f59e0b' : '#ef4444',
-        };
+    const points: { speed: number; efficiency: number; color: string }[] = [];
+    for (const d of drives) {
+      const raw = getEfficiency(d);
+      if (d.avgSpeedMps == null || !Number.isFinite(d.avgSpeedMps)
+        || raw == null || !Number.isFinite(raw)) continue;
+      const eff = toEfficiencyDisplay(raw);
+      points.push({
+        speed: toSpeedDisplay(d.avgSpeedMps),
+        efficiency: eff,
+        color: efficiencyBand(raw).color,
       });
+    }
+    return points;
   }, [drives, toSpeedDisplay, toEfficiencyDisplay]);
 
   /* ---- Per-bucket efficiency from drives ---- */
   const bucketEfficiency = useMemo(() => {
-    if (!drives) return new Map<string, { avgEff: number; avgSpeedMps: number }>();
-    const map = new Map<string, { totalEff: number; totalSpdMps: number; count: number }>();
+    const acc = new Map<string, { totalEff: number; totalSpdMps: number; count: number }>();
     const ranges = data?.distribution ?? [];
     drives.forEach((d) => {
-      if (d.avgSpeedMps == null) return;
+      if (d.avgSpeedMps == null || !Number.isFinite(d.avgSpeedMps)) return;
       const eff = getEfficiency(d);
-      if (!eff) return;
-      // Bucket label literals ("0-15", "15-30", ...) are in the user's
-      // display speed unit, so compare against the converted value while
-      // accumulating the SI value (m/s) for later conversion at display.
-      const speedDisplay = toSpeedDisplay(d.avgSpeedMps);
+      if (eff == null || !Number.isFinite(eff)) return;
+      // The source distribution uses fixed mph bands, independently of viewer
+      // preferences. Convert the band edges to SI once and compare in
+      // meters per second; retain raw SI accumulators and convert
+      // averages only when displaying them.
       for (const r of ranges) {
         const bucket = r.speedBucket ?? r.speed_bucket ?? '';
         const parts = bucket.match(/(\d+)/g);
         if (!parts) continue;
-        const lo = Number(parts[0]);
-        const hi = parts.length > 1 ? Number(parts[1]) : 999;
-        if (speedDisplay >= lo && speedDisplay < hi) {
-          const existing = map.get(bucket) ?? { totalEff: 0, totalSpdMps: 0, count: 0 };
+        const loMps = convertSpeedToSI(Number(parts[0]), 'mph');
+        const hiMps = parts.length > 1 ? convertSpeedToSI(Number(parts[1]), 'mph') : Number.POSITIVE_INFINITY;
+        if (d.avgSpeedMps >= loMps && d.avgSpeedMps < hiMps) {
+          const existing = acc.get(bucket) ?? { totalEff: 0, totalSpdMps: 0, count: 0 };
           existing.totalEff += eff;
           existing.totalSpdMps += d.avgSpeedMps;
-          existing.count++;
-          map.set(bucket, existing);
+          existing.count += 1;
+          acc.set(bucket, existing);
           break;
         }
       }
     });
     const result = new Map<string, { avgEff: number; avgSpeedMps: number }>();
-    map.forEach((v, k) => {
-      result.set(k, { avgEff: v.totalEff / v.count, avgSpeedMps: v.totalSpdMps / v.count });
-    });
+    acc.forEach((v, k) =>
+      result.set(k, { avgEff: v.totalEff / v.count, avgSpeedMps: v.totalSpdMps / v.count }),
+    );
     return result;
-  }, [drives, data, toSpeedDisplay]);
+  }, [drives, data]);
+
+  const hasDistribution = distributionChartData.length > 0;
+  const profileRetained = !missingSelection && profileState.hasData
+    && (profileState.status === 'stale' || profileState.refreshError != null || profileState.isRefreshBlocked);
+  const drivesRetained = !missingSelection && drivesState.hasData
+    && (drivesState.status === 'stale' || drivesState.refreshError != null || drivesState.isRefreshBlocked);
+  const selectionMessage = t('driving.brief.selectVehicle', 'Select a vehicle');
+  const pausedMessage = t('dataSources.status.paused', 'Refresh paused');
+  const profilePlaceholder = missingSelection || profilePaused
+    ? <EmptyState message={missingSelection ? selectionMessage : pausedMessage}
+        actionTo={missingSelection ? { label: t('yearReview.goToVehicles', 'Go to vehicles'), to: '/vehicles' } : undefined}
+        action={!missingSelection ? { label: t('common.retry', 'Retry'), onClick: () => { void profileQuery.refetch(); } } : undefined} />
+    : null;
+  const drivesPlaceholder = missingSelection || drivesPaused
+    ? <EmptyState message={missingSelection ? selectionMessage : pausedMessage}
+        actionTo={missingSelection ? { label: t('yearReview.goToVehicles', 'Go to vehicles'), to: '/vehicles' } : undefined}
+        action={!missingSelection ? { label: t('common.retry', 'Retry'), onClick: () => { void drivesQuery.refetch(); } } : undefined} />
+    : null;
+  const driveValueStatus = missingSelection
+    ? selectionMessage
+    : drivesPaused
+      ? pausedMessage
+      : drivesLoading
+        ? t('driving.brief.loading', 'Loading source')
+        : drivesError || authoritativeNoDrives
+          ? t('common.unavailable', 'Unavailable')
+          : t('common.unknown', 'Unknown');
+
+  const displaySpeed = (mps: number | null | undefined) =>
+    mps != null && Number.isFinite(mps) ? toSpeedDisplay(mps) : null;
+  const gaugeSpeed = (mps: number | null | undefined) => {
+    const value = displaySpeed(mps);
+    return value != null ? Math.round(value) : null;
+  };
+  const summaryMetrics: readonly StatMetric[] = [
+    { metricId: 'speed', occurrenceId: 'average-speed', rawValue: data?.avgSpeedMps,
+      label: t('speedProfile.avgSpeed', 'Avg Speed') },
+    { metricId: 'speed', occurrenceId: 'peak-speed', rawValue: data?.peakSpeedMps,
+      label: t('speedProfile.peakSpeed', 'Peak Speed') },
+    { metricId: 'speed', occurrenceId: 'optimal-speed', rawValue: data?.optimalSpeedMps,
+      label: t('speedProfile.optimalSpeed', 'Optimal Speed') },
+    { metricId: 'count', occurrenceId: 'samples', rawValue: data ? totalReadings : null,
+      label: t('speedProfile.eligibleDrives', 'Eligible drives'),
+      context: !missingSelection && drivesState.hasData && !sampleNoMatch
+        ? t('speedProfile.drivesAnalyzed', '{{count}} drives analysed', { count: drives.length })
+        : t('speedProfile.brief.driveCoverageUnknown', 'Drive sample coverage is unavailable independently of the speed profile.') },
+  ];
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('speedProfile.title', 'Speed Profile')}
       subtitle={t('speedProfile.subtitle', 'Speed distribution and driving pattern analysis')}
-      error={error as Error | null}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start, end }}
-            onChange={setRange}
-            align="end"
-            triggerTestId="speed-profile-range"
-          />
-        </div>
-      }
-      loading={isLoading}
-
+      query={[profileQuery, drivesQuery]}
+      busy={!missingSelection && (profileQuery.isFetching || drivesQuery.isFetching)}
     >
-      {data ? (
+      {!missingSelection && (
         <>
-          {/* Hero gauges */}
-          <FadeIn>
-            <GlassPanel className="p-4 sm:p-6">
-              <div className="grid grid-cols-3 gap-4 sm:gap-6 items-center">
-                <RadialGauge
-                  value={Math.round(toSpeedDisplay(data.avgSpeedMps ?? 0))}
-                  max={Math.round(toSpeedDisplay(55.56))}
+          <StaleRefreshWarning state={profileState} label={t('speedProfile.title', 'Speed Profile')} />
+          <StaleRefreshWarning state={drivesState} label={t('speedProfile.effVsSpeed', 'Efficiency vs Speed')} />
+          <DynamicsPausedNotice state={profileState} label={t('speedProfile.title', 'Speed Profile')} />
+          <DynamicsPausedNotice state={drivesState} label={t('speedProfile.effVsSpeed', 'Efficiency vs Speed')} />
+        </>
+      )}
+      {/* 1 — KPI band */}
+      <FadeIn>
+        <SectionErrorBoundary name="SpeedProfileSummary">
+        <DrivingSummaryBrief
+          id="speed-profile-brief"
+          title={t('speedProfile.summaryAria', 'Speed summary metrics')}
+          description={t('speedProfile.brief.description', 'Recorded speed statistics and eligible-drive counts; efficiency evidence comes from a separate drive query.')}
+          metrics={summaryMetrics}
+          scope={`${start} — ${end}`}
+          provenance={t('speedProfile.brief.provenance', 'Speed-profile aggregate and returned vehicle drives; the server does not declare complete drive coverage.')}
+          loading={isLoading}
+          unavailable={missingSelection || !profileState.hasData}
+          retained={profileRetained}
+          sourceStatus={missingSelection ? selectionMessage : profileState.isRefreshBlocked && !error && !profileState.refreshError
+            ? t('dataSources.status.paused', 'Refresh paused')
+            : !profileState.hasData && !isLoading && !error
+              ? t('common.unknown', 'Unknown') : undefined}
+          actions={error ? <QueryError error={error} onRetry={() => refetch()} /> : undefined}
+        />
+        </SectionErrorBoundary>
+      </FadeIn>
+
+      {/* 2 — Hero bento: distribution chart + speed-envelope gauges */}
+      <FadeIn delay={0.1}>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5">
+          <GlassPanel className="p-4 sm:p-5 xl:col-span-2">
+            <SectionErrorBoundary name="SpeedProfileDistribution">
+            <PanelTitle className="mb-3">{t('speedProfile.distribution', 'Speed Distribution')}</PanelTitle>
+            <Caption className="mb-3 block">{t('speedProfile.sourceBucketUnit', 'Source speed buckets are in mph; averages use your selected units.')}</Caption>
+            <Caption className="mb-3 block">{t('speedProfile.countPopulation', 'Each count is one drive with a recorded average speed greater than zero in the selected vehicle and date range. Shares divide each bucket count by the total eligible-drive count, not by driving time or telemetry samples.')}</Caption>
+            {profilePlaceholder ? profilePlaceholder : error ? (
+              <QueryError error={error} onRetry={() => refetch()} />
+            ) : isLoading ? (
+              <Skeleton height={288} />
+            ) : !hasDistribution ? (
+              <EmptyState
+                icon={<Gauge className="h-8 w-8" aria-hidden="true" />}
+                message={profileState.hasData
+                  ? t('speedProfile.noDistribution', 'No speed distribution available yet')
+                  : t('common.unknown', 'Unknown')}
+                actionTo={{ label: t('speedProfile.browseDrives', 'Browse drives'), to: '/drives' }}
+              />
+            ) : (
+              <div className="h-64 sm:h-72 xl:h-80">
+                <EmbeddedChart
+                  title={t('speedProfile.distribution', 'Speed Distribution')}
+                  ariaLabel={t('speedProfile.distributionAria', 'Eligible-drive counts by average-speed bucket bar chart')}
+                  data={distributionChartData}
+                  dataColumns={[
+                    { key: 'range', label: t('speedProfile.buckets', 'Speed Buckets') },
+                    { key: 'readings', label: t('speedProfile.driveCount', 'Drive count'), kind: 'count' },
+                  ]}
+                  fluid
+                >
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={distributionChartData}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                      <XAxis dataKey="range" tick={chartTick} />
+                      <YAxis tick={chartTick} allowDecimals={false} />
+                      <Tooltip content={<ChartTooltip />} />
+                      <Bar dataKey="readings" name={t('speedProfile.driveCount', 'Drive count')} radius={[4, 4, 0, 0]}>
+                        {distributionChartData.map((b) => (
+                          <Cell key={b.range} fill={bucketAccent(b.range).fill} fillOpacity={0.75} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </EmbeddedChart>
+              </div>
+            )}
+            </SectionErrorBoundary>
+          </GlassPanel>
+
+          <GlassPanel className="p-4 sm:p-5 xl:col-span-1">
+            <SectionErrorBoundary name="SpeedProfileEnvelope">
+            <PanelTitle className="mb-1">{t('speedProfile.envelope', 'Speed Envelope')}</PanelTitle>
+            <Caption className="mb-3 block">
+              {t('speedProfile.envelopeHint', 'Average, peak and most-efficient speed')}
+            </Caption>
+            {profilePlaceholder ? profilePlaceholder : error ? (
+              <QueryError error={error} onRetry={() => refetch()} />
+            ) : isLoading ? (
+              <Skeleton height={160} />
+            ) : !data ? (
+              <EmptyState
+                icon={<Gauge className="h-8 w-8" aria-hidden="true" />}
+                message={t('common.unknown', 'Unknown')}
+                actionTo={{ label: t('speedProfile.browseDrives', 'Browse drives'), to: '/drives' }}
+              />
+            ) : (
+              <div className="grid grid-cols-3 items-start gap-1 sm:gap-2">
+                <LinearGauge
+                  value={gaugeSpeed(data.avgSpeedMps)}
+                  max={Math.max(1, Math.round(toSpeedDisplay(55.56)))}
                   label={t('speedProfile.avgSpeed', 'Avg Speed')}
                   unit={speedUnit}
-                  color="#00f0ff"
+                  tone="info"
+                  size={96}
                 />
-                <RadialGauge
-                  value={Math.round(toSpeedDisplay(data.peakSpeedMps ?? 0))}
-                  max={Math.round(toSpeedDisplay(69.44))}
+                <LinearGauge
+                  value={gaugeSpeed(data.peakSpeedMps)}
+                  max={Math.max(1, Math.round(toSpeedDisplay(69.44)))}
                   label={t('speedProfile.peakSpeed', 'Peak Speed')}
                   unit={speedUnit}
-                  color="#ef4444"
+                  tone="danger"
+                  size={96}
                 />
-                <RadialGauge
-                  value={Math.round(toSpeedDisplay(data.optimalSpeedMps ?? 0))}
-                  max={Math.round(toSpeedDisplay(55.56))}
+                <LinearGauge
+                  value={gaugeSpeed(data.optimalSpeedMps)}
+                  max={Math.max(1, Math.round(toSpeedDisplay(55.56)))}
                   label={t('speedProfile.optimalSpeed', 'Optimal Speed')}
                   unit={speedUnit}
-                  color="#10b981"
+                  tone="success"
+                  size={96}
                 />
               </div>
+            )}
+            </SectionErrorBoundary>
+          </GlassPanel>
+        </section>
+      </FadeIn>
+
+      {/* 3 — Per-bucket detail cards */}
+      <FadeIn delay={0.2}>
+        <section aria-label={t('speedProfile.buckets', 'Speed Buckets')}>
+          <SectionTitle className="mb-3">{t('speedProfile.buckets', 'Speed Buckets')}</SectionTitle>
+          <Caption className="mb-3 block">{t('speedProfile.sourceBucketUnit', 'Source speed buckets are in mph; averages use your selected units.')}</Caption>
+          {profilePlaceholder ? (
+            <GlassPanel className="p-4 sm:p-5">{profilePlaceholder}</GlassPanel>
+          ) : error ? (
+            <GlassPanel className="p-4 sm:p-5">
+              <QueryError error={error} onRetry={() => refetch()} />
             </GlassPanel>
-          </FadeIn>
-
-          {/* Speed distribution bar chart */}
-          <FadeIn>
-            {/* chart-a11y:no-table per-bucket detail cards (below) provide the same numbers in an accessible format */}
-            <ChartContainer
-              title={t('speedProfile.distribution', 'Speed Distribution')}
-              ariaLabel={t('speedProfile.distribution.aria', 'Speed-bucket time-share distribution bar chart')}
-              height={280}
-            >
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={(data.distribution ?? []).map((b) => {
-                  const range = b.speedBucket ?? b.speed_bucket ?? '';
-                  return { range, pct: b.readings ?? 0, count: b.readings ?? 0 };
-                })}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                  <XAxis dataKey="range" tick={{ fill: 'var(--text-muted)', fontSize: 9 }} />
-                  <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Bar dataKey="pct" name={`% ${t('speedProfile.timeSpent', 'time')}`} radius={[4, 4, 0, 0]}>
-                    {(data.distribution ?? []).map((b, i) => (
-                      <Cell key={i} fill={bucketColor(b.speedBucket ?? b.speed_bucket ?? '')} fillOpacity={0.7} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </ChartContainer>
-          </FadeIn>
-
-          {/* Speed bucket detail cards */}
-          <StaggerContainer className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            {(data.distribution ?? []).map((bucket) => {
-              const range = bucket.speedBucket ?? bucket.speed_bucket ?? '';
-              const totalReadings = (data.distribution ?? []).reduce((s, b) => s + (b.readings ?? 0), 0);
-              const pct = totalReadings > 0 ? ((bucket.readings ?? 0) / totalReadings) * 100 : 0;
-              const effData = bucketEfficiency.get(range);
-              return (
-                <StaggerItem key={range} className="h-full">
-                  <GlassPanel className="p-4 h-full flex flex-col">
-                    <div className="flex items-center gap-2 mb-2">
-                      {categoryIcon(range)}
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">{range}</span>
+          ) : isLoading ? (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <Skeleton key={i} height={148} />
+              ))}
+            </div>
+          ) : buckets.length === 0 ? (
+            <GlassPanel className="p-4 sm:p-5">
+              <EmptyState
+                icon={<Gauge className="h-8 w-8" aria-hidden="true" />}
+                message={profileState.hasData
+                  ? t('speedProfile.noBuckets', 'No speed buckets recorded for this window')
+                  : t('common.unknown', 'Unknown')}
+                actionTo={{ label: t('speedProfile.browseDrives', 'Browse drives'), to: '/drives' }}
+              />
+            </GlassPanel>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4 2xl:grid-cols-5 3xl:grid-cols-6">
+              {buckets.map((bucket) => {
+                const accent = bucketAccent(bucket.range);
+                const chip = neonColorMap[accent.neon];
+                const effData = bucketEfficiency.get(bucket.range);
+                return (
+                  <GlassPanel key={bucket.range} className="flex h-full flex-col p-4">
+                    <div className="mb-3 flex items-center gap-2">
+                      <span
+                        className={cn(
+                          'inline-flex h-8 w-8 items-center justify-center rounded-lg ring-1',
+                          chip.bg,
+                          chip.ring,
+                          chip.text,
+                        )}
+                      >
+                        {bucketIcon(bucket.range)}
+                      </span>
+                      <Text size="xs" weight="semibold" color="primary" className="tabular-nums">
+                        {bucket.range}
+                      </Text>
                     </div>
-                    <div className="space-y-2 flex-1">
-                      <div className="flex justify-between">
-                        <span className="text-[10px] text-[var(--text-muted)]">{t('speedProfile.timeShare', 'Time')}</span>
-                        <span className={cn('text-sm font-bold', bucketTextClass(range))}>
-                          {fmtNumber(pct, 1)}%
-                        </span>
+                    <dl className="flex-1 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <Text as="dt" variant="caption">{t('speedProfile.driveCountShare', 'Drive count share')}</Text>
+                        <Text as="dd" size="sm" weight="bold" color="secondary" className="tabular-nums">
+                          {fmtNumber(bucket.pct)}%
+                        </Text>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-[10px] text-[var(--text-muted)]">{t('speedProfile.drives', 'Drives')}</span>
-                        <span className="text-sm font-bold text-cyan-400">{bucket.readings ?? 0}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <Text as="dt" variant="caption">{t('speedProfile.driveCount', 'Drive count')}</Text>
+                        <Text as="dd" size="sm" weight="bold" color="secondary" className="tabular-nums">
+                          {fmtInt(bucket.readings)}
+                        </Text>
                       </div>
-                      {effData && (
-                        <>
-                          <div className="flex justify-between">
-                            <span className="text-[10px] text-[var(--text-muted)]">{t('speedProfile.avgSpeed', 'Avg Speed')}</span>
-                            <span className="text-sm font-bold text-[var(--text-secondary)]">
-                              {fmtNumber(toSpeedDisplay(effData.avgSpeedMps))} {speedUnit}
-                            </span>
-                          </div>
-                          <div className="flex justify-between">
-                            <span className="text-[10px] text-[var(--text-muted)]">{efficiencyUnit}</span>
-                            <span className={cn('text-sm font-bold', effData.avgEff < 160 ? 'text-green-400' : effData.avgEff < 220 ? 'text-amber-400' : 'text-red-400')}>
-                              {fmtNumber(toEfficiencyDisplay(effData.avgEff))}
-                            </span>
-                          </div>
-                        </>
+                      <div className="flex items-center justify-between gap-2">
+                        <Text as="dt" variant="caption">{t('speedProfile.avgSpeed', 'Avg Speed')}</Text>
+                        <Text as="dd" size="sm" weight="bold" color="secondary" className="tabular-nums">
+                          {effData
+                            ? `${fmtNumber(toSpeedDisplay(effData.avgSpeedMps))} ${speedUnit}`
+                            : driveValueStatus}
+                        </Text>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <Text as="dt" variant="caption">{efficiencyUnit}</Text>
+                        <Text
+                          as="dd"
+                          size="sm"
+                          weight="bold"
+                          className={cn('tabular-nums', effData && efficiencyClass(effData.avgEff))}
+                        >
+                          {effData ? fmtNumber(toEfficiencyDisplay(effData.avgEff)) : driveValueStatus}
+                        </Text>
+                      </div>
+                      {drivesRetained && (
+                        <Caption as="div">{t('driving.brief.retained', 'Retained source')}</Caption>
                       )}
-                    </div>
+                    </dl>
                   </GlassPanel>
-                </StaggerItem>
-              );
-            })}
-          </StaggerContainer>
-
-          {/* Speed vs Efficiency scatter */}
-          {scatterData.length > 3 && (
-            <FadeIn>
-              {/* chart-a11y:no-table per-drive scatter cloud — too dense for a tabular fallback */}
-              <ChartContainer
-                title={t('speedProfile.effVsSpeed', 'Efficiency vs Speed')}
-                ariaLabel={t('speedProfile.effVsSpeed.aria', 'Per-drive efficiency versus speed scatter plot')}
-                subtitle={`${t('speedProfile.lower', 'Lower')} ${efficiencyUnit} = ${t('speedProfile.better', 'better')}`}
-                height={240}
-              >
-                <ResponsiveContainer width="100%" height="100%">
-                  <ScatterChart>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                    <XAxis dataKey="speed" name={t('speedProfile.speed', 'Speed')} unit={` ${speedUnit}`} tick={{ fill: 'var(--text-muted)', fontSize: 10 }} />
-                    <YAxis dataKey="efficiency" name={efficiencyUnit} unit={` ${efficiencyUnit}`} tick={{ fill: 'var(--text-muted)', fontSize: 10 }} />
-                    <Tooltip content={<ChartTooltip />} />
-                    <Scatter data={scatterData} fillOpacity={0.7}>
-                      {scatterData.map((entry, i) => (
-                        <Cell key={i} fill={entry.color} />
-                      ))}
-                    </Scatter>
-                  </ScatterChart>
-                </ResponsiveContainer>
-                <div className="flex items-center gap-3 mt-2 justify-end">
-                  <span className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                    <span className="inline-block w-2 h-2 rounded-full bg-emerald-500" /> {t('speedProfile.efficient', 'Efficient')}
-                  </span>
-                  <span className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                    <span className="inline-block w-2 h-2 rounded-full bg-amber-500" /> {t('speedProfile.moderate', 'Moderate')}
-                  </span>
-                  <span className="flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
-                    <span className="inline-block w-2 h-2 rounded-full bg-red-500" /> {t('speedProfile.highConsumption', 'High consumption')}
-                  </span>
-                </div>
-              </ChartContainer>
-            </FadeIn>
+                );
+              })}
+            </div>
           )}
+        </section>
+      </FadeIn>
 
-          {/* Efficiency insight */}
-          {(data.optimalSpeedMps ?? 0) > 0 && (
-            <FadeIn>
-              <GlassPanel className="p-4 border-l-4 border-green-400">
-                <div className="flex items-start gap-3">
-                  <Zap className="h-5 w-5 text-green-400 shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-sm font-semibold text-[var(--text-primary)] mb-1">
-                      {t('speedProfile.insightTitle', 'Efficiency Insight')}
-                    </p>
-                    <p className="text-xs text-[var(--text-secondary)]">
-                      {t('speedProfile.insightText', 'Drives around {{speed}} {{unit}} show the best energy efficiency. Reducing highway speed could improve efficiency by ~15%.', {
-                        speed: fmtNumber(toSpeedDisplay(data.optimalSpeedMps ?? 0)),
-                        unit: speedUnit,
-                      })}
-                    </p>
-                  </div>
+      {/* 4 — Secondary bento: efficiency scatter + insight */}
+      <FadeIn delay={0.3}>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3 xl:gap-5">
+          <GlassPanel className="p-4 sm:p-5 xl:col-span-2">
+            <SectionErrorBoundary name="SpeedProfileScatter">
+            <PanelTitle className="mb-1">{t('speedProfile.effVsSpeed', 'Efficiency vs Speed')}</PanelTitle>
+            <Caption className="mb-3 block">
+              {t('speedProfile.lower', 'Lower')} {efficiencyUnit} = {t('speedProfile.better', 'better')}
+            </Caption>
+            {drivesPlaceholder ? drivesPlaceholder : drivesError ? (
+              <QueryError error={drivesError} onRetry={() => refetchDrives()} />
+            ) : drivesLoading ? (
+              <Skeleton height={240} />
+            ) : scatterData.length === 0 ? (
+              <EmptyState
+                icon={<Activity className="h-8 w-8" aria-hidden="true" />}
+                message={drivesState.hasData && !sampleNoMatch
+                  ? t('speedProfile.noScatter', 'Not enough drive data for the efficiency scatter yet')
+                  : t('common.unknown', 'Unknown')}
+                actionTo={{ label: t('speedProfile.browseDrives', 'Browse drives'), to: '/drives' }}
+              />
+            ) : (
+              <>
+                <div className="h-56 sm:h-64 xl:h-72">
+                  <EmbeddedChart
+                    title={t('speedProfile.effVsSpeed', 'Efficiency vs Speed')}
+                    ariaLabel={t('speedProfile.effVsSpeedAria', 'Per-drive efficiency versus speed scatter plot')}
+                    data={scatterData}
+                    dataColumns={[
+                      { key: 'speed', label: `${t('speedProfile.speed', 'Speed')} (${speedUnit})`, format: value => typeof value === 'number' ? fmtNumber(value) : '—' },
+                      { key: 'efficiency', label: efficiencyUnit, format: value => typeof value === 'number' ? fmtNumber(value) : '—' },
+                    ]}
+                    fluid
+                  >
+                    <ResponsiveContainer width="100%" height="100%">
+                      <ScatterChart>
+                        <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
+                        <XAxis
+                          dataKey="speed"
+                          name={t('speedProfile.speed', 'Speed')}
+                          unit={` ${speedUnit}`}
+                          tickFormatter={fmtNumber}
+                          tick={chartTick}
+                        />
+                        <YAxis
+                          dataKey="efficiency"
+                          name={efficiencyUnit}
+                          unit={` ${efficiencyUnit}`}
+                          tickFormatter={fmtNumber}
+                          tick={chartTick}
+                        />
+                        <Tooltip content={<ChartTooltip />} />
+                        <Scatter data={scatterData} fillOpacity={0.75}>
+                          {scatterData.map((entry, i) => (
+                            <Cell key={i} fill={entry.color} />
+                          ))}
+                        </Scatter>
+                      </ScatterChart>
+                    </ResponsiveContainer>
+                  </EmbeddedChart>
                 </div>
-              </GlassPanel>
-            </FadeIn>
-          )}
-        </>
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('speedProfile.noData', 'No speed profile data available yet')} />
-      )}
-    </PageContainer>
+                <ul
+                  className="mt-3 flex flex-wrap items-center justify-end gap-x-3 gap-y-1"
+                  aria-label={t('speedProfile.efficiencyBands', 'Efficiency bands')}
+                  data-testid="speed-efficiency-bands"
+                >
+                  {EFFICIENCY_BANDS.map((band, index) => {
+                    const lower = index > 0 ? EFFICIENCY_BANDS[index - 1].maxWhPerKm : null;
+                    const format = (whPerKm: number) => fmtInt(toEfficiencyDisplay(whPerKm));
+                    const range = lower == null
+                      ? t('speedProfile.bandBelow', 'below {{max}} {{unit}}', { max: format(band.maxWhPerKm), unit: efficiencyUnit })
+                      : Number.isFinite(band.maxWhPerKm)
+                        ? t('speedProfile.bandBetween', '{{min}}–{{max}} {{unit}}', { min: format(lower), max: format(band.maxWhPerKm), unit: efficiencyUnit })
+                        : t('speedProfile.bandAtLeast', '{{min}} {{unit}} or more', { min: format(lower), unit: efficiencyUnit });
+                    return (
+                      <ScatterLegend key={band.id} colorClass={band.chip}
+                        label={t('speedProfile.bandLabel', '{{label}}: {{range}}', { label: t(band.labelKey, band.fallback), range })} />
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+            </SectionErrorBoundary>
+          </GlassPanel>
+
+          <GlassPanel className="p-4 sm:p-5 xl:col-span-1">
+            <SectionErrorBoundary name="SpeedProfileInsight">
+            <PanelTitle className="mb-3">{t('speedProfile.insightTitle', 'Efficiency Insight')}</PanelTitle>
+            {profilePlaceholder ? profilePlaceholder : error ? (
+              <QueryError error={error} onRetry={() => refetch()} />
+            ) : isLoading ? (
+              <Skeleton height={120} />
+            ) : (data?.optimalSpeedMps ?? 0) > 0 ? (
+              <div className="flex items-start gap-3 rounded-lg border-l-2 border-[var(--border-default)] bg-[var(--surface-2)] p-3">
+                <Zap className="mt-0.5 h-5 w-5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+                <Text as="p" size="sm" color="secondary">
+                  {t('speedProfile.insightEvidenceText', 'Drives around {{speed}} {{unit}} show the best energy efficiency. This profile does not quantify efficiency gains from reducing highway speed.', {
+                    speed: fmtNumber(toSpeedDisplay(data?.optimalSpeedMps ?? 0)),
+                    unit: speedUnit,
+                  })}
+                </Text>
+              </div>
+            ) : (
+              <EmptyState
+                icon={<Zap className="h-8 w-8" aria-hidden="true" />}
+                message={profileState.hasData
+                  ? t('speedProfile.noInsight', 'Efficiency insight appears once optimal-speed data is available')
+                  : t('common.unknown', 'Unknown')}
+                actionTo={{ label: t('speedProfile.browseDrives', 'Browse drives'), to: '/drives' }}
+              />
+            )}
+            </SectionErrorBoundary>
+          </GlassPanel>
+        </section>
+      </FadeIn>
+    </PageLayout>
+  );
+}
+
+/** Coloured legend chip for the efficiency scatter (colour paired with text). */
+function ScatterLegend({ colorClass, label }: { colorClass: string; label: string }) {
+  return (
+    <li className="inline-flex items-center gap-1.5">
+      <span className={cn('inline-block h-2 w-2 rounded-full', colorClass)} aria-hidden="true" />
+      <Caption>{label}</Caption>
+    </li>
   );
 }

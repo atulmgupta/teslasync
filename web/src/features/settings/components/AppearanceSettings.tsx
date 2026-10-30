@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next'
-import { GlassPanel, IconBox, ThemePicker, Toggle, Button, HelpIcon } from '@/components/ui'
-import { FadeIn } from '@/components/motion'
+import { Accordion, GlassPanel, IconBox, ThemePicker, Toggle, Button, RadioCard, HelpIcon, Heading, Text, HelperText, Label, BUTTON_BASE, BUTTON_VARIANTS } from '@/components/ui'
+import { PrefetchLink } from '@/components/layout'
 import { useToast } from '@/components/feedback/Toast'
 import { useSettings, useSaveSettings } from '@/api/hooks/useSettings'
 import { useStatusBarPrefs, setStatusBarPrefs } from '@/components/layout'
@@ -9,15 +9,10 @@ import {
   setAchievementCelebrationPrefs,
 } from '@/hooks/useAchievementCelebrationPrefs'
 import { cn } from '@/lib/cn'
-import { Palette, CheckCircle, Rows3, PanelBottom, Trophy, Clock, Eye, PlayCircle, RotateCcw, Sidebar } from 'lucide-react'
+import { Palette, Rows3, PanelBottom, Trophy, Clock, Eye, PlayCircle, RotateCcw, Tv } from 'lucide-react'
 import { CHART_COLORS_CB_SAFE, CHART_COLORS_NEON } from '@/lib/colors'
 import { startTour } from '@/lib/tourLauncher'
 import { resetAllTours } from '@/lib/tourRegistry'
-import {
-  useSidebarStyle,
-  setSidebarStyle,
-  type SidebarStyle,
-} from '@/hooks/useSidebarStyle'
 
 type DensityId = 'compact' | 'comfortable' | 'spacious'
 type TimeFormatId = 'relative' | 'absolute'
@@ -43,9 +38,7 @@ export function AppearanceSettings() {
     (settings?.time_format_default as TimeFormatId | undefined) ?? 'relative'
 
   // Chart palette default (). Drives the reactive
-  // `useChartPalette()` hook so consumers re-render with the new colours
-  // when the user toggles between the CB-safe Okabe-Ito default and the
-  // stylistic neon palette.
+  // `useChartPalette()` hook without changing the UI accent preset.
   const chartPalette: ChartPaletteId =
     (settings?.chart_palette as ChartPaletteId | undefined) ?? 'cb_safe'
 
@@ -91,10 +84,10 @@ export function AppearanceSettings() {
     },
     {
       id: 'neon',
-      label: t('theme.chartPalette.neon', 'Stylistic neon'),
+      label: t('theme.chartPalette.neon', 'Alternate order'),
       help: t(
         'theme.chartPalette.neonHelp',
-        'Bright cyan/magenta — best when colour vision is unimpaired.',
+        'The same calm palette in a violet-led order.',
       ),
       swatches: CHART_COLORS_NEON,
     },
@@ -111,132 +104,97 @@ export function AppearanceSettings() {
     { id: 'spacious', label: t('theme.density.spacious', 'Spacious'), help: t('theme.density.spaciousHelp', 'Roomy — easier to read at distance') },
   ]
 
-  // Sidebar style — localStorage-backed, instant + cross-tab sync. See
-  // hooks/useSidebarStyle.ts for the rationale on why this lives on the
-  // client (vs the server settings blob).
-  const sidebarStyle = useSidebarStyle()
-  const sidebarStyleChoices: { id: SidebarStyle; label: string; help: string }[] = [
-    {
-      id: 'linear',
-      label: t('theme.sidebarStyle.linear', 'Minimal'),
-      help: t(
-        'theme.sidebarStyle.linearHelp',
-        'Single column with section headers and a 2px accent bar on the active row. Recommended.',
-      ),
-    },
-    {
-      id: 'notion',
-      label: t('theme.sidebarStyle.notion', 'Compact'),
-      help: t(
-        'theme.sidebarStyle.notionHelp',
-        'Tighter rows with collapsible sections. Best for fitting many pages on screen.',
-      ),
-    },
-    {
-      id: 'legacy',
-      label: t('theme.sidebarStyle.legacy', 'Classic'),
-      help: t(
-        'theme.sidebarStyle.legacyHelp',
-        'Colorful icon tiles with a pill on the active item. The most visual option.',
-      ),
-    },
-  ]
-
   return (
-    <FadeIn delay={0.15}>
-      <GlassPanel className="p-6 space-y-6" data-tour="settings-appearance">
+    <>
+      <GlassPanel id="appearance" className="p-6 space-y-6" data-tour="settings-appearance">
         <div className="flex items-center gap-3">
           <IconBox color="purple">
             <Palette className="h-5 w-5" />
           </IconBox>
           <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">{t('theme.title', 'Appearance')}</h2>
-            <p className="text-xs text-[var(--text-muted)]">{t('theme.subtitle', 'Customize colors and display mode')}</p>
+            <Heading level="panel">{t('theme.title', 'Appearance')}</Heading>
+            <HelperText>{t('theme.subtitle', 'Customize colors and display mode')}</HelperText>
           </div>
         </div>
 
         {/* Shared <ThemePicker>: the settings page renders the full UI, while
             the top-bar quick-switcher renders a compact variant. */}
         <ThemePicker showMode showCustom />
+      </GlassPanel>
 
+      <GlassPanel className="p-6 space-y-6">
         {/* Density (information density) */}
         <div>
           <div className="flex items-center gap-2 mb-3">
             <Rows3 className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('theme.density.label', 'Information density')}
-            </p>
+            </Label>
             <HelpIcon
               i18nKey="help.fields.settings.appearanceDensity"
               for="appearance-density"
             />
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div
+            role="radiogroup"
+            aria-label={t('theme.density.label', 'Information density')}
+            className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+          >
             {densityChoices.map(choice => {
               const active = density === choice.id
               return (
-                <Button
+                <RadioCard
                   key={choice.id}
-                  variant="ghost"
-                  onClick={() => setDensity(choice.id)}
+                  name="settings-appearance-density"
+                  value={choice.id}
+                  checked={active}
+                  onChange={() => setDensity(choice.id)}
                   disabled={!settings || saveSettings.isPending}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 h-auto transition-all duration-normal justify-start text-left',
-                    active
-                      ? 'border-[var(--theme-primary)] bg-[var(--surface-3)]'
-                      : 'border-[var(--glass-border)] bg-[var(--surface-2)] hover:border-[var(--theme-primary)]/30',
-                  )}
-                >
-                  <div
+                  className="min-w-0 [overflow-wrap:anywhere]"
+                  label={choice.label}
+                  description={choice.help}
+                  icon={
+                  <span
                     className="flex h-8 w-8 shrink-0 flex-col items-center justify-center gap-[2px] rounded-lg border border-[var(--glass-border)] bg-[var(--surface-1)]"
                     aria-hidden="true"
                   >
                     {choice.id === 'compact' && (
                       <>
-                        <div className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[2px] w-4 rounded bg-[var(--text-muted)]" />
                       </>
                     )}
                     {choice.id === 'comfortable' && (
                       <>
-                        <div className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[3px] w-4 rounded bg-[var(--text-muted)]" />
                       </>
                     )}
                     {choice.id === 'spacious' && (
                       <>
-                        <div className="h-[5px] w-4 rounded bg-[var(--text-muted)]" />
-                        <div className="h-[5px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[5px] w-4 rounded bg-[var(--text-muted)]" />
+                        <span className="h-[5px] w-4 rounded bg-[var(--text-muted)]" />
                       </>
                     )}
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{choice.label}</p>
-                    <p className="text-[11px] text-[var(--text-muted)]">{choice.help}</p>
-                  </div>
-                  {active && (
-                    <CheckCircle className="h-4 w-4 ml-auto shrink-0 text-[var(--theme-primary)]" />
-                  )}
-                </Button>
+                  </span>
+                  }
+                />
               )
             })}
           </div>
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
+          <HelperText className="mt-2">
             {t('theme.density.help', 'Affects table rows, cards, and dashboard widgets across the app.')}
-          </p>
+          </HelperText>
 
-          {/* Live preview — uses density Tailwind utilities so it reflows
-            instantly when the body[data-density] attribute changes. */}
-          <div className="mt-4 rounded-lg border border-[var(--glass-border)] bg-[var(--surface-2)] overflow-hidden">
-            <div className="border-b border-[var(--glass-border)] bg-[var(--surface-3)] px-d-pad-x py-d-pad-y">
-              <p className="text-d-base font-medium text-[var(--text-secondary)]">
-                {t('theme.density.previewTitle', 'Preview')}
-              </p>
-            </div>
-            <div className="divide-y divide-[var(--glass-border)]">
+          <Accordion
+            title={t('theme.density.previewTitle', 'Preview')}
+            className="mt-4 border-[var(--glass-border)]"
+            bodyClassName="p-0"
+          >
+            <div className="divide-y divide-[var(--glass-border)] bg-[var(--surface-2)]">
               {[
                 t('theme.density.previewRow1', 'Sample row — Tesla Model 3'),
                 t('theme.density.previewRow2', 'Sample row — Tesla Model Y'),
@@ -250,110 +208,65 @@ export function AppearanceSettings() {
                 </div>
               ))}
             </div>
-          </div>
+          </Accordion>
         </div>
 
-        {/* Sidebar style — localStorage-backed user preference. */}
-        <div data-tour="settings-sidebar-style" data-testid="settings-sidebar-style">
-          <div className="flex items-center gap-2 mb-3">
-            <Sidebar className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              {t('theme.sidebarStyle.label', 'Sidebar style')}
-            </p>
-          </div>
-          <div
-            role="radiogroup"
-            aria-label={t('theme.sidebarStyle.label', 'Sidebar style')}
-            className="grid grid-cols-1 gap-3 sm:grid-cols-3"
-          >
-            {sidebarStyleChoices.map(choice => {
-              const active = sidebarStyle === choice.id
-              return (
-                <Button
-                  key={choice.id}
-                  variant="ghost"
-                  role="radio"
-                  aria-checked={active}
-                  data-testid={`sidebar-style-${choice.id}`}
-                  onClick={() => setSidebarStyle(choice.id)}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 h-auto transition-all duration-normal justify-start text-left',
-                    active
-                      ? 'border-[var(--theme-primary)] bg-[var(--surface-3)]'
-                      : 'border-[var(--glass-border)] bg-[var(--surface-2)] hover:border-[var(--theme-primary)]/30',
-                  )}
-                >
-                  <SidebarStyleSwatch style={choice.id} />
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{choice.label}</p>
-                    <p className="text-[11px] text-[var(--text-muted)]">{choice.help}</p>
-                  </div>
-                  {active && (
-                    <CheckCircle className="h-4 w-4 ml-auto shrink-0 text-[var(--theme-primary)]" />
-                  )}
-                </Button>
-              )
-            })}
-          </div>
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
-            {t(
-              'theme.sidebarStyle.help',
-              'Applies instantly. Saved per device — your other devices keep their own choice.',
-            )}
-          </p>
-        </div>
+      </GlassPanel>
 
+      <Accordion
+        title={t('theme.moreOptions', 'More appearance options')}
+        className="border-[var(--glass-border)]"
+        bodyClassName="space-y-4 p-3 sm:p-4"
+      >
+        <GlassPanel className="p-6">
         {/* Time format default */}
         <div data-tour="settings-time-format">
           <div className="flex items-center gap-2 mb-3">
             <Clock className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('theme.timeFormat.label', 'Default time format')}
-            </p>
+            </Label>
             <HelpIcon
               i18nKey="help.fields.settings.timeFormat"
               for="time-format"
             />
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div
+            role="radiogroup"
+            aria-label={t('theme.timeFormat.label', 'Default time format')}
+            className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+          >
             {timeFormatChoices.map(choice => {
               const active = timeFormat === choice.id
               return (
-                <Button
+                <RadioCard
                   key={choice.id}
-                  variant="ghost"
-                  onClick={() => setTimeFormat(choice.id)}
+                  name="settings-appearance-time-format"
+                  value={choice.id}
+                  checked={active}
+                  onChange={() => setTimeFormat(choice.id)}
                   disabled={!settings || saveSettings.isPending}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 h-auto transition-all duration-normal justify-start text-left',
-                    active
-                      ? 'border-[var(--theme-primary)] bg-[var(--surface-3)]'
-                      : 'border-[var(--glass-border)] bg-[var(--surface-2)] hover:border-[var(--theme-primary)]/30',
-                  )}
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{choice.label}</p>
-                    <p className="text-[11px] text-[var(--text-muted)]">{choice.help}</p>
-                  </div>
-                  {active && (
-                    <CheckCircle className="h-4 w-4 ml-auto shrink-0 text-[var(--theme-primary)]" />
-                  )}
-                </Button>
+                  className="min-w-0 [overflow-wrap:anywhere]"
+                  label={choice.label}
+                  description={choice.help}
+                />
               )
             })}
           </div>
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
+          <HelperText className="mt-2">
             {t('theme.timeFormat.help', 'Hover any timestamp to see the alternate format. Override per-surface with the format prop where needed.')}
-          </p>
+          </HelperText>
         </div>
+      </GlassPanel>
 
+      <GlassPanel className="p-6 space-y-6">
         {/* Chart palette */}
         <div data-tour="settings-chart-palette">
           <div className="flex items-center gap-2 mb-3">
             <Eye className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('theme.chartPalette.label', 'Chart palette')}
-            </p>
+            </Label>
             <HelpIcon
               i18nKey="help.fields.settings.chartPalette"
               for="chart-palette"
@@ -367,67 +280,67 @@ export function AppearanceSettings() {
             {chartPaletteChoices.map(choice => {
               const active = chartPalette === choice.id
               return (
-                <Button
+                <RadioCard
                   key={choice.id}
-                  variant="ghost"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => setChartPalette(choice.id)}
+                  name="settings-appearance-chart-palette"
+                  value={choice.id}
+                  checked={active}
+                  onChange={() => setChartPalette(choice.id)}
                   disabled={!settings || saveSettings.isPending}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 h-auto transition-all duration-normal justify-start text-left',
-                    active
-                      ? 'border-[var(--theme-primary)] bg-[var(--surface-3)]'
-                      : 'border-[var(--glass-border)] bg-[var(--surface-2)] hover:border-[var(--theme-primary)]/30',
-                  )}
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{choice.label}</p>
-                    <p className="text-[11px] text-[var(--text-muted)]">{choice.help}</p>
-                    <div
+                  className="min-w-0 [overflow-wrap:anywhere]"
+                  label={choice.label}
+                  description={
+                  <>
+                    {choice.help}
+                    <span
                       className="mt-2 flex items-center gap-1"
                       aria-hidden="true"
                     >
                       {choice.swatches.map((hex, i) => (
                         <span
                           key={`${choice.id}-${i}`}
+                          data-chart-palette-swatch={choice.id}
                           className="h-3 w-3 rounded-full border border-[var(--glass-border)]"
                           style={{ background: hex }}
                         />
                       ))}
-                    </div>
-                  </div>
-                  {active && (
-                    <CheckCircle className="h-4 w-4 ml-auto shrink-0 text-[var(--theme-primary)]" />
-                  )}
-                </Button>
+                    </span>
+                  </>
+                  }
+                />
               )
             })}
           </div>
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
+          <HelperText className="mt-2">
             {t('theme.chartPalette.help', 'Defaults to the Okabe-Ito palette so series remain distinguishable for the ~8% of users with red-green colour vision deficiency.')}
-          </p>
+          </HelperText>
         </div>
 
         {/* Footer status bar */}
         <div>
           <div className="flex items-center gap-2 mb-3">
             <PanelBottom className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('theme.statusBar.label', 'Status bar')}
-            </p>
+            </Label>
           </div>
           <div className="space-y-3 rounded-xl border border-[var(--glass-border)] bg-[var(--surface-2)] p-4">
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--text-primary)]">
+                <Text id="statusbar-enabled-label" as="p" variant="body" className="font-medium">
                   {t('theme.statusBar.show', 'Show status bar')}
-                </p>
-                <p className="text-xs text-[var(--text-muted)]">
-                  {t('theme.statusBar.showHelp', 'Always-on footer with API health, live telemetry, vehicle, and version.')}
-                </p>
+                </Text>
+                <HelperText id="statusbar-enabled-help">
+                  {t(
+                    'theme.statusBar.showHelp',
+                    'Always-on footer with connection health, live freshness, priority alerts, recent pages, and operational activity.',
+                  )}
+                </HelperText>
               </div>
               <Toggle
+                data-testid="statusbar-toggle-enabled"
+                aria-labelledby="statusbar-enabled-label"
+                aria-describedby="statusbar-enabled-help"
                 checked={statusBarPrefs.enabled}
                 onChange={(next) => {
                   setStatusBarPrefs({ enabled: next })
@@ -441,83 +354,111 @@ export function AppearanceSettings() {
             </div>
             <div className="flex items-center justify-between gap-4 border-t border-[var(--glass-border)] pt-3">
               <div className="min-w-0">
-                <p className={cn('text-sm font-medium text-[var(--text-primary)]', !statusBarPrefs.enabled && 'opacity-50')}>
+                <Text id="statusbar-icon-only-label" as="p" variant="body" className={cn('font-medium', !statusBarPrefs.enabled && 'opacity-50')}>
                   {t('theme.statusBar.iconOnly', 'Always icon-only')}
-                </p>
-                <p className={cn('text-xs text-[var(--text-muted)]', !statusBarPrefs.enabled && 'opacity-50')}>
-                  {t('theme.statusBar.iconOnlyHelp', 'Hide labels at all widths. Otherwise the bar auto-collapses on narrow screens.')}
-                </p>
+                </Text>
+                <HelperText id="statusbar-icon-only-help" className={cn(!statusBarPrefs.enabled && 'opacity-50')}>
+                  {t(
+                    'theme.statusBar.iconOnlyHelp',
+                    'Hide labels at all widths. Lower-priority tools move into more on constrained screens.',
+                  )}
+                </HelperText>
               </div>
               <Toggle
                 checked={statusBarPrefs.iconOnly}
-                onChange={(next) => setStatusBarPrefs({ iconOnly: next })}
+                onChange={(next) => {
+                  // The icon-only sub-preference is meaningless while the bar
+                  // is hidden: the row is dimmed and marked aria-disabled, so
+                  // make the control truly inert instead of silently mutating
+                  // a preference the user can't see take effect.
+                  if (!statusBarPrefs.enabled) return
+                  setStatusBarPrefs({ iconOnly: next })
+                }}
                 aria-disabled={!statusBarPrefs.enabled}
+                aria-labelledby="statusbar-icon-only-label"
+                aria-describedby="statusbar-icon-only-help"
+                disabled={!statusBarPrefs.enabled}
+                data-testid="statusbar-toggle-icon-only"
               />
             </div>
           </div>
         </div>
+      </GlassPanel>
 
+      <GlassPanel className="p-6 space-y-6">
         {/* Achievement celebrations */}
         <div>
           <div className="flex items-center gap-2 mb-3">
             <Trophy className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('achievements.celebrationSettings', 'Celebration')}
-            </p>
+            </Label>
           </div>
           <div className="space-y-3 rounded-xl border border-[var(--glass-border)] bg-[var(--surface-2)] p-4">
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--text-primary)]">
+                <Text id="celebration-toasts-label" as="p" variant="body" className="font-medium">
                   {t('achievements.showToasts', 'Show celebration toasts')}
-                </p>
-                <p className="text-xs text-[var(--text-muted)]">
+                </Text>
+                <HelperText id="celebration-toasts-help">
                   {t('achievements.showToastsHelp', 'Pop a celebratory toast with confetti when you unlock an achievement.')}
-                </p>
+                </HelperText>
               </div>
               <Toggle
+                data-testid="celebration-toggle-toasts"
+                aria-labelledby="celebration-toasts-label"
+                aria-describedby="celebration-toasts-help"
                 checked={celebrationPrefs.showToasts}
                 onChange={(next) => setAchievementCelebrationPrefs({ showToasts: next })}
               />
             </div>
             <div className="flex items-center justify-between gap-4 border-t border-[var(--glass-border)] pt-3">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--text-primary)]">
+                <Text id="celebration-sound-label" as="p" variant="body" className="font-medium">
                   {t('achievements.playSound', 'Play sound on unlock')}
-                </p>
-                <p className="text-xs text-[var(--text-muted)]">
+                </Text>
+                <HelperText id="celebration-sound-help">
                   {t('achievements.playSoundHelp', 'Play a short chime alongside the celebration toast. Off by default.')}
-                </p>
+                </HelperText>
               </div>
               <Toggle
+                data-testid="celebration-toggle-sound"
+                aria-labelledby="celebration-sound-label"
+                aria-describedby="celebration-sound-help"
                 checked={celebrationPrefs.playSound}
                 onChange={(next) => setAchievementCelebrationPrefs({ playSound: next })}
               />
             </div>
             <div className="flex items-center justify-between gap-4 border-t border-[var(--glass-border)] pt-3">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--text-primary)]">
+                <Text id="celebration-dashboard-label" as="p" variant="body" className="font-medium">
                   {t('achievements.showOnDashboard', 'Show recently unlocked on dashboard')}
-                </p>
-                <p className="text-xs text-[var(--text-muted)]">
+                </Text>
+                <HelperText id="celebration-dashboard-help">
                   {t('achievements.showOnDashboardHelp', "Surface your latest unlocks in the dashboard's recently-unlocked widget.")}
-                </p>
+                </HelperText>
               </div>
               <Toggle
+                data-testid="celebration-toggle-dashboard"
+                aria-labelledby="celebration-dashboard-label"
+                aria-describedby="celebration-dashboard-help"
                 checked={celebrationPrefs.showOnDashboard}
                 onChange={(next) => setAchievementCelebrationPrefs({ showOnDashboard: next })}
               />
             </div>
             <div className="flex items-center justify-between gap-4 border-t border-[var(--glass-border)] pt-3">
               <div className="min-w-0">
-                <p className="text-sm font-medium text-[var(--text-primary)]">
+                <Text id="celebration-push-label" as="p" variant="body" className="font-medium">
                   {t('achievements.pushOnUnlock', 'Send push notifications for achievements')}
-                </p>
-                <p className="text-xs text-[var(--text-muted)]">
+                </Text>
+                <HelperText id="celebration-push-help">
                   {t('achievements.pushOnUnlockHelp', 'Deliver a web push notification when an achievement unlocks while the tab is closed.')}
-                </p>
+                </HelperText>
               </div>
               <Toggle
+                data-testid="celebration-toggle-push"
+                aria-labelledby="celebration-push-label"
+                aria-describedby="celebration-push-help"
                 checked={celebrationPrefs.pushOnUnlock}
                 onChange={(next) => setAchievementCelebrationPrefs({ pushOnUnlock: next })}
               />
@@ -529,21 +470,22 @@ export function AppearanceSettings() {
         <div data-tour="settings-product-tours" data-testid="product-tours-section">
           <div className="flex items-center gap-2 mb-3">
             <PlayCircle className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-            <p className="text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            <Label>
               {t('settings.tours.label', 'Product tours')}
-            </p>
+            </Label>
           </div>
           <div className="space-y-3 rounded-xl border border-[var(--glass-border)] bg-[var(--surface-2)] p-4">
             <div>
-              <p className="text-sm font-medium text-[var(--text-primary)]">
+              <Text as="p" variant="body" className="font-medium">
                 {t('settings.tours.title', 'Product tours')}
-              </p>
-              <p className="text-xs text-[var(--text-muted)]">
+              </Text>
+              <HelperText>
                 {t('settings.tours.body', 'Re-run the guided walkthroughs that introduce major sections.')}
-              </p>
+              </HelperText>
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
+                wrapLabel
                 onClick={() => startTour('main')}
                 data-testid="replay-tour-main"
               >
@@ -552,6 +494,7 @@ export function AppearanceSettings() {
               </Button>
               <Button
                 variant="ghost"
+                wrapLabel
                 onClick={() => startTour('debugger')}
                 data-testid="replay-tour-debugger"
               >
@@ -559,6 +502,7 @@ export function AppearanceSettings() {
               </Button>
               <Button
                 variant="ghost"
+                wrapLabel
                 onClick={() => startTour('automations')}
                 data-testid="replay-tour-automations"
               >
@@ -566,6 +510,7 @@ export function AppearanceSettings() {
               </Button>
               <Button
                 variant="danger"
+                wrapLabel
                 onClick={() => {
                   resetAllTours()
                   toast.success(
@@ -583,72 +528,36 @@ export function AppearanceSettings() {
             </div>
           </div>
         </div>
-      </GlassPanel>
-    </FadeIn>
-  )
-}
 
-/**
- * SidebarStyleSwatch — miniature visual preview rendered next to each
- * sidebar-style choice button. Pure CSS bars (no real navigation) so it
- * stays fast and never out-of-sync with the live sidebar code (it just
- * communicates the silhouette: accent bar vs caret-on-row vs icon-tile).
- */
-function SidebarStyleSwatch({ style }: { style: SidebarStyle }) {
-  return (
-    <div
-      aria-hidden="true"
-      className="flex h-12 w-9 shrink-0 flex-col gap-1 rounded-md border border-[var(--glass-border)] bg-[var(--surface-1)] p-1.5"
-    >
-      {style === 'linear' && (
-        <>
-          {/* Three rows. The middle one is "active" — 2px left accent bar. */}
-          <div className="h-1 w-full rounded bg-[var(--text-muted)]/30" />
-          <div className="relative flex h-1 items-center">
-            <span className="absolute left-[-6px] h-2 w-[2px] rounded-full bg-[var(--theme-primary)]" />
-            <span className="ms-0.5 h-1 w-full rounded bg-[var(--text-primary)]/80" />
+        {/* Kiosk mode lives on the dashboard; deep-link to its settings. */}
+        <div data-testid="kiosk-mode-section">
+          <div className="flex items-center gap-2 mb-3">
+            <Tv className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+            <Label>
+              {t('settings.appearance.kioskLabel', 'Kiosk mode')}
+            </Label>
           </div>
-          <div className="h-1 w-3/4 rounded bg-[var(--text-muted)]/30" />
-        </>
-      )}
-      {style === 'notion' && (
-        <>
-          {/* Four denser rows. Active row uses subtle bg-tint, no accent. */}
-          <div className="flex h-1 items-center gap-0.5">
-            <span className="h-1 w-1 rounded-full bg-[var(--text-muted)]/60" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-muted)]/30" />
+          <div className="space-y-3 rounded-xl border border-[var(--glass-border)] bg-[var(--surface-2)] p-4">
+            <div>
+              <Text as="p" variant="body" className="font-medium">
+                {t('settings.appearance.kioskTitle', 'Wall-display dashboard')}
+              </Text>
+              <HelperText>
+                {t('settings.appearance.kioskBody', 'Full-screen rotation for shared screens. Layout, dwell time, and idle behavior are configured on the dashboard.')}
+              </HelperText>
+            </div>
+            <PrefetchLink
+              to="/?kiosk=settings"
+              className={cn(BUTTON_BASE, BUTTON_VARIANTS.secondary, 'h-auto min-h-11 max-w-full whitespace-normal break-words px-4 py-2')}
+              data-testid="kiosk-settings-link"
+            >
+              <Tv className="h-4 w-4" aria-hidden="true" />
+              {t('settings.appearance.kioskLink', 'Open kiosk settings')}
+            </PrefetchLink>
           </div>
-          <div className="flex h-1 items-center gap-0.5 rounded bg-white/[0.08] px-0.5">
-            <span className="h-1 w-1 rounded-full bg-[var(--text-primary)]" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-primary)]/80" />
-          </div>
-          <div className="flex h-1 items-center gap-0.5">
-            <span className="h-1 w-1 rounded-full bg-[var(--text-muted)]/60" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-muted)]/30" />
-          </div>
-          <div className="flex h-1 items-center gap-0.5">
-            <span className="h-1 w-1 rounded-full bg-[var(--text-muted)]/60" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-muted)]/30" />
-          </div>
-        </>
-      )}
-      {style === 'legacy' && (
-        <>
-          {/* Two rows with colored icon tiles — the "loudest" silhouette. */}
-          <div className="flex h-2 items-center gap-1">
-            <span className="h-2 w-2 rounded bg-cyan-400/70 ring-1 ring-cyan-400/30" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-primary)]/80" />
-          </div>
-          <div className="flex h-2 items-center gap-1">
-            <span className="h-2 w-2 rounded bg-violet-400/70 ring-1 ring-violet-400/30" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-muted)]/40" />
-          </div>
-          <div className="flex h-2 items-center gap-1">
-            <span className="h-2 w-2 rounded bg-emerald-400/70 ring-1 ring-emerald-400/30" />
-            <span className="h-1 flex-1 rounded bg-[var(--text-muted)]/40" />
-          </div>
-        </>
-      )}
-    </div>
+        </div>
+      </GlassPanel>
+      </Accordion>
+    </>
   )
 }

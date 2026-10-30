@@ -1,217 +1,328 @@
-import { useMemo, useCallback } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
+import { Pause, Play, Plus, Search, Trash2 } from 'lucide-react';
 
-import { GlassPanel, Badge } from '@/components/ui';
+import { Button, GlassPanel, Icon, Input, Select, Text, type SelectOption } from '@/components/ui';
 import { BulkActionToolbar } from '@/components/data-display';
-import { PageContainer } from '@/components/layout';
+import { PageLayout } from '@/components/layout';
 import { FadeIn } from '@/components/motion';
-import { EmptyState, Skeleton, ErrorDisplay } from '@/components/feedback';
-import { VisuallyHidden } from '@/components/a11y';
+import { AlertBanner, DataSourceNotice, OperationalWriteNotice, QueryError, StaleRefreshWarning } from '@/components/feedback';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useBulkSelection } from '@/hooks/useBulkSelection';
+import { useDataState } from '@/hooks/useDataState';
+import { useOperationalMode } from '@/hooks/useOperationalMode';
+import { useAutomationList, automationNumber, automationStatus, useBulkAutomationsUpdate, type AutomationBulkResult, type AutomationListItem } from '@/api/hooks/useAutomations';
+import { useVehicles } from '@/api/hooks/useVehicles';
+import { AutomationListTable } from './AutomationListTable';
+import { AutomationStatusPanel } from './AutomationStatusPanel';
+import { RoutineWizard } from '../components/RoutineWizard';
+import { AutomationRulesBrief } from '../components/operationalbrief-all/AutomationRulesBrief';
 
-import {
-  useAutomations,
-  useBulkAutomationsUpdate,
-} from '@/api/hooks/useAutomations';
-import type { Automation } from '@/api/types';
-import { Icons } from '@/lib/icons';
+type RowKey = string | number;
+type StatusFilter = 'all' | 'active' | 'disabled' | 'auto-disabled';
 
-/**
- * AutomationListPage — focused list view of every automation with bulk
- * enable, disable, and delete actions.
- *
- * Acts as the streamlined "manage many at once" alternative to the
- * card-based AutomationsListPage, which surfaces the rich preview UI
- * for browsing one at a time. Both pages co-exist; users with dozens of
- * automations gain bulk control here.
- */
 export default function AutomationListPage() {
   const { t } = useTranslation();
-  usePageTitle(t('automationList.title', 'Automations (list)'));
+  const navigate = useNavigate();
+  usePageTitle(t('automationList.title', 'Automation rules'));
 
-  const { data: rowsRaw, isLoading, error } = useAutomations();
-  const automations: Automation[] = useMemo(() => rowsRaw ?? [], [rowsRaw]);
-  const visibleIds = useMemo(() => automations.map((a) => a.id), [automations]);
+  const automationsQuery = useAutomationList();
+  const { data: rowsRaw, refetch } = automationsQuery;
+  const automationsState = useDataState(automationsQuery);
+  const isLoading = !automationsState.hasData && !automationsState.fatalError && !automationsState.isRefreshBlocked && (automationsQuery.isLoading || automationsQuery.isFetching);
+  const error = automationsState.fatalError;
+  const automations: AutomationListItem[] = useMemo(() => rowsRaw ?? [], [rowsRaw]);
 
-  const sel = useBulkSelection<number>();
+  const vehiclesQuery = useVehicles();
+  const vehiclesState = useDataState(vehiclesQuery);
+  const { data: vehiclesRaw } = vehiclesQuery;
+  const vehicleLookup = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const v of vehiclesRaw ?? []) map.set(v.id, v.display_name || v.vin);
+    return map;
+  }, [vehiclesRaw]);
+
   const bulkUpdate = useBulkAutomationsUpdate();
+  const operationalMode = useOperationalMode();
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [search, setSearch] = useState('');
+  const statusOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'all', label: t('automationList.filter.all', 'All statuses') },
+      { value: 'active', label: t('automationList.filter.active', 'Active') },
+      { value: 'disabled', label: t('automationList.filter.disabled', 'Disabled') },
+      { value: 'auto-disabled', label: t('automationList.filter.autoDisabled', 'Auto-disabled') },
+    ],
+    [t],
+  );
 
-  const masterState = sel.masterState(visibleIds);
+  const filtered = useMemo(() => {
+    let result = automations;
+    if (statusFilter !== 'all') {
+      result = result.filter((a) => {
+        return automationStatus(a) === statusFilter;
+      });
+    }
+    const q = search.trim().toLowerCase();
+    if (q) {
+      result = result.filter(
+        (a) =>
+          (a.name ?? '').toLowerCase().includes(q) ||
+          (a.description ?? '').toLowerCase().includes(q),
+      );
+    }
+    return result;
+  }, [automations, statusFilter, search]);
 
-  const onMasterToggle = useCallback(() => {
-    sel.toggleAll(visibleIds);
-  }, [sel, visibleIds]);
+  const stats = useMemo(() => {
+    let active: number | undefined = 0;
+    let disabled: number | undefined = 0;
+    let autoDisabled: number | undefined = 0;
+    let totalRuns: number | undefined = 0;
+    let totalFailures: number | undefined = 0;
+    for (const a of automations) {
+      const status = automationStatus(a);
+      if (status == null) active = disabled = autoDisabled = undefined;
+      else if (status === 'auto-disabled' && autoDisabled != null) autoDisabled += 1;
+      else if (status === 'active' && active != null) active += 1;
+      else if (status === 'disabled' && disabled != null) disabled += 1;
+      const runs = automationNumber(a.execution_count);
+      const failures = automationNumber(a.failure_count);
+      totalRuns = totalRuns != null && runs != null ? totalRuns + runs : undefined;
+      totalFailures = totalFailures != null && failures != null ? totalFailures + failures : undefined;
+    }
+    return {
+      total: automations.length,
+      active,
+      disabled,
+      autoDisabled,
+      totalRuns,
+      totalFailures,
+    };
+  }, [automations]);
+
+  const [selectedKeys, setSelectedKeys] = useState<RowKey[]>([]);
+  const [bulkFailures, setBulkFailures] = useState<AutomationBulkResult['failed']>([]);
+  const loadedIdSet = useMemo(() => new Set(automations.map((a) => a.id)), [automations]);
+  const effectiveSelected = useMemo(
+    () => selectedKeys.filter((k) => loadedIdSet.has(Number(k))),
+    [selectedKeys, loadedIdSet],
+  );
+  const selectedReview = effectiveSelected.map((key) => {
+    const row = automations.find((a) => a.id === Number(key));
+    return `#${key}: ${row?.name ?? t('automationList.unnamed', 'Untitled automation')}`;
+  }).join('\n');
+  const clearSelection = useCallback(() => setSelectedKeys([]), []);
+  const runBulk = useCallback(
+    async (ids: RowKey[], op: 'enable' | 'disable' | 'delete') => {
+      try {
+        const submitted = new Set(ids.map(Number));
+        const result = await bulkUpdate.mutateAsync({ ids: [...submitted], op });
+        const failed = result.failed ?? [];
+        const failedIds = new Set(failed.map((failure) => failure.id));
+        setBulkFailures(failed);
+        // A partial HTTP-success is not confirmation for its failed IDs.
+        setSelectedKeys((current) => current.filter(
+          (key) => !submitted.has(Number(key)) || failedIds.has(Number(key)),
+        ));
+      } catch {
+        // The hook owns failure toasts; keep selection without an unhandled rejection.
+      }
+    },
+    [bulkUpdate],
+  );
+  const contextActions = (
+    <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:gap-3">
+      <Select
+        options={statusOptions}
+        value={statusFilter}
+        onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
+        aria-label={t('automationList.filter.statusAria', 'Filter automations by status')}
+        className="w-40"
+      />
+      <Input
+        type="search"
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        placeholder={t('automationList.search', 'Search automations…')}
+        aria-label={t('automationList.searchAria', 'Search automations')}
+        icon={<Icon icon={Search} />}
+        className="w-full sm:w-56"
+      />
+    </div>
+  );
 
   return (
-    <PageContainer
-      title={t('automationList.title', 'Automations (list)')}
+    <PageLayout
+      title={t('automationList.title', 'Automation rules')}
       subtitle={t(
         'automationList.subtitle',
         'Bulk-manage automations. Click an automation to edit it in the builder.',
       )}
+      contextActions={contextActions}
+      primaryAction={
+        <Button
+          variant="primary"
+          icon={<Icon icon={Plus} />}
+          onClick={() => navigate('/automations/new')}
+          disabled={!operationalMode.canWrite}
+          title={operationalMode.writeBlockReason ?? undefined}
+        >
+          {t('automationList.new', 'New')}
+        </Button>
+      }
+      query={automationsQuery}
     >
-      <FadeIn>
-        <BulkActionToolbar
-          selectedIds={Array.from(sel.selectedIds)}
-          total={visibleIds.length}
-          onClear={sel.clear}
-          itemNoun={{
-            one: t('automationList.noun.one', 'automation'),
-            other: t('automationList.noun.other', 'automations'),
-          }}
-          actions={[
-            {
-              id: 'enable',
-              label: t('automationList.bulk.enable', 'Enable'),
-              icon: <Icons.play className="h-4 w-4" />,
-              onClick: async (ids) => {
-                await bulkUpdate.mutateAsync({
-                  ids: ids.map((i) => Number(i)),
-                  op: 'enable',
-                });
-                sel.clear();
-              },
-            },
-            {
-              id: 'disable',
-              label: t('automationList.bulk.disable', 'Disable'),
-              icon: <Icons.pause className="h-4 w-4" />,
-              onClick: async (ids) => {
-                await bulkUpdate.mutateAsync({
-                  ids: ids.map((i) => Number(i)),
-                  op: 'disable',
-                });
-                sel.clear();
-              },
-            },
-            {
-              id: 'delete',
-              label: t('automationList.bulk.delete', 'Delete'),
-              variant: 'danger',
-              icon: <Icons.delete className="h-4 w-4" />,
-              confirm: {
-                title: t(
-                  'automationList.bulk.deleteConfirm.title',
-                  'Delete automations?',
-                ),
-                description: t(
-                  'automationList.bulk.deleteConfirm.body',
-                  'Selected automations will stop running and be removed permanently. This cannot be undone.',
-                ),
-                confirmLabel: t('common.delete', 'Delete'),
-              },
-              onClick: async (ids) => {
-                await bulkUpdate.mutateAsync({
-                  ids: ids.map((i) => Number(i)),
-                  op: 'delete',
-                });
-                sel.clear();
-              },
-            },
-          ]}
+      <OperationalWriteNotice
+        title={t(
+          'automationList.readOnly.title',
+          'Bulk automation controls are read-only',
+        )}
+      />
+      <StaleRefreshWarning state={automationsState} label={t('automationList.title', 'Automation rules')} />
+      <StaleRefreshWarning state={vehiclesState} label={t('nav.groups.vehicles', 'Vehicles')} />
+      {vehiclesState.isRefreshing && (
+        <Text role="status" aria-busy="true" color="secondary">
+          {t('nav.groups.vehicles', 'Vehicles')}: {t('freshness.updating', 'Updating…')}
+        </Text>
+      )}
+      {vehiclesState.fatalError && (
+        <QueryError
+          error={vehiclesState.fatalError}
+          resourceName={t('nav.groups.vehicles', 'Vehicles')}
+          onRetry={() => vehiclesQuery.refetch()}
         />
+      )}
+      {!vehiclesState.hasData && !vehiclesState.fatalError && !vehiclesState.isRefreshBlocked && (vehiclesQuery.isLoading || vehiclesQuery.isFetching) && (
+        <Text role="status" color="secondary">{t('common.loading', 'Loading...')}</Text>
+      )}
+      {!vehiclesState.hasData && vehiclesState.isRefreshBlocked && !vehiclesState.fatalError && (
+        <DataSourceNotice sources={[{ id: 'automation-vehicles', label: t('nav.groups.vehicles', 'Vehicles'), query: vehiclesQuery }]} />
+      )}
+      {bulkFailures.length > 0 && (
+        <AlertBanner variant="warning" role="status" aria-live="polite"
+          title={t('common.error', 'Error')}>
+          <ul className="space-y-1">
+            {bulkFailures.map((failure) => (
+              <li key={failure.id}>
+                <Text as="span" color="secondary">#{failure.id}: {failure.reason}</Text>
+              </li>
+            ))}
+          </ul>
+        </AlertBanner>
+      )}
 
-        <GlassPanel className="overflow-hidden">
-          {isLoading ? (
-            <div className="space-y-2 p-4">
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-            </div>
-          ) : error ? (
-            <ErrorDisplay error={error} />
-          ) : automations.length === 0 ? (
-            <EmptyState
-              title={t('automationList.empty.title', 'No automations yet')}
-              message={t(
-                'automationList.empty.body',
-                'Create your first automation in the builder.',
-              )}
-              actionTo={{
-                label: t('automationList.empty.cta', 'Open builder'),
-                to: '/automations/new',
-              }}
+      <FadeIn>
+        <section aria-label={t('automationList.kpis', 'Automation summary')}>
+          <AutomationRulesBrief
+            bulk stats={stats} hasData={automationsState.hasData}
+            loading={isLoading}
+            retained={Boolean(automationsState.refreshError || automationsState.isRefreshBlocked)}
+          />
+          {error && (
+            <QueryError
+              error={error}
+              onRetry={() => refetch()}
+              className="col-span-2 lg:col-span-3 3xl:col-span-6"
             />
-          ) : (
-            <table className="w-full text-sm">
-              <thead className="border-b border-[var(--border-subtle)] bg-[var(--surface-2)] text-left text-[var(--text-secondary)]">
-                <tr>
-                  <th className="w-12 px-3 py-3">
-                    <VisuallyHidden as="label" htmlFor="automations-master">
-                      {t('bulk.selectAll', 'Select all')}
-                    </VisuallyHidden>
-                    <input
-                      id="automations-master"
-                      type="checkbox"
-                      checked={masterState === 'all'}
-                      ref={(el) => {
-                        if (el) el.indeterminate = masterState === 'some';
-                      }}
-                      onChange={onMasterToggle}
-                      className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-transparent"
-                      aria-label={t('bulk.selectAll', 'Select all')}
-                    />
-                  </th>
-                  <th className="px-3 py-3">{t('automationList.col.name', 'Name')}</th>
-                  <th className="px-3 py-3">{t('automationList.col.desc', 'Description')}</th>
-                  <th className="px-3 py-3">{t('automationList.col.runs', 'Runs')}</th>
-                  <th className="px-3 py-3">{t('automationList.col.status', 'Status')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {automations.map((a) => {
-                  const checked = sel.isSelected(a.id);
-                  return (
-                    <tr
-                      key={a.id}
-                      className="border-b border-[var(--border-subtle)] hover:bg-[var(--surface-2)]"
-                      data-selected={checked || undefined}
-                    >
-                      <td className="px-3 py-3">
-                        <VisuallyHidden as="label" htmlFor={`automation-${a.id}`}>
-                          {t('bulk.selectRow', 'Select row')}
-                        </VisuallyHidden>
-                        <input
-                          id={`automation-${a.id}`}
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => sel.toggle(a.id)}
-                          className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-transparent"
-                          aria-label={t('automationList.selectAutomation', 'Select automation {{name}}', { name: a.name })}
-                        />
-                      </td>
-                      <td className="px-3 py-3 font-medium text-[var(--text-primary)]">
-                        <Link
-                          to={`/automations/${a.id}`}
-                          className="text-cyan-300 underline-offset-2 hover:underline"
-                        >
-                          {a.name}
-                        </Link>
-                      </td>
-                      <td className="px-3 py-3 text-[var(--text-secondary)]">
-                        {a.description ?? '—'}
-                      </td>
-                      <td className="px-3 py-3 text-[var(--text-secondary)]">
-                        {a.execution_count ?? 0}
-                      </td>
-                      <td className="px-3 py-3">
-                        {a.enabled ? (
-                          <Badge variant="success">{t('common.enabled', 'Enabled')}</Badge>
-                        ) : (
-                          <Badge variant="neutral">{t('common.disabled', 'Disabled')}</Badge>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
           )}
+        </section>
+      </FadeIn>
+
+      <BulkActionToolbar
+        selectedIds={effectiveSelected}
+        total={automations.length}
+        selectionScope="loaded"
+        selectionSummary={
+          <span className="whitespace-pre-line">
+            {t('bulk.selected', { count: effectiveSelected.length, defaultValue: '{{count}} selected' })}
+            {' · '}{t('automations.brief.scope', 'All loaded rules · unfiltered')}
+            {'\n'}{selectedReview}
+          </span>
+        }
+        onClear={clearSelection}
+        itemNoun={{
+          one: t('automationList.noun.one', 'automation'),
+          other: t('automationList.noun.other', 'automations'),
+        }}
+        actions={[
+          {
+            id: 'enable',
+            label: t('automationList.bulk.enable', 'Enable'),
+            icon: <Icon icon={Play} />,
+            disabled: !operationalMode.canWrite,
+            disabledReason: operationalMode.writeBlockReason ?? undefined,
+            confirm: {
+              title: t('automationList.bulk.enable', 'Enable'),
+              description: selectedReview,
+              confirmLabel: t('automationList.bulk.enable', 'Enable'),
+            },
+            onClick: (ids) => runBulk(ids, 'enable'),
+          },
+          {
+            id: 'disable',
+            label: t('automationList.bulk.disable', 'Disable'),
+            icon: <Icon icon={Pause} />,
+            disabled: !operationalMode.canWrite,
+            disabledReason: operationalMode.writeBlockReason ?? undefined,
+            confirm: {
+              title: t('automationList.bulk.disable', 'Disable'),
+              description: selectedReview,
+              confirmLabel: t('automationList.bulk.disable', 'Disable'),
+            },
+            onClick: (ids) => runBulk(ids, 'disable'),
+          },
+          {
+            id: 'delete',
+            label: t('automationList.bulk.delete', 'Delete'),
+            variant: 'danger',
+            icon: <Icon icon={Trash2} />,
+            disabled: !operationalMode.canWrite,
+            disabledReason: operationalMode.writeBlockReason ?? undefined,
+            confirm: {
+              title: t('automationList.bulk.deleteConfirm.title', 'Delete automations?'),
+              description: `${t(
+                'automationList.bulk.deleteConfirm.body',
+                'Selected automations will stop running and be removed permanently. This cannot be undone.',
+              )}\n\n${selectedReview}`,
+              confirmLabel: t('common.delete', 'Delete'),
+            },
+            onClick: (ids) => runBulk(ids, 'delete'),
+          },
+        ]}
+      />
+
+      <FadeIn delay={0.1}>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+          <div className="min-w-0 xl:col-span-2">
+            <AutomationListTable
+              automations={filtered}
+              vehicleLookup={vehicleLookup}
+              selectedKeys={effectiveSelected}
+              onSelectionChange={setSelectedKeys}
+              isLoading={isLoading}
+              error={error}
+              onRetry={refetch}
+              totalCount={automations.length}
+              hasData={automationsState.hasData}
+              dataState={automationsState}
+            />
+          </div>
+          <AutomationStatusPanel
+            stats={{ ...stats, total: automationsState.hasData ? stats.total : undefined }}
+            isLoading={isLoading}
+            error={error}
+            onRetry={refetch}
+            dataState={automationsState}
+          />
+        </section>
+      </FadeIn>
+      <FadeIn delay={0.15}>
+        <GlassPanel className="p-4 sm:p-5">
+          <RoutineWizard actionsDisabled={!operationalMode.canWrite} />
         </GlassPanel>
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

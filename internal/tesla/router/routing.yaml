@@ -37,6 +37,7 @@ routes:
   - field: ACChargingPower
     dest: charging_telemetry
     column: ac_charging_power_w
+    also_signal_log: true
   - field: AutoSeatClimateLeft
     dest: climate_snapshot
     column: auto_seat_climate_left
@@ -75,6 +76,12 @@ routes:
   - field: BrickVoltageMax
     dest: signal_log
   - field: BrickVoltageMin
+    dest: signal_log
+  - field: BrickSocMinPercent
+    dest: signal_log
+  - field: Cabin12vPortKeepOn
+    dest: signal_log
+  - field: Cabin48vPortKeepOn
     dest: signal_log
   - field: CabinOverheatProtectionMode
     dest: climate_snapshot
@@ -166,6 +173,7 @@ routes:
   - field: DCChargingPower
     dest: charging_telemetry
     column: dc_charging_power_w
+    also_signal_log: true
   - field: DCDCEnable
     dest: signal_log
   - field: DefrostForPreconditioning
@@ -433,6 +441,8 @@ routes:
   - field: Gear
     dest: drive_telemetry
     column: gear
+  - field: GpsAccuracyMeters
+    dest: signal_log
   - field: GpsHeading
     dest: positions
     column: heading_deg
@@ -504,6 +514,10 @@ routes:
   - field: LateralAcceleration
     dest: drive_telemetry
     column: lateral_acceleration_mps2
+  - field: GradeEstimatePercent
+    dest: signal_log
+  - field: LifetimeEnergyChargedKwh
+    dest: signal_log
   - field: LifetimeEnergyGainedRegen
     dest: drive_telemetry
     column: lifetime_energy_gained_regen_wh
@@ -595,11 +609,12 @@ routes:
     column: play_status
   # MilesSinceReset is the lifetime distance counter for the user-
   # resettable trip meter (safety_security, UnitKindDistance). The
-  # protomodel codegen tags this field UnitKindDistance so
-  # normalize.toSI converts to meters via the vehicle_unit_history
-  # layer; the SI value lands in signal_log. Despite the legacy
-  # "Miles" name the wire value is in the active SettingDistanceUnit.
+  # wire value is fixed in miles regardless of SettingDistanceUnit, so
+  # normalize.toSI bypasses vehicle_unit_history and converts it directly
+  # to meters before the SI value lands in signal_log.
   - field: MilesSinceReset
+    dest: signal_log
+  - field: MaxSpeedToReachDestinationMph
     dest: signal_log
   - field: MilesToArrival
     dest: signal_log
@@ -608,6 +623,8 @@ routes:
   - field: ModuleTempMax
     dest: signal_log
   - field: ModuleTempMin
+    dest: signal_log
+  - field: NominalFullPackEnergyKwh
     dest: signal_log
   - field: NotEnoughPowerToHeat
     dest: signal_log
@@ -705,6 +722,8 @@ routes:
   # per-vehicle feature flag, and RoofColor is paint trim. Each
   # carries the change feed in signal_log; downstream readers fetch
   # the most recent value back from there. No hot column exists.
+  - field: RemoteStartActive
+    dest: signal_log
   - field: RemoteStartEnabled
     dest: signal_log
   - field: RightHandDrive
@@ -751,8 +770,10 @@ routes:
   # SelfDrivingMilesSinceReset is the lifetime distance counter for
   # the user-resettable FSD-engaged trip meter (safety_security,
   # UnitKindDistance). Same routing rationale as MilesSinceReset —
-  # normalize.toSI converts to meters via the vehicle_unit_history
-  # layer and the SI value lands in signal_log.
+  # the wire value is fixed in miles, normalize.toSI bypasses
+  # vehicle_unit_history, and the SI value lands in signal_log.
+  - field: SemiCruiseSpeedLimitMph
+    dest: signal_log
   - field: SelfDrivingMilesSinceReset
     dest: signal_log
   - field: SemitruckPassengerSeatFoldPosition
@@ -839,9 +860,13 @@ routes:
     dest: signal_log
   # SoftwareUpdate* atomics (vehicle_state). Update-progress UI feeds
   # off the signal_log change stream; no hot column exists.
+  - field: SoftwareUpdateAvailable
+    dest: signal_log
   - field: SoftwareUpdateDownloadPercentComplete
     dest: signal_log
   - field: SoftwareUpdateExpectedDurationMinutes
+    dest: signal_log
+  - field: SoftwareUpdateInProgress
     dest: signal_log
   - field: SoftwareUpdateInstallationPercentComplete
     dest: signal_log

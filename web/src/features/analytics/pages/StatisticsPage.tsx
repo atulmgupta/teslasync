@@ -1,83 +1,59 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
-import {
-  BarChart3, MapPin, Zap, DollarSign, Leaf, Battery,
-  TrendingUp, Gauge, RefreshCw, Car, Clock,
-} from 'lucide-react';
+import { RefreshCw, Car, Clock } from 'lucide-react';
 
-import { PageContainer, Grid } from '@/components/layout';
-import { GlassPanel, Select, Button } from '@/components/ui';
-import { MetricCard, SavedViewMenu, DataFreshnessAuto } from '@/components/data-display';
+import { PageLayout, Section, CardGrid, ChartCard } from '@/components/layout';
+import { Button, Text } from '@/components/ui';
+import { SavedViewMenu, FreshnessDotAuto } from '@/components/data-display';
 import {
-  RadialGauge, ChartTooltip, ChartContainer, ChartLegend,
+  ChartTooltip, ChartLegend,
   chartGrid, axisTickSm,
   BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
 } from '@/components/charts';
-import { Skeleton, EmptyState, ChartBlockSkeleton, StatGridSkeleton } from '@/components/feedback';
+import { Skeleton, EmptyState, StaleRefreshWarning, DataStateNotice, DataSourceNotice } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
-import { RangePicker } from '@/components/forms';
 
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useFleetAnalytics, useMileageStats, useStateSummary } from '@/api/hooks/useAnalytics';
 import { useBatteryHealthAnalytics } from '@/api/hooks/useEnergy';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useUnits } from '@/hooks/useUnits';
-import { useFormatting } from '@/hooks/useFormatting';
 import { useChartPalette } from '@/hooks/useChartPalette';
 import { useSavedViewUrl } from '@/hooks/useSavedViewUrl';
-import { useUrlBatch, useUrlString } from '@/hooks/useUrlState';
+import { useRangeState } from '@/hooks/useRangeState';
 import { useHiddenSeries } from '@/hooks/useHiddenSeries';
-import { convertDistanceFromSI } from '@/lib/unitConversion';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { cn } from '@/lib/cn';
-import { request } from '@/api/client';
+import { useDataState } from '@/hooks/useDataState';
+import { convertDistanceFromSI, convertEfficiencyFromSI } from '@/lib/unitConversion';
+import { knownNumber } from '@/api/dataState';
 
-const KM_PER_MILE = 1.609344;
+import { request } from '@/api/client';
+import {
+  StatisticsChartPlacement, StatisticsSource, type PeriodStats,
+} from '../components/statistics-modernization';
+import { StatisticsPeriodBrief } from '../components/operationalbrief-n-z/StatisticsPeriodBrief';
+import { StatisticsMileageBrief } from '../components/operationalbrief-n-z/StatisticsMileageBrief';
+import { StatisticsBatteryBrief } from '../components/operationalbrief-n-z/StatisticsBatteryBrief';
+
 const METERS_PER_KM = 1000;
 
-/* ── Types ────────────────────────────────────────────────────────── */
-
-interface PeriodStats {
-  total_distance: number;
-  total_drives: number;
-  energy_used: number;
-  avg_efficiency: number;
-  total_cost: number;
-  co2_saved: number;
-}
-
-const STATE_COLORS: Record<string, string> = {
-  driving: '#10b981',
-  charging: '#00f0ff',
-  parked: '#f59e0b',
-  sleeping: '#64748b',
-  online: '#3b82f6',
-  idle: '#a855f7',
+const STATE_SERIES: Record<string, number> = {
+  driving: 1,
+  charging: 0,
+  parked: 2,
+  sleeping: 5,
+  online: 4,
+  idle: 3,
 };
-
-/* ── Loading skeleton ────────────────────────────────────────────── */
-
-/**
- * Mirrors the StatisticsPage layout while data loads:
- * 5 period-stat cards → 3 averages → 1 battery-health panel →
- * 2 side-by-side panels (state + mileage) → 1 vehicle-comparison chart.
- */
-function StatisticsSkeleton() {
-  return (
-    <div className="space-y-6" data-testid="statistics-skeleton">
-      <StatGridSkeleton cards={5} className="sm:grid-cols-3 lg:grid-cols-5" />
-      <StatGridSkeleton cards={3} className="grid-cols-1 sm:grid-cols-3 md:grid-cols-3" />
-      <Skeleton className="h-56 rounded-xl" />
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <ChartBlockSkeleton height={280} />
-        <Skeleton className="h-72 rounded-xl" />
-      </div>
-      <ChartBlockSkeleton height={320} />
-    </div>
-  );
-}
+const STATE_LABELS: Record<string, string> = {
+  driving: 'digitalTwin.statusLabel.driving',
+  charging: 'digitalTwin.statusLabel.charging',
+  parked: 'digitalTwin.statusLabel.parked',
+  sleeping: 'digitalTwin.statusLabel.sleeping',
+  online: 'digitalTwin.statusLabel.online',
+  idle: 'digitalTwin.statusLabel.idle',
+};
 
 /* ── Page ─────────────────────────────────────────────────────────── */
 
@@ -85,249 +61,285 @@ export default function StatisticsPage() {
   const { t } = useTranslation();
   usePageTitle(t('statistics.title', 'Statistics'));
   const { unitPrefs } = useUnits();
-  const { formatCurrency } = useFormatting();
   const distanceUnit = unitPrefs.distance;
   const efficiencyUnit = distanceUnit === 'mi' ? 'Wh/mi' : 'Wh/km';
   // backend `total_distance` and `vehicle_comparison[].distance` are SI km;
-  // `avg_efficiency` is SI Wh/km. Convert at boundary so display matches the
-  // user's distance unit pref.
-  const fromKm = (km: number) => convertDistanceFromSI(km * METERS_PER_KM, distanceUnit);
-  const whPerKmToDisplay = (whPerKm: number) =>
-    distanceUnit === 'mi' ? whPerKm * KM_PER_MILE : whPerKm;
+  // `avg_efficiency` is SI Wh/km. Convert at the display boundary so values
+  // match the user's distance-unit preference.
+  // Memoised so the derived `compData`/`stateData` charts keep a stable
+  // dependency identity across re-renders (they close over `fromKm`).
+  const fromKm = useCallback(
+    (km: number) => convertDistanceFromSI(km * METERS_PER_KM, distanceUnit),
+    [distanceUnit],
+  );
+  const whPerKmToDisplay = useCallback(
+    (whPerKm: number) => convertEfficiencyFromSI(whPerKm, distanceUnit),
+    [distanceUnit],
+  );
   const savedView = useSavedViewUrl();
 
-  const [, setUrlVehicleId] = useUrlString('vehicle_id', '');
-  const { vehicleId, vehicles, setVehicleId } = useSelectedVehicle();
+  const { vehicleId } = useSelectedVehicle();
   const activeId = vehicleId != null ? String(vehicleId) : '';
 
-  const onPickVehicle = (id: string) => {
-    const n = Number(id);
-    if (Number.isFinite(n) && n > 0) {
-      setVehicleId(n);
-      setUrlVehicleId(id);
-    }
-  };
+  const { startInstant, endInstantExclusive } = useRangeState({
+    persistKey: 'statistics.range',
+    defaultPresetId: '1y',
+  });
 
-  const defaultStart = useMemo(() => {
-    const d = new Date(); d.setFullYear(d.getFullYear() - 1);
-    return d.toISOString().slice(0, 10);
-  }, []);
-  const defaultEnd = useMemo(() => new Date().toISOString().slice(0, 10), []);
-  const [startDate] = useUrlString('from', defaultStart);
-  const [endDate] = useUrlString('to', defaultEnd);
-  const setRangeBatch = useUrlBatch();
-
-  // Reactive chart palette: color-blind safe or neon per user preference.
+  // Keep state identities stable in the existing preference-aware palette.
   const palette = useChartPalette();
 
-  // Persist hidden series in the URL so users can isolate one fleet
-  // metric across the multi-vehicle distance/energy bar chart.
+  // Persist hidden series in the URL so users can isolate one fleet metric
+  // across the multi-vehicle distance/energy bar chart.
   const fleetCompareHidden = useHiddenSeries('fleet-vehicle-comparison');
 
   /* ── Data hooks ────────────────────────────────────────────────── */
   const statsQuery = useQuery({
     queryKey: ['period-stats', activeId],
-    queryFn: () => request<PeriodStats>(`/analytics/period-stats?vehicle_id=${activeId}`),
+    queryFn: ({ signal }) => request<PeriodStats>(`/analytics/period-stats?vehicle_id=${activeId}`, { signal }),
     enabled: !!activeId,
   });
-  const { data: stats, isLoading, error, refetch } = statsQuery;
+  const { data: stats, isLoading: statsLoading, error: statsError, refetch } = statsQuery;
 
-  const { data: batteryHealth } = useBatteryHealthAnalytics(activeId || null);
-  const { data: mileage } = useMileageStats(activeId);
-  const { data: stateSummary } = useStateSummary(activeId);
-  const { data: fleet } = useFleetAnalytics(30, startDate);
+  const batteryQuery = useBatteryHealthAnalytics(activeId || null);
+  const mileageQuery = useMileageStats(activeId);
+  const stateQuery = useStateSummary(activeId, { start: startInstant, end: endInstantExclusive });
+  const { data: stateSummary, isLoading: stateLoading } = stateQuery;
+  const fleetQuery = useFleetAnalytics({ start: startInstant, end: endInstantExclusive });
+  const { data: fleetResponse, isLoading: fleetLoading } = fleetQuery;
+  const fleet = fleetResponse;
+  const stateSource = useDataState(stateQuery, { provenance: 'historical' });
+  const fleetSource = useDataState(fleetQuery, { provenance: 'historical' });
 
   /* ── Derived ───────────────────────────────────────────────────── */
-  const avgDriveDistance = stats && stats.total_drives > 0
-    ? stats.total_distance / stats.total_drives : 0;
-
   const stateData = useMemo(() => {
     if (!stateSummary?.length) return [];
-    // Backend (deleted) returned `total_min`; legacy camelCase wrapper
-    // surfaced `totalMin`. Reading both via fallback keeps the empty-state
-    // banner correct even if a future replacement endpoint emits snake_case.
-    const total = stateSummary.reduce((s, e) => {
-      const minutes = (e as { totalMin?: number; total_min?: number }).totalMin
-        ?? (e as { total_min?: number }).total_min ?? 0;
-      return s + minutes;
-    }, 0);
     return stateSummary.map((e) => {
-      const minutes = (e as { totalMin?: number; total_min?: number }).totalMin
-        ?? (e as { total_min?: number }).total_min ?? 0;
+      const percentage = knownNumber(e.percentage);
       return {
-        name: e.state,
-        value: Math.round((minutes / Math.max(total, 1)) * 100),
-        fill: STATE_COLORS[e.state] ?? palette[5],
+        state: e.state,
+        name: Object.prototype.hasOwnProperty.call(STATE_LABELS, e.state) ? t(STATE_LABELS[e.state]) : e.state,
+        value: percentage != null && percentage >= 0 && percentage <= 100
+          ? Math.round(percentage) : null,
+        fill: palette[Object.prototype.hasOwnProperty.call(STATE_SERIES, e.state) ? STATE_SERIES[e.state] : 5],
       };
     });
-  }, [stateSummary, palette]);
+  }, [stateSummary, palette, t]);
 
   const compData = useMemo(() => {
     if (!fleet?.vehicle_comparison) return [];
     return fleet.vehicle_comparison.map((v) => ({
-      name: v.name ?? `Vehicle ${v.id}`,
-      distance: Math.round(fromKm(v.distance)),
-      energy: Math.round(v.energy),
+      name: v.name ?? t('vehiclePicker.fallbackName', 'Vehicle {{id}}', { id: v.id }),
+      distance: knownNumber(v.distance) != null ? Math.round(fromKm(v.distance)) : null,
+      energy: knownNumber(v.energy) != null ? Math.round(v.energy) : null,
     }));
-  }, [fleet, fromKm]);
+  }, [fleet, fromKm, t]);
 
-  const vehicleOptions = vehicles.map((v) => ({
-    value: String(v.id),
-    label: v.display_name || v.vin,
-  }));
+  /* ── Toolbar ───────────────────────────────────────────────────── */
+  const refreshAction = (
+    <Button
+      size="sm"
+      className="min-h-11 min-w-11 md:min-h-9 md:min-w-9"
+      onClick={() => { void refetch(); }}
+      aria-label={t('common.refresh', 'Refresh')}
+    >
+      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+    </Button>
+  );
 
   /* ── Render ────────────────────────────────────────────────────── */
   return (
-    <PageContainer
+    <PageLayout
       title={t('statistics.title', 'Statistics')}
       subtitle={t('statistics.subtitle', 'Lifetime vehicle statistics and records')}
-      error={error as Error | null}
-      actions={
-        <div className={cn('flex flex-wrap items-center gap-2')}>
-          {vehicles.length > 0 && (
-            <Select value={activeId} onChange={(e) => onPickVehicle(e.target.value)} options={vehicleOptions} />
-          )}
-          <RangePicker value={{ start: startDate, end: endDate }} onChange={(r) => setRangeBatch({ from: r.start, to: r.end })} align="end" triggerTestId="statistics-range" />
-          <Button size="sm" onClick={() => { void refetch(); }}>
-            <RefreshCw className="h-3.5 w-3.5" />
-          </Button>
-          <SavedViewMenu
-            route="/statistics"
-            currentQuery={savedView.currentQuery}
-            onApply={savedView.apply}
-          />
-          <DataFreshnessAuto query={statsQuery} />
-        </div>
+      metadataActions={<FreshnessDotAuto query={statsQuery} />}
+      secondaryActions={refreshAction}
+      overflowActions={
+        <SavedViewMenu
+          route="/statistics"
+          currentQuery={savedView.currentQuery}
+          onApply={savedView.apply}
+        />
       }
     >
-      {isLoading ? (
-        <StatisticsSkeleton />
-      ) : !stats ? (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<BarChart3 className="h-10 w-10" />} title={t('statistics.noData', 'No Data')} message={t('statistics.noDataMsg', 'No statistics available for this vehicle.')} />
-      ) : (
-        <>
-          {/* ── Period Stats ──────────────────────────────────── */}
-          <FadeIn>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-              <MetricCard label={t('statistics.totalDistance', 'Total Distance')} value={`${fmtInt(fromKm(stats.total_distance))} ${distanceUnit}`} icon={<MapPin className="h-4 w-4" />} color="cyan" />
-              <MetricCard label={t('statistics.totalDrives', 'Total Drives')} value={fmtInt(stats.total_drives)} icon={<TrendingUp className="h-4 w-4" />} color="green" />
-              <MetricCard label={t('statistics.totalEnergy', 'Total Energy')} value={`${fmtNumber(stats.energy_used)} kWh`} icon={<Zap className="h-4 w-4" />} color="amber" />
-              <MetricCard label={t('statistics.totalCost', 'Total Cost')} value={formatCurrency(stats.total_cost, 0)} icon={<DollarSign className="h-4 w-4" />} color="red" />
-              <MetricCard label={t('statistics.co2Saved', 'CO₂ Saved')} value={`${fmtNumber(stats.co2_saved)} kg`} icon={<Leaf className="h-4 w-4" />} color="green" />
-            </div>
-          </FadeIn>
+      {/* Period totals and averages retain the original source and scope. */}
+      <Section id="statistics-period" title={t('statistics.periodSummary', 'Totals and averages')}>
+        <FadeIn>
+          <CardGrid label={t('statistics.periodSummary', 'Totals and averages')} items={[{
+            id: 'statistics-period',
+            size: 'full',
+            content: (
+              <StatisticsChartPlacement>
+                <StatisticsPeriodBrief
+                  stats={stats}
+                  loading={statsLoading}
+                  error={statsError}
+                  onRetry={() => { void refetch(); }}
+                  fromKm={fromKm}
+                  whPerKmToDisplay={whPerKmToDisplay}
+                  distanceUnit={distanceUnit}
+                  efficiencyUnit={efficiencyUnit}
+                />
+              </StatisticsChartPlacement>
+            ),
+          }]} />
+        </FadeIn>
+      </Section>
 
-          {/* ── Averages ─────────────────────────────────────── */}
-          <FadeIn delay={0.05}>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <MetricCard label={t('statistics.avgDriveDistance', 'Avg Drive Distance')} value={`${fmtNumber(fromKm(avgDriveDistance))} ${distanceUnit}`} icon={<MapPin className="h-4 w-4" />} color="cyan" />
-              <MetricCard label={t('statistics.avgEfficiency', 'Avg Efficiency')} value={`${fmtNumber(whPerKmToDisplay(stats.avg_efficiency))} ${efficiencyUnit}`} icon={<Gauge className="h-4 w-4" />} color="green" />
-              <MetricCard label={t('statistics.costPerKm', 'Cost per km')} value={stats.total_distance > 0 ? formatCurrency(stats.total_cost / stats.total_distance, 3) : '—'} icon={<DollarSign className="h-4 w-4" />} color="amber" />
-            </div>
-          </FadeIn>
-
-          {/* ── Battery Health ────────────────────────────────── */}
-          <FadeIn delay={0.1}>
-            <GlassPanel className="p-6">
-              <h2 className="mb-4 text-lg font-semibold text-[var(--text-primary)]">
-                {t('statistics.batteryHealth', 'Battery Health')}
-              </h2>
-              {batteryHealth ? (
-                <Grid cols={{ default: 1, md: 2 }} gap={4}>
-                  <div className="flex justify-center">
-                    <RadialGauge value={Math.round(batteryHealth.current_soh)} max={100} label={t('statistics.health', 'Health')} unit="%" color="#10b981" size={140} />
-                  </div>
-                  <Grid cols={{ default: 2 }} gap={3}>
-                    <MetricCard label={t('statistics.capacity', 'Capacity')} value={`${fmtNumber(batteryHealth.estimated_capacity, 1)} kWh`} icon={<Battery className="h-4 w-4" />} color="cyan" />
-                    <MetricCard label={t('statistics.degradation', 'Degradation')} value={`${fmtNumber(batteryHealth.degradation_rate_yr, 2)}%/yr`} icon={<TrendingUp className="h-4 w-4" />} color="amber" />
-                    <MetricCard label={t('statistics.cycles', 'Cycles')} value={fmtInt(batteryHealth.total_cycles)} icon={<RefreshCw className="h-4 w-4" />} color="purple" />
-                    <MetricCard label={t('statistics.age', 'Age')} value={`${batteryHealth.battery_age_months} mo`} icon={<Clock className="h-4 w-4" />} color="green" />
-                  </Grid>
-                </Grid>
-              ) : (
-                <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Battery className="h-8 w-8" />} message={t('statistics.noBattery', 'No battery health data available')} className="py-8" />
-              )}
-            </GlassPanel>
-          </FadeIn>
-
-          {/* ── State Distribution + Mileage ──────────────────── */}
-          <FadeIn delay={0.15}>
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-              {/* State Distribution PieChart */}
-              {/* chart-a11y:no-table pie-chart slices are aggregated state counts; SR users get the same info via the State page */}
-              <ChartContainer
-                title={t('statistics.stateDistribution', 'State Distribution')}
-                ariaLabel={t('statistics.stateDistribution.aria', 'Vehicle state distribution pie chart')}
-                exportable
-                exportFilename="state-distribution"
-              >
-                {stateData.length > 0 ? (
-                  <div className="h-64">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie data={stateData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={90} paddingAngle={3}>
-                          {stateData.map((entry, i) => <Cell key={i} fill={entry.fill} />)}
-                        </Pie>
-                        <Legend />
-                        <Tooltip content={<ChartTooltip />} />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                ) : (
-                  <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Clock className="h-8 w-8" />} message={t('statistics.noStates', 'No state distribution data')} className="py-8" />
-                )}
-              </ChartContainer>
-
-              {/* Mileage Summary */}
-              <GlassPanel className="p-6">
-                <h2 className="mb-4 text-lg font-semibold text-[var(--text-primary)]">
-                  {t('statistics.mileage', 'Mileage Summary')}
-                </h2>
-                {mileage ? (
-                  <Grid cols={{ default: 2 }} gap={3}>
-                    <MetricCard label={t('statistics.totalMileage', 'Total Distance')} value={`${fmtInt(fromKm(mileage.lifetime_km))} ${distanceUnit}`} icon={<MapPin className="h-4 w-4" />} color="cyan" />
-                    <MetricCard label={t('statistics.dailyAvg', 'Daily Average (30d)')} value={`${fmtNumber(fromKm((mileage.last_30d_km ?? 0) / 30))} ${distanceUnit}`} icon={<Car className="h-4 w-4" />} color="green" />
-                    <MetricCard label={t('statistics.totalDrives', 'Total Drives')} value={fmtInt(mileage.drive_count_lifetime)} icon={<Clock className="h-4 w-4" />} color="purple" />
-                    <MetricCard label={t('statistics.yearlyProjection', 'Yearly Projection')} value={`${fmtInt(fromKm(((mileage.last_30d_km ?? 0) / 30) * 365))} ${distanceUnit}`} icon={<TrendingUp className="h-4 w-4" />} color="amber" />
-                  </Grid>
-                ) : (
-                  <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Car className="h-8 w-8" />} message={t('statistics.noMileage', 'No mileage data available')} className="py-8" />
-                )}
-              </GlassPanel>
-            </div>
-          </FadeIn>
-
-          {/* ── Vehicle Comparison ────────────────────────────── */}
-          <FadeIn delay={0.2}>
-            {/* chart-a11y:no-table multi-vehicle bar chart — fleet rollup with per-vehicle drill-down available */}
-            <ChartContainer
-              title={t('statistics.vehicleComparison', 'Vehicle Comparison')}
-              ariaLabel={t('statistics.vehicleComparison.aria', 'Distance and energy bar chart comparing all vehicles in the fleet')}
-              chartKey="fleet-vehicle-comparison"
-              exportable
-              exportFilename="vehicle-comparison"
+      <Section id="statistics-health-state" title={t('statistics.healthAndState', 'Battery health and vehicle states')}>
+        <FadeIn delay={0.1}>
+          <CardGrid label={t('statistics.healthAndState', 'Battery health and vehicle states')} items={[
+            { id: 'statistics-battery', size: 'half', content: <StatisticsBatteryBrief query={batteryQuery} /> },
+            { id: 'statistics-state', size: 'half', content: (
+          <StatisticsChartPlacement>
+          <StaleRefreshWarning state={stateSource} label={t('statistics.stateDistribution', 'State distribution')} />
+          <ChartCard
+            size="standard"
+            title={t('statistics.stateDistribution', 'State distribution')}
+            ariaLabel={t('statistics.stateDistributionAria', 'Vehicle state distribution pie chart')}
+            loading={stateSummary == null && stateLoading && stateQuery.fetchStatus !== 'paused' && !stateSource.fatalError}
+            error={stateSource.fatalError}
+            onRetry={() => { void stateQuery.refetch(); }}
+            empty={stateSummary != null && stateData.length === 0}
+            emptyIcon={<Clock className="h-8 w-8" aria-hidden="true" />}
+            emptyMessage={t('statistics.noStates', 'No state distribution data')}
+            emptyDescription={t('statistics.noStatesDescription', 'Driving, charging, and parked-state history will populate this distribution over time.')}
+            emptyActionTo={{ label: t('routes.stateMachineDebugger', 'State machine debugger'), to: '/state-debugger' }}
+            exportable={stateSummary != null}
+            exportFilename="state-distribution"
+            height={280}
+            data={stateData}
+            dataColumns={[
+              { key: 'name', label: t('timeline.toState', 'To state') },
+              { key: 'state', label: t('common.state', 'State') },
+              { key: 'value', label: t('statistics.stateShare', 'Share of recorded state time (%)') },
+            ]}
+            exportData={stateData}
+          >
+            <StatisticsSource
+              hasData={stateSummary != null}
+              emptyWhen={stateData.length === 0}
+              loading={stateLoading && stateQuery.fetchStatus !== 'paused'}
+              error={stateSource.fatalError}
+              onRetry={() => { void stateQuery.refetch(); }}
+              skeleton={<Skeleton data-testid="statistics-state-loading" className="h-full w-full rounded-xl" />}
+              empty={
+                stateQuery.fetchStatus === 'paused' && stateSummary == null ? (
+                  <DataSourceNotice sources={[{ id: 'statistics-state', label: t('statistics.stateDistribution', 'State distribution'), query: stateQuery }]} />
+                ) :
+                <EmptyState
+                  icon={<Clock className="h-8 w-8" aria-hidden="true" />}
+                  message={t('statistics.noStates', 'No state distribution data')}
+                  description={t('statistics.noStatesDescription', 'Driving, charging, and parked-state history will populate this distribution over time.')}
+                  actionTo={{ label: t('routes.stateMachineDebugger', 'State machine debugger'), to: '/state-debugger' }}
+                  className="py-8"
+                />
+              }
             >
-              {compData.length > 1 ? (
-                <div className="h-72">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={compData}>
-                      {chartGrid}
-                      <XAxis dataKey="name" tick={axisTickSm} tickLine={false} axisLine={false} />
-                      <YAxis tick={axisTickSm} tickLine={false} axisLine={false} />
-                      <Tooltip content={<ChartTooltip />} />
-                      <ChartLegend state={fleetCompareHidden} />
-                      <Bar dataKey="distance" name={`${t('statistics.distance', 'Distance')} (${distanceUnit})`} fill={palette[0]} radius={[4, 4, 0, 0]} hide={fleetCompareHidden.isHidden('distance')} />
-                      <Bar dataKey="energy" name={t('statistics.energy', 'Energy (kWh)')} fill={palette[1]} radius={[4, 4, 0, 0]} hide={fleetCompareHidden.isHidden('energy')} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              ) : (
-                <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Car className="h-8 w-8" />} message={t('statistics.singleVehicle', 'Add more vehicles to compare')} className="py-8" />
-              )}
-            </ChartContainer>
-          </FadeIn>
-        </>
-      )}
-    </PageContainer>
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie data={stateData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={90} paddingAngle={3}>
+                    {stateData.map((entry, i) => <Cell key={`${entry.state}-${i}`} fill={entry.fill} />)}
+                  </Pie>
+                  <Legend />
+                  <Tooltip content={<ChartTooltip />} />
+                </PieChart>
+              </ResponsiveContainer>
+            </StatisticsSource>
+          </ChartCard>
+          </StatisticsChartPlacement>
+            ) },
+          ]} />
+        </FadeIn>
+      </Section>
+
+      <Section id="statistics-mileage-fleet" title={t('statistics.mileageAndFleet', 'Mileage and fleet comparison')}>
+        <FadeIn delay={0.2}>
+          <CardGrid label={t('statistics.mileageAndFleet', 'Mileage and fleet comparison')} items={[
+            { id: 'statistics-mileage', size: 'third', content: (
+              <StatisticsChartPlacement>
+                <StatisticsMileageBrief query={mileageQuery} fromKm={fromKm} distanceUnit={distanceUnit} />
+              </StatisticsChartPlacement>
+            ) },
+            { id: 'statistics-fleet', size: 'half', content: (
+          <StatisticsChartPlacement>
+          <StaleRefreshWarning state={fleetSource} label={t('statistics.vehicleComparison', 'Vehicle comparison')} />
+          {fleet?.partial_result?.is_partial && (
+            <DataStateNotice state="partial" role="status" data-testid="statistics-fleet-partial">
+              <Text as="p" variant="bodySm" color="secondary">
+                {t('dataState.partial.message', 'Some sources did not respond. Available results remain visible and are not treated as complete.')}
+              </Text>
+              {(fleet.partial_result.reasons ?? []).map((reason, index) => (
+                <Text as="p" variant="bodySm" color="secondary" key={`${reason}-${index}`}>{reason}</Text>
+              ))}
+              <Button variant="ghost" size="sm" disabled={fleetQuery.isFetching}
+                onClick={() => { void fleetQuery.refetch(); }}>
+                {t('common.refresh', 'Refresh')}
+              </Button>
+            </DataStateNotice>
+          )}
+          <ChartCard
+            size="standard"
+            title={t('statistics.vehicleComparison', 'Vehicle comparison')}
+            ariaLabel={t('statistics.vehicleComparisonAria', 'Distance and energy bar chart comparing all vehicles in the fleet')}
+            chartKey="fleet-vehicle-comparison"
+            loading={fleet == null && fleetLoading && fleetQuery.fetchStatus !== 'paused' && !fleetSource.fatalError}
+            error={fleetSource.fatalError}
+            onRetry={() => { void fleetQuery.refetch(); }}
+            empty={fleet != null && compData.length <= 1}
+            emptyIcon={<Car className="h-8 w-8" aria-hidden="true" />}
+            emptyMessage={t('statistics.singleVehicle', 'Add more vehicles to compare')}
+            emptyDescription={t('statistics.singleVehicleDescription', 'Fleet comparison requires activity from at least two registered vehicles.')}
+            emptyActionTo={{ label: t('statistics.manageVehicles', 'Manage vehicles'), to: '/vehicles' }}
+            exportable={fleet != null}
+            exportFilename="vehicle-comparison"
+            height={300}
+            data={compData}
+            dataColumns={[
+              { key: 'name', label: t('compare.vehicle', 'Vehicle') },
+              { key: 'distance', label: `${t('statistics.distance', 'Distance')} (${distanceUnit})` },
+              { key: 'energy', label: t('statistics.energy', 'Energy (kWh)') },
+            ]}
+            exportData={compData}
+          >
+            <StatisticsSource
+              hasData={fleet != null}
+              emptyWhen={compData.length <= 1}
+              loading={fleetLoading && fleetQuery.fetchStatus !== 'paused'}
+              error={fleetSource.fatalError}
+              onRetry={() => { void fleetQuery.refetch(); }}
+              skeleton={<Skeleton data-testid="statistics-fleet-loading" className="h-full w-full rounded-xl" />}
+              empty={
+                fleetQuery.fetchStatus === 'paused' && fleet == null ? (
+                  <DataSourceNotice sources={[{ id: 'statistics-fleet', label: t('statistics.vehicleComparison', 'Vehicle comparison'), query: fleetQuery }]} />
+                ) :
+                <EmptyState
+                  icon={<Car className="h-8 w-8" aria-hidden="true" />}
+                  message={t('statistics.singleVehicle', 'Add more vehicles to compare')}
+                  description={t('statistics.singleVehicleDescription', 'Fleet comparison requires activity from at least two registered vehicles.')}
+                  actionTo={{ label: t('statistics.manageVehicles', 'Manage vehicles'), to: '/vehicles' }}
+                  className="py-8"
+                />
+              }
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={compData}>
+                  {chartGrid}
+                  <XAxis dataKey="name" tick={axisTickSm} tickLine={false} axisLine={false} />
+                  <YAxis tick={axisTickSm} tickLine={false} axisLine={false} />
+                  <Tooltip content={<ChartTooltip />} />
+                  <ChartLegend state={fleetCompareHidden} />
+                  <Bar dataKey="distance" name={`${t('statistics.distance', 'Distance')} (${distanceUnit})`} fill={palette[0]} radius={[4, 4, 0, 0]} hide={fleetCompareHidden.isHidden('distance')} />
+                  <Bar dataKey="energy" name={t('statistics.energy', 'Energy (kWh)')} fill={palette[1]} radius={[4, 4, 0, 0]} hide={fleetCompareHidden.isHidden('energy')} />
+                </BarChart>
+              </ResponsiveContainer>
+            </StatisticsSource>
+          </ChartCard>
+          </StatisticsChartPlacement>
+            ) },
+          ]} />
+        </FadeIn>
+      </Section>
+    </PageLayout>
   );
 }

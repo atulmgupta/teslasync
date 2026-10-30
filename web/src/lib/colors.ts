@@ -9,9 +9,9 @@
  *   - `buildChartPalette(theme, mode)` is the pure builder for non-React contexts
  *
  * Color-blind-safe default palette:
- *   - `CHART_COLORS_CB_SAFE` (Okabe-Ito) is the new default for `CHART_COLORS`.
- *   - `CHART_COLORS_NEON` retains the original neon palette for the stylistic
- *     dashboard surfaces, exposed via the user `chart_palette` Settings pref.
+ *   - `CHART_COLORS_CB_SAFE` retains the Okabe-Ito hue order as the default.
+ *   - `CHART_COLORS_NEON` retains the saved palette's hue identities, with
+ *     restrained presentation rather than fluorescent chart strokes.
  *   - The reactive `useChartPalette()` (in `@/hooks/useChartPalette`) returns
  *     the user-preferred palette as `readonly string[]` so any chart can opt
  *     in to live re-rendering when the user toggles palettes in Settings.
@@ -19,45 +19,183 @@
  *     pref-derived — "good = green" must stay green even in tesla-red.
  */
 
+import { useMemo } from 'react'
 import { useTheme, type ColorTheme, type ModeTheme } from '@/components/ui/ThemeProvider'
 
 /**
- * Color-blind-safe Okabe-Ito palette (Wong, Nature Methods 2011).
- * Adjacent entries are distinguishable by all three common CVD types
- * (deuteranopia, protanopia, tritanopia). The trailing dark grey replaces
- * pure black so the palette reads on dark surfaces.
+ * Resolve map paint in a connected theme context. Null means the caller must
+ * defer paint or apply its own declared fallback; this never chooses a palette.
+ * Browser probes are transient and no DOM is accessed at module initialization.
+ */
+export function resolveMapRendererColor(input: string, context: HTMLElement): string | null {
+  if (typeof document === 'undefined' || !input.trim() || !context.isConnected) return null
+  const doc = context.ownerDocument
+  const view = doc.defaultView
+  if (!view || typeof view.getComputedStyle !== 'function') return null
+
+  const parent = doc.createElement('span')
+  const probe = doc.createElement('span')
+  try {
+    // Different inherited paints expose invalid-at-computed-value declarations,
+    // including missing/cyclic vars, without mistaking browser black for success.
+    parent.style.setProperty('all', 'initial', 'important')
+    parent.style.setProperty('display', 'none', 'important')
+    // Forced text substitution must not collapse the two validation sentinels.
+    // System-color inputs still resolve through the browser's active palette.
+    parent.style.setProperty('forced-color-adjust', 'none', 'important')
+    parent.style.setProperty('color-scheme', view.getComputedStyle(context).colorScheme, 'important')
+    probe.style.setProperty('all', 'unset', 'important')
+    probe.style.setProperty('color', 'inherit', 'important')
+    probe.style.setProperty('color', input, 'important')
+    probe.style.setProperty('background-color', input, 'important')
+    if (!probe.style.color || probe.style.color === 'inherit') return null
+    parent.appendChild(probe)
+    context.appendChild(parent)
+    parent.style.setProperty('color', 'rgb(1, 2, 3)', 'important')
+    const computed = view.getComputedStyle(probe)
+    const first = computed.color
+    // CSS-wide defaults differ between these properties; a real color does
+    // not. This also permits valid vars whose unused fallback is "initial".
+    if (first !== computed.backgroundColor) return null
+    parent.style.setProperty('color', 'rgb(4, 5, 6)', 'important')
+    const second = view.getComputedStyle(probe).color
+    if (!first || first !== second || /(?:var|light-dark)\s*\(|\b(?:currentcolor|initial|inherit|unset|revert)\b/i.test(first)) return null
+    // A fresh assignment validates the computed serialization, not a retained
+    // prior Canvas fillStyle. Unsupported/non-color computed output is unresolved.
+    const validation = doc.createElement('span')
+    validation.style.color = first
+    return validation.style.color ? first : null
+  } catch {
+    return null
+  } finally {
+    parent.remove()
+  }
+}
+
+/**
+ * Restrained dark presentation in the saved Okabe-Ito hue order.
+ * Labels/markers remain necessary; derived colors require separate CVD QA.
+ */
+/**
+ * Calm categorical chart palette. These are the canonical light-mode marks;
+ * dark-mode variants live in CHART_COLORS_DARK. Hue order prioritizes
+ * distinguishability for common CVD, while text/axes still use text tokens.
  */
 export const CHART_COLORS_CB_SAFE = [
-  '#0072B2', // blue
-  '#E69F00', // orange
-  '#009E73', // bluish green
-  '#F0E442', // yellow
-  '#56B4E9', // sky blue
-  '#D55E00', // vermillion
-  '#CC79A7', // reddish purple
-  '#4B4B4B', // neutral grey (replaces pure black for dark-theme legibility)
+  '#1779e1', // blue
+  '#009d9e', // teal
+  '#20a04e', // green
+  '#ca8000', // amber
+  '#e75c3a', // orange
+  '#d4407c', // rose
+  '#7f57d1', // violet
+  '#63748a', // slate
 ] as const
 
-/**
- * Original neon palette retained as an opt-in for the stylistic dashboard.
- * Selectable via the `chart_palette` Settings preference. New code should
- * prefer the CB-safe default unless the surface is intentionally stylistic.
- */
+/** Persisted legacy "neon" choice is now the same calm second order, never neon. */
 export const CHART_COLORS_NEON = [
-  '#00f0ff', // neon cyan
-  '#10b981', // emerald green
-  '#a855f7', // purple
-  '#f59e0b', // amber
-  '#4f46e5', // indigo
-  '#ef4444', // red
-  '#ec4899', // pink
-  '#14b8a6', // teal
+  '#7f57d1', // violet
+  '#1779e1', // blue
+  '#009d9e', // teal
+  '#20a04e', // green
+  '#ca8000', // amber
+  '#e75c3a', // orange
+  '#d4407c', // rose
+  '#63748a', // slate
 ] as const
 
+export const CHART_COLORS_DARK = [
+  '#65a7fa',
+  '#25c2c2',
+  '#5bbd74',
+  '#eba941',
+  '#f78955',
+  '#f37986',
+  '#ab91f2',
+  '#8a9bb3',
+] as const
+
+export const CHART_COLORS_NEON_DARK = [
+  '#ab91f2',
+  '#65a7fa',
+  '#25c2c2',
+  '#5bbd74',
+  '#eba941',
+  '#f78955',
+  '#f37986',
+  '#8a9bb3',
+] as const
+
+export const CHART_SEQUENTIAL = [
+  '#e7eef8',
+  '#a9c7ee',
+  '#5c9bdc',
+  '#1779e1',
+  '#125db0',
+  '#0b3d78',
+] as const
+
+export const CHART_SEQUENTIAL_DARK = [
+  '#17304f',
+  '#224b70',
+  '#2d6696',
+  '#1779e1',
+  '#65a7fa',
+  '#b0cdf8',
+] as const
+
+export const CHART_DIVERGING = [
+  '#125db0',
+  '#1779e1',
+  '#5c9bdc',
+  '#edf0f3',
+  '#ca8000',
+  '#e75c3a',
+  '#d4407c',
+] as const
+
+export const CHART_DIVERGING_DARK = [
+  '#65a7fa',
+  '#1779e1',
+  '#224b70',
+  '#8a9bb3',
+  '#eba941',
+  '#f78955',
+  '#f37986',
+] as const
+
+export const CHART_NEUTRAL = '#63748a'
+export const CHART_NEUTRAL_DARK = '#8a9bb3'
+
+export const CHART_SEMANTIC = {
+  vehicle: {
+    driving: CHART_COLORS_CB_SAFE[0],
+    charging: CHART_COLORS_CB_SAFE[3],
+    parked: CHART_COLORS_CB_SAFE[1],
+    online: CHART_COLORS_CB_SAFE[2],
+    asleep: CHART_COLORS_CB_SAFE[6],
+    offline: CHART_COLORS_CB_SAFE[7],
+    unknown: CHART_NEUTRAL,
+  },
+  energy: {
+    solar: CHART_COLORS_CB_SAFE[3],
+    battery: CHART_COLORS_CB_SAFE[6],
+    grid: CHART_COLORS_CB_SAFE[5],
+    home: CHART_COLORS_CB_SAFE[1],
+    charging: CHART_COLORS_CB_SAFE[4],
+  },
+  charger: {
+    home: CHART_COLORS_CB_SAFE[2],
+    supercharger: CHART_COLORS_CB_SAFE[5],
+    dc: CHART_COLORS_CB_SAFE[4],
+    work: CHART_COLORS_CB_SAFE[3],
+    other: CHART_COLORS_CB_SAFE[7],
+  },
+} as const
+
 /**
- * Default static chart palette. This uses the CB-safe Okabe-Ito palette so
- * every consumer that imports the bare `CHART_COLORS` constant gets a
- * CVD-safe default automatically. Consumers
+ * Default static dark chart palette, preserving the CB-safe preference.
+ * Consumers
  * that should react to the user's `chart_palette` preference should switch to
  * `useChartPalette()` in `@/hooks/useChartPalette`.
  */
@@ -66,42 +204,56 @@ export const CHART_COLORS = CHART_COLORS_CB_SAFE
 /** Charger type colors (includes both internal keys and display-name keys) */
 export const CHARGER_COLORS: Record<string, string> = {
   // Internal keys (Charging page)
-  supercharger: '#ef4444',
-  dc: '#f59e0b',
-  home: '#10b981',
+  supercharger: CHART_SEMANTIC.charger.supercharger,
+  dc: CHART_SEMANTIC.charger.dc,
+  home: CHART_SEMANTIC.charger.home,
   // Display-name keys (CostAnalysis page)
-  Home: '#10b981',
-  Supercharger: '#ef4444',
-  'Public DC': '#a855f7',
-  'Work / L2': '#f59e0b',
-  Other: '#6366f1',
+  Home: CHART_SEMANTIC.charger.home,
+  Supercharger: CHART_SEMANTIC.charger.supercharger,
+  'Public DC': CHART_SEMANTIC.charger.dc,
+  'Work / L2': CHART_SEMANTIC.charger.work,
+  Other: CHART_SEMANTIC.charger.other,
 }
-
-/** Traffic-light status indicator colors */
-export const STATUS_COLORS = {
-  good: '#10b981',
-  warning: '#f59e0b',
-  critical: '#ef4444',
-} as const
-
-/** Battery health colors */
-export const BATTERY_COLORS = {
-  good: '#10b981',
-  warning: '#f59e0b',
-  critical: '#ef4444',
-} as const
 
 /* ── Semantic Color Constants ── */
 
 export const COLOR = {
-  GOOD: '#10b981',
-  WARN: '#f59e0b',
-  BAD: '#ef4444',
-  CYAN: '#00f0ff',
-  PURPLE: '#a855f7',
-  MUTED: '#6b7280',
-  DARK: '#374151',
+  GOOD: CHART_COLORS_CB_SAFE[2],
+  WARN: CHART_COLORS_CB_SAFE[3],
+  BAD: CHART_COLORS_CB_SAFE[5],
+  CYAN: CHART_COLORS_CB_SAFE[0],
+  PURPLE: CHART_COLORS_CB_SAFE[6],
+  MUTED: CHART_COLORS_CB_SAFE[7],
+  DARK: CHART_COLORS_CB_SAFE[7],
 } as const
+
+/** Traffic-light status indicator colors */
+export const STATUS_COLORS = {
+  good: COLOR.GOOD,
+  warning: COLOR.WARN,
+  critical: COLOR.BAD,
+} as const
+
+/** Shared raw-hex mappings for status/data surfaces that cannot use CSS classes. */
+export const DATA_VISUAL_COLORS = {
+  success: COLOR.GOOD,
+  warning: COLOR.WARN,
+  danger: COLOR.BAD,
+  info: CHART_COLORS_CB_SAFE[1],
+  neutral: CHART_NEUTRAL,
+  purple: CHART_COLORS_CB_SAFE[6],
+  blue: CHART_COLORS_CB_SAFE[0],
+  canvasInk: '#0b1020',
+  canvasWhite: '#f8fafc',
+  canvasMuted: CHART_NEUTRAL_DARK,
+  canvasMidnight: CHART_SEQUENTIAL_DARK[0],
+  canvasAurora: '#123220',
+  canvasEmber: '#3a2a0b',
+  glassWash: 'rgba(255,255,255,0.04)',
+} as const
+
+/** Battery health colors */
+export const BATTERY_COLORS = STATUS_COLORS
 
 /* ── Domain Color Functions ── */
 
@@ -146,9 +298,13 @@ export function boolColorMuted(active: boolean): string {
 /** Hex color for vehicle state (for SVG/Recharts) */
 export function stateHexColor(state: string | undefined | null): string {
   switch ((state ?? '').toLowerCase()) {
-    case 'driving': return COLOR.CYAN
-    case 'charging': case 'online': return COLOR.GOOD
-    default: return COLOR.MUTED
+    case 'driving': return CHART_SEMANTIC.vehicle.driving
+    case 'charging': return CHART_SEMANTIC.vehicle.charging
+    case 'online': return CHART_SEMANTIC.vehicle.online
+    case 'parked': return CHART_SEMANTIC.vehicle.parked
+    case 'asleep': return CHART_SEMANTIC.vehicle.asleep
+    case 'offline': return CHART_SEMANTIC.vehicle.offline
+    default: return CHART_SEMANTIC.vehicle.unknown
   }
 }
 
@@ -177,8 +333,8 @@ export function degradationColor(percent: number): string {
 }
 
 /** Color for vehicle activity level (polling engine) */
-export function activityColor(activity: string): string {
-  switch (activity) {
+export function activityColor(activity: string | undefined | null): string {
+  switch (activity ?? '') {
     case 'active': case 'critical': return COLOR.GOOD
     case 'moderate': return '#3b82f6'
     case 'low': return COLOR.WARN
@@ -188,9 +344,13 @@ export function activityColor(activity: string): string {
   }
 }
 
-/** Color for system status string */
-export function statusHexColor(status: string): string {
-  switch (status.toLowerCase()) {
+/**
+ * Color for system status string. Accepts null/undefined defensively — status
+ * values arrive from API payloads where a field may be absent, and calling
+ * `.toLowerCase()` on a missing value would throw. Mirrors `stateHexColor`.
+ */
+export function statusHexColor(status: string | undefined | null): string {
+  switch ((status ?? '').toLowerCase()) {
     case 'ok': case 'healthy': case 'connected': case 'active': return COLOR.GOOD
     case 'warning': case 'degraded': case 'slow': return COLOR.WARN
     case 'error': case 'critical': case 'down': case 'failed': return COLOR.BAD
@@ -216,99 +376,30 @@ export interface ChartPalette {
   neutral: string
 }
 
-/* ── HSL helpers (no chroma.js dependency) ─────────────────────────────────── */
-
-function hexToRgb(hex: string): [number, number, number] {
-  const h = hex.replace('#', '')
-  const full = h.length === 3
-    ? h.split('').map((c) => c + c).join('')
-    : h.padEnd(6, '0').slice(0, 6)
-  const r = parseInt(full.slice(0, 2), 16)
-  const g = parseInt(full.slice(2, 4), 16)
-  const b = parseInt(full.slice(4, 6), 16)
-  return [r, g, b]
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  const toHex = (n: number) => Math.round(Math.max(0, Math.min(255, n))).toString(16).padStart(2, '0')
-  return `#${toHex(r)}${toHex(g)}${toHex(b)}`
-}
-
-function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
-  const rn = r / 255, gn = g / 255, bn = b / 255
-  const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn)
-  const l = (max + min) / 2
-  if (max === min) return [0, 0, l]
-  const d = max - min
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
-  let h: number
-  switch (max) {
-    case rn: h = ((gn - bn) / d + (gn < bn ? 6 : 0)); break
-    case gn: h = (bn - rn) / d + 2; break
-    default: h = (rn - gn) / d + 4
-  }
-  return [h * 60, s, l]
-}
-
-function hslToRgb(h: number, s: number, l: number): [number, number, number] {
-  const c = (1 - Math.abs(2 * l - 1)) * s
-  const hh = ((h % 360) + 360) % 360 / 60
-  const x = c * (1 - Math.abs((hh % 2) - 1))
-  let r = 0, g = 0, b = 0
-  if (hh < 1) [r, g, b] = [c, x, 0]
-  else if (hh < 2) [r, g, b] = [x, c, 0]
-  else if (hh < 3) [r, g, b] = [0, c, x]
-  else if (hh < 4) [r, g, b] = [0, x, c]
-  else if (hh < 5) [r, g, b] = [x, 0, c]
-  else [r, g, b] = [c, 0, x]
-  const m = l - c / 2
-  return [(r + m) * 255, (g + m) * 255, (b + m) * 255]
-}
-
-function hexToHsl(hex: string): [number, number, number] {
-  const [r, g, b] = hexToRgb(hex)
-  return rgbToHsl(r, g, b)
-}
-
-function hslToHex(h: number, s: number, l: number): string {
-  const [r, g, b] = hslToRgb(h, s, l)
-  return rgbToHex(r, g, b)
-}
-
 /**
  * Produce the deterministic chart palette for a given theme + mode. Pure
  * function — same inputs always yield the same output. The series array
- * starts at the theme's primary and ends at its accent, with intermediate
+ * starts at the theme's primary hue and ends at its accent hue, with intermediate
  * stops generated by interpolating around the colour wheel along the
- * shorter arc.
+ * shorter arc. Optional saved series retain their own hue order. Only chart
+ * presentation is derived; saved theme colors and semantic roles stay intact.
  */
-export function buildChartPalette(theme: ColorTheme, mode: ModeTheme): ChartPalette {
-  const [hPrim, sPrim, lPrim] = hexToHsl(theme.primary)
-  const [hAcc, sAcc, lAcc] = hexToHsl(theme.accent)
-
+export function buildChartPalette(_theme: ColorTheme, mode: ModeTheme, sourceSeries?: readonly string[]): ChartPalette {
   const isLight = mode.colorScheme === 'light'
-  // Boost saturation slightly + clamp lightness so series stay readable on
-  // both light and dark surfaces.
-  const targetL = isLight ? 0.42 : 0.58
-
-  // Walk the shorter arc between primary and accent.
-  let delta = hAcc - hPrim
-  if (delta > 180) delta -= 360
-  else if (delta < -180) delta += 360
-
-  const SERIES_LEN = 8
-  const series: string[] = []
-  for (let i = 0; i < SERIES_LEN; i++) {
-    const t = i / (SERIES_LEN - 1)
-    const h = hPrim + delta * t
-    const s = Math.max(0.5, Math.min(0.95, sPrim + (sAcc - sPrim) * t))
-    const l = Math.max(0.35, Math.min(0.7, targetL + (lPrim + (lAcc - lPrim) * t - targetL) * 0.4))
-    series.push(hslToHex(h, s, l))
+  const canonical = isLight ? CHART_COLORS_CB_SAFE : CHART_COLORS_DARK
+  const neon = isLight ? CHART_COLORS_NEON : CHART_COLORS_NEON_DARK
+  let series: string[]
+  if (sourceSeries === CHART_COLORS_CB_SAFE || sourceSeries === CHART_COLORS_DARK) {
+    series = [...canonical]
+  } else if (sourceSeries === CHART_COLORS_NEON || sourceSeries === CHART_COLORS_NEON_DARK) {
+    series = [...neon]
+  } else {
+    series = sourceSeries ? [...sourceSeries] : [...canonical]
   }
 
   return {
-    primary: theme.primary,
-    accent: theme.accent,
+    primary: series[0],
+    accent: series[7],
     series,
     positive: COLOR.GOOD,
     negative: COLOR.BAD,
@@ -328,5 +419,9 @@ export function buildChartPalette(theme: ColorTheme, mode: ModeTheme): ChartPale
  */
 export function useThemeChartPalette(): ChartPalette {
   const { theme, mode } = useTheme()
-  return buildChartPalette(theme, mode)
+  // Memoise so consumers (chart widgets) receive a referentially stable
+  // palette object across re-renders; buildChartPalette allocates a fresh
+  // `series` array on every call, which would otherwise defeat downstream
+  // `useMemo`/`React.memo` guards on the charts that consume it.
+  return useMemo(() => buildChartPalette(theme, mode), [theme, mode])
 }

@@ -110,6 +110,8 @@ const METERS_PER_FOOT = 0.3048
 const KPA_PER_PSI = 6.894757
 /** 1 bar = 100 kPa (BIPM definition). */
 const KPA_PER_BAR = 100
+/** SI-prefix bridge for telemetry APIs that expose pressure in pascals. */
+export const PASCALS_PER_KPA = 1000
 /** Seconds in a minute / hour / day. */
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 3600
@@ -140,6 +142,32 @@ export function convertDistanceFromSI(
 }
 
 /**
+ * Convert a distance from a display unit back to SI meters.
+ *
+ * Exact inverse of {@link convertDistanceFromSI}. Producers should already
+ * emit SI, so this is reserved for the rare case where a constant is only
+ * known in a display unit (e.g. an efficiency figure quoted in mi/kWh) and
+ * must be lifted into SI before feeding an SI-only consumer — without any
+ * call site hardcoding the mile/foot factor.
+ *
+ * @param value - distance in the `from` display unit
+ * @param from - source display unit
+ */
+export function convertDistanceToSI(
+  value: number,
+  from: DistanceUnitPref,
+): number {
+  switch (from) {
+    case 'km':
+      return value * METERS_PER_KM
+    case 'mi':
+      return value * METERS_PER_MILE
+    case 'ft':
+      return value * METERS_PER_FOOT
+  }
+}
+
+/**
  * Convert speed from SI meters-per-second to the user's display unit.
  * @param mps - speed in meters per second (SI)
  * @param to - target display unit
@@ -151,6 +179,11 @@ export function convertSpeedFromSI(mps: number, to: SpeedUnitPref): number {
     case 'mph':
       return (mps * SECONDS_PER_HOUR) / METERS_PER_MILE
   }
+}
+
+/** Convert a preferred-unit speed to SI meters per second without rounding. */
+export function convertSpeedToSI(value: number, from: SpeedUnitPref): number {
+  return value / convertSpeedFromSI(1, from)
 }
 
 /**
@@ -168,6 +201,11 @@ export function convertTempFromSI(
     case '°F':
       return (celsius * 9) / 5 + 32
   }
+}
+
+/** Convert a preferred-unit temperature to canonical Celsius without rounding. */
+export function convertTempToSI(value: number, from: TemperatureUnitPref): number {
+  return from === '°F' ? (value - 32) * 5 / 9 : value
 }
 
 /**
@@ -189,6 +227,11 @@ export function convertPressureFromSI(
   }
 }
 
+/** Convert a preferred-unit pressure to canonical kilopascals without rounding. */
+export function convertPressureToSI(value: number, from: PressureUnitPref): number {
+  return value / convertPressureFromSI(1, from)
+}
+
 /**
  * Convert energy from SI watt-hours to the user's display unit.
  * @param wh - energy in watt-hours (SI for the FE display contract;
@@ -202,6 +245,20 @@ export function convertEnergyFromSI(wh: number, to: EnergyUnitPref): number {
     case 'kWh':
       return wh / 1000
   }
+}
+
+/**
+ * Convert consumption-style efficiency from SI Wh/km to the user's display
+ * unit (Wh/mi for mile users). Non-mile prefs pass through unchanged.
+ * @param whPerKm - efficiency in watt-hours per kilometer (SI)
+ * @param to - target display distance preference
+ */
+export function convertEfficiencyFromSI(
+  whPerKm: number,
+  to: DistanceUnitPref,
+): number {
+  if (to === 'mi') return (whPerKm * METERS_PER_MILE) / METERS_PER_KM
+  return whPerKm
 }
 
 /**
@@ -352,6 +409,30 @@ export function formatTemperature(
   const value = convertTempFromSI(celsius, pref.temperature)
   // No space between number and °unit (typographic convention).
   return `${formatNumber(value, pref.locale, digits)}${pref.temperature}`
+}
+
+/** Temperature differences scale without the absolute Fahrenheit offset. */
+export function formatTemperatureDelta(
+  celsius: number | null | undefined,
+  pref: UnitPref,
+  options?: FormatOptions,
+): string {
+  if (!isFiniteNumber(celsius)) return resolveEmpty(pref)
+  const digits = resolvePrecision(pref, options?.precision, DEFAULT_PRECISION.temperature)
+  const value = convertTempFromSI(celsius, pref.temperature) - convertTempFromSI(0, pref.temperature)
+  return `${formatNumber(value, pref.locale, digits)}${pref.temperature}`
+}
+
+/** Consumption stays in Wh per preferred distance unit, accepting Wh/m. */
+export function formatEnergyPerDistance(
+  whPerM: number | null | undefined,
+  pref: UnitPref,
+  options?: FormatOptions,
+): string {
+  if (!isFiniteNumber(whPerM)) return resolveEmpty(pref)
+  const digits = resolvePrecision(pref, options?.precision, 0)
+  const value = whPerM * convertDistanceToSI(1, pref.distance)
+  return `${formatNumber(value, pref.locale, digits)} Wh/${pref.distance}`
 }
 
 /**

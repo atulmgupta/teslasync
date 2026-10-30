@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/lib/cn';
+import { registerShellPortal } from '../layout/shellFocusTrap';
 
 export type PopoverAlign = 'start' | 'end' | 'center';
 export type PopoverSide = 'bottom' | 'top';
@@ -32,6 +33,12 @@ export interface PopoverProps {
   className?: string;
   /** ARIA label for the popover region (when no internal heading exists). */
   ariaLabel?: string;
+  /** Preserve menu semantics when the surface contains menu actions. */
+  role?: 'dialog' | 'menu';
+  /** Keep tall mobile calendar footers clear of the shell's fixed bottom bars. */
+  avoidMobileChrome?: boolean;
+  /** Higher stacking layer for triggers inside elevated chrome (for example, a mobile sidebar). */
+  zIndex?: number;
   children: ReactNode;
 }
 
@@ -52,12 +59,20 @@ export function Popover({
   sideOffset = 6,
   className,
   ariaLabel,
+  role = 'dialog',
+  avoidMobileChrome = false,
+  zIndex = 60,
   children,
 }: PopoverProps) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ top: number; left: number; resolvedSide: PopoverSide } | null>(
     null,
   );
+
+  useEffect(() => {
+    if (!open) return;
+    return registerShellPortal(contentRef.current, anchorRef.current, onClose);
+  }, [open, anchorRef, onClose]);
 
   useLayoutEffect(() => {
     if (!open || typeof window === 'undefined') return;
@@ -72,10 +87,11 @@ export function Popover({
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const margin = 8;
+      const bottomInset = avoidMobileChrome && vw < 640 ? 80 : margin;
 
       // Resolve side: flip if requested side overflows.
       let resolvedSide: PopoverSide = side;
-      const spaceBelow = vh - a.bottom - sideOffset - margin;
+      const spaceBelow = vh - a.bottom - sideOffset - bottomInset;
       const spaceAbove = a.top - sideOffset - margin;
       if (side === 'bottom' && c.height > spaceBelow && spaceAbove > spaceBelow) {
         resolvedSide = 'top';
@@ -104,20 +120,25 @@ export function Popover({
       if (left < margin) left = margin;
 
       // Clamp vertically (rare — only if both sides overflow).
-      if (top + c.height + margin > vh) top = vh - c.height - margin;
+      if (top + c.height + bottomInset > vh) top = vh - c.height - bottomInset;
       if (top < margin) top = margin;
 
       setPos({ top, left, resolvedSide });
     };
 
     compute();
+    // Suspended calendars often mount *after* the initial measurement. Reflow
+    // when their real height arrives instead of clipping the Apply/Cancel row.
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(compute) : null;
+    if (contentRef.current) observer?.observe(contentRef.current);
     window.addEventListener('resize', compute);
     window.addEventListener('scroll', compute, true);
     return () => {
       window.removeEventListener('resize', compute);
       window.removeEventListener('scroll', compute, true);
+      observer?.disconnect();
     };
-  }, [open, side, align, sideOffset, anchorRef]);
+  }, [open, side, align, sideOffset, anchorRef, avoidMobileChrome]);
 
   // Restore focus to trigger when the popover closes.
   const wasOpenRef = useRef(false);
@@ -126,7 +147,15 @@ export function Popover({
       wasOpenRef.current = true;
     } else if (wasOpenRef.current) {
       wasOpenRef.current = false;
-      anchorRef.current?.focus?.();
+      const activeElement = document.activeElement;
+      const focusStayedWithPopover =
+        !activeElement ||
+        activeElement === document.body ||
+        activeElement === anchorRef.current ||
+        contentRef.current?.contains(activeElement);
+      if (focusStayedWithPopover) {
+        anchorRef.current?.focus?.();
+      }
     }
   }, [open, anchorRef]);
 
@@ -161,15 +190,15 @@ export function Popover({
   const content = (
     <div
       ref={contentRef}
-      role="dialog"
+      role={role}
       aria-label={ariaLabel}
-      aria-modal="false"
+      aria-modal={role === 'dialog' ? 'false' : undefined}
       style={{
         position: 'fixed',
         top: pos?.top ?? -9999,
         left: pos?.left ?? -9999,
         visibility: pos ? 'visible' : 'hidden',
-        zIndex: 60,
+        zIndex,
       }}
       className={cn(
         'rounded-lg border border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] shadow-xl',

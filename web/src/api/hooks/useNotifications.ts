@@ -21,7 +21,10 @@ import type {
   NotificationChannel,
   NotificationLog,
   NotificationLogGroup,
+  NotificationEventType,
+  NotificationPreference,
   NotificationStats,
+  NotificationReport,
   QuietHoursWindow,
   QuietHoursWindowInput,
 } from '@/api/types';
@@ -42,12 +45,21 @@ export type {
   NotificationChannel,
   NotificationLog,
   NotificationLogGroup,
+  NotificationEventType,
+  NotificationPreference,
   NotificationStats,
   QuietHoursWindow,
   QuietHoursWindowInput,
 };
 
 export type AlertRuleSaveRequest = AlertRuleInput | (AlertRuleUpdate & Pick<AlertRule, 'id'>);
+
+export interface AlertListScope {
+  from?: string;
+  to?: string;
+  vehicle_id?: number;
+  fetchAll?: boolean;
+}
 
 /**
  * Payload for creating a notification channel: omits server-managed fields.
@@ -68,25 +80,48 @@ export type NotificationChannelInput =
 
 export const notificationKeys = {
   alerts: ['alerts'] as const,
+  alertList: (scope: AlertListScope) =>
+    [
+      'alerts',
+      'list',
+      {
+        from: scope.from ?? '',
+        to: scope.to ?? '',
+        vehicle_id: scope.vehicle_id ?? null,
+        fetchAll: scope.fetchAll ?? false,
+      },
+    ] as const,
+  priorityAlerts: ['alerts', 'priority'] as const,
+  alertHistory: (limit: number, scope: AlertListScope = {}) =>
+    ['alerts', 'history', limit, scope] as const,
   alertDetail: (id: number) => ['alerts', 'detail', id] as const,
   alertRules: ['alert-rules'] as const,
+  packInstallations: ['alert-pack-installations'] as const,
   alertMetrics: ['alert-metrics'] as const,
   channels: ['notification-channels'] as const,
+  eventTypes: ['notification-event-types'] as const,
+  preferences: (channelId: number) => ['notification-preferences', channelId] as const,
   logs: ['notification-logs'] as const,
+  deliveryLogs: ['notification-logs', 'delivery-history'] as const,
+  analysisLogs: ['notification-logs', 'analysis-history'] as const,
   logsFiltered: (filters?: NotificationFilters) =>
     ['notification-logs', 'filtered', filters ?? {}] as const,
+  logsCount: (filters?: NotificationFilters, grouped = false) =>
+    ['notification-logs', 'count', grouped, filters ?? {}] as const,
   // Grouped/threaded inbox cache sits beside `logsFiltered` so a
   // same-filter swap between flat and grouped views doesn't fight the cache.
-  // Members of a single group reuse `logsFiltered` keyed on `{ group_key }`
-  // so expand-row payloads dedupe with matching flat-list queries.
+  // Complete member arrays must not share a cache with one flat-list page.
   groups: (filters?: NotificationFilters) =>
     ['notification-logs', 'groups', filters ?? {}] as const,
+  groupMembers: (filters: NotificationFilters) =>
+    ['notification-logs', 'group-members', filters] as const,
   // Bell preview cache is keyed only by `limit` so every Layout mount
   // reuses the same entry. It sits under the `notification-logs` prefix so
   // bulk mark-read invalidation cascades into it without bespoke wiring.
   bellUnread: (limit: number) => ['notification-logs', 'bell-unread', limit] as const,
   unreadCount: ['notification-logs', 'unread-count'] as const,
   stats: ['notification-stats'] as const,
+  report: (fromInstant: string, toExclusive: string, timezone: string) => ['notification-report', fromInstant, toExclusive, timezone] as const,
   quietHours: ['notification-quiet-hours'] as const,
 };
 
@@ -98,8 +133,10 @@ export interface NotificationFilters {
   severity?: ('info' | 'warn' | 'critical')[];
   vehicle_id?: number[];
   rule_id?: number[];
+  source?: 'rule';
   from?: string;
   to?: string;
+  to_exclusive?: string;
   read?: boolean;
   archived?: boolean;
   q?: string;
@@ -115,8 +152,10 @@ function serializeNotificationFilters(filters: NotificationFilters): string {
   if (filters.severity?.length) params.set('severity', filters.severity.join(','));
   if (filters.vehicle_id?.length) params.set('vehicle_id', filters.vehicle_id.join(','));
   if (filters.rule_id?.length) params.set('rule_id', filters.rule_id.join(','));
+  if (filters.source) params.set('source', filters.source);
   if (filters.from) params.set('from', filters.from);
   if (filters.to) params.set('to', filters.to);
+  if (filters.to_exclusive) params.set('to_exclusive', filters.to_exclusive);
   if (typeof filters.read === 'boolean') params.set('read', String(filters.read));
   if (typeof filters.archived === 'boolean') params.set('archived', String(filters.archived));
   if (filters.q) params.set('q', filters.q);
@@ -129,11 +168,164 @@ function serializeNotificationFilters(filters: NotificationFilters): string {
 // Exported only for unit tests; callers should not depend on the URL shape.
 export const __serializeNotificationFiltersForTest = serializeNotificationFilters;
 
-export function useAlerts() {
+const ALERT_LIST_PAGE_SIZE = 1000;
+
+function serializeAlertListScope(
+  scope: AlertListScope,
+  page?: {
+    limit: number;
+    before_created_at?: string;
+    before_id?: number;
+  },
+): string {
+  const params = new URLSearchParams();
+  if (scope.from) params.set('from', scope.from);
+  if (scope.to) params.set('to', scope.to);
+  if (typeof scope.vehicle_id === 'number') {
+    params.set('vehicle_id', String(scope.vehicle_id));
+  }
+  if (page) {
+    params.set('limit', String(page.limit));
+    if (page.before_created_at && page.before_id) {
+      params.set('before_created_at', page.before_created_at);
+      params.set('before_id', String(page.before_id));
+    }
+  }
+  return params.toString();
+}
+
+export function useAlerts(scope: AlertListScope = {}) {
+  const isScoped = Boolean(scope.from || scope.to || scope.vehicle_id || scope.fetchAll);
   return useQuery({
-    queryKey: notificationKeys.alerts,
-    queryFn: ({ signal }) => request<Alert[]>('/alerts', { signal }),
+    queryKey: isScoped ? notificationKeys.alertList(scope) : notificationKeys.alerts,
+    queryFn: async ({ signal }) => {
+      if (!scope.fetchAll) {
+        const query = serializeAlertListScope(scope);
+        return request<Alert[]>(query ? `/alerts?${query}` : '/alerts', { signal });
+      }
+
+      const alerts: Alert[] = [];
+      let cursor: { created_at: string; id: number } | undefined;
+      let hasMore = true;
+      while (hasMore) {
+        const query = serializeAlertListScope(scope, {
+          limit: ALERT_LIST_PAGE_SIZE,
+          before_created_at: cursor?.created_at,
+          before_id: cursor?.id,
+        });
+        const page = safeArray(
+          await request<Alert[]>(`/alerts?${query}`, { signal }),
+        );
+        alerts.push(...page);
+        hasMore = page.length === ALERT_LIST_PAGE_SIZE;
+        if (hasMore) {
+          const lastAlert = page[page.length - 1];
+          if (!lastAlert?.created_at || lastAlert.id <= 0) {
+            throw new Error('Alert pagination response is missing its cursor fields');
+          }
+          cursor = { created_at: lastAlert.created_at, id: lastAlert.id };
+        }
+      }
+      return alerts;
+    },
     refetchInterval: INTERVALS.STANDARD,
+    select: safeArray,
+  });
+}
+
+const PRIORITY_ALERT_PREVIEW_CAP = 50;
+
+export interface PriorityAlertsSnapshot {
+  alerts: Alert[];
+  count: number;
+  hasMore: boolean;
+}
+
+export function usePriorityAlerts() {
+  return useQuery({
+    queryKey: notificationKeys.priorityAlerts,
+    queryFn: async ({ signal }): Promise<PriorityAlertsSnapshot> => {
+      const limit = PRIORITY_ALERT_PREVIEW_CAP + 1;
+      const base = `read=false&archived=false&limit=${limit}`;
+      const [criticalResponse, warningResponse] = await Promise.all([
+        request<Alert[]>(`/alerts?severity=critical&${base}`, { signal }),
+        request<Alert[]>(`/alerts?severity=warn&${base}`, { signal }),
+      ]);
+      const critical = safeArray(criticalResponse);
+      const warnings = safeArray(warningResponse);
+      const hasMore =
+        critical.length > PRIORITY_ALERT_PREVIEW_CAP ||
+        warnings.length > PRIORITY_ALERT_PREVIEW_CAP;
+      const alerts = [
+        ...critical.slice(0, PRIORITY_ALERT_PREVIEW_CAP),
+        ...warnings.slice(0, PRIORITY_ALERT_PREVIEW_CAP),
+      ];
+      return {
+        alerts,
+        count: critical.length + warnings.length,
+        hasMore,
+      };
+    },
+    refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+/** Fetches complete, cursor-paginated alert history for analytical views. */
+export function useAlertHistory(limit = 1000, scope: AlertListScope = {}, enabled = true) {
+  const boundedLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+  return useQuery({
+    queryKey: notificationKeys.alertHistory(boundedLimit, scope),
+    enabled,
+    queryFn: async ({ signal }) => {
+      if (!Number.isFinite(limit) || limit <= 0) {
+        throw new Error('Alert history requires a finite positive page limit');
+      }
+      if (scope.vehicle_id != null
+        && (!Number.isSafeInteger(scope.vehicle_id) || scope.vehicle_id <= 0)) {
+        throw new Error('Alert history requires a positive integer vehicle ID');
+      }
+      const from = scope.from == null ? undefined : Date.parse(scope.from);
+      const to = scope.to == null ? undefined : Date.parse(scope.to);
+      if ((from != null && !Number.isFinite(from))
+        || (to != null && !Number.isFinite(to))
+        || (from != null && to != null && from > to)) {
+        throw new Error('Alert history requires valid ordered date bounds');
+      }
+      const alerts: Alert[] = [];
+      let cursor: Pick<Alert, 'created_at' | 'id'> | undefined;
+      for (;;) {
+        const query = serializeAlertListScope(scope, {
+          limit: boundedLimit,
+          before_created_at: cursor?.created_at,
+          before_id: cursor?.id,
+        });
+        const page = await request<Alert[]>(`/alerts?${query}`, { signal });
+        if (!Array.isArray(page)) {
+          throw new Error('Alert history response is not an array');
+        }
+        if (page.some((alert) => !alert || !Number.isSafeInteger(alert.id) || alert.id <= 0
+          || typeof alert.created_at !== 'string' || !Number.isFinite(Date.parse(alert.created_at))
+          || typeof alert.severity !== 'string' || !alert.severity
+          || !Number.isSafeInteger(alert.vehicle_id) || alert.vehicle_id < 0
+          || (alert.all_vehicles != null && typeof alert.all_vehicles !== 'boolean')
+          || (alert.vehicle_ids != null && (!Array.isArray(alert.vehicle_ids)
+            || alert.vehicle_ids.some((id) => !Number.isSafeInteger(id) || id <= 0))))) {
+          throw new Error('Alert history response contains invalid alert fields');
+        }
+        alerts.push(...page);
+        if (page.length < boundedLimit) return alerts;
+        const last = page[page.length - 1];
+        if (!last || !Number.isSafeInteger(last.id) || last.id <= 0
+          || !Number.isFinite(Date.parse(last.created_at))
+          || (cursor && (Date.parse(last.created_at) > Date.parse(cursor.created_at)
+            || (Date.parse(last.created_at) === Date.parse(cursor.created_at)
+              && last.id >= cursor.id)))) {
+          throw new Error('Alert history cursor did not advance');
+        }
+        cursor = { created_at: last.created_at, id: last.id };
+      }
+    },
+    staleTime: STALE_TIMES.MODERATE,
     select: safeArray,
   });
 }
@@ -161,6 +353,54 @@ export function useMarkAlertRead() {
       success('toast.alerts.markRead.success', 'Alert marked as read'),
     onError: (e) =>
       error(e, 'toast.alerts.markRead.error', 'Failed to mark alert as read'),
+  });
+}
+
+export interface BulkSetAlertsReadInput {
+  ids: number[];
+  read: boolean;
+}
+
+export function useBulkSetAlertsRead() {
+  const qc = useQueryClient();
+  const { error } = useMutationToast();
+  return useOptimisticMutation<
+    { updated: number },
+    BulkSetAlertsReadInput,
+    Alert[]
+  >({
+    mutationFn: ({ ids, read }) =>
+      request<{ updated: number }>(
+        read ? '/notifications/mark-read' : '/notifications/mark-unread',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids }),
+        },
+      ),
+    queryKeys: [notificationKeys.alerts],
+    updater: (prev, { ids, read }) => {
+      if (!Array.isArray(prev)) return prev;
+      const selected = new Set(ids);
+      return prev.map((alert) =>
+        selected.has(alert.id) ? { ...alert, is_read: read } : alert,
+      );
+    },
+    broadcast: true,
+    onError: (mutationError, { read }) =>
+      error(
+        mutationError,
+        read
+          ? 'toast.alerts.bulkMarkRead.error'
+          : 'toast.alerts.bulkMarkUnread.error',
+        read
+          ? 'Failed to mark selected alerts as read'
+          : 'Failed to restore selected alerts to unread',
+      ),
+    onSettled: () => {
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.logs });
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.unreadCount });
+    },
   });
 }
 
@@ -193,6 +433,11 @@ export interface AcknowledgeAlertInput {
   note?: string;
 }
 
+export interface AcknowledgeAlertOptions {
+  /** Keep enabled for standalone callers; disable when the caller supplies an Undo toast. */
+  showSuccessToast?: boolean;
+}
+
 /**
  * useAcknowledgeAlert posts to /alerts/{id}/acknowledge with an optional note.
  * Optimistically marks the alert as acknowledged in the inbox cache so the
@@ -200,9 +445,10 @@ export interface AcknowledgeAlertInput {
  * back into the alertDetail cache so the detail view re-renders without an
  * extra fetch.
  */
-export function useAcknowledgeAlert() {
+export function useAcknowledgeAlert(options: AcknowledgeAlertOptions = {}) {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
+  const showSuccessToast = options.showSuccessToast ?? true;
   return useOptimisticMutation<AlertDetail, AcknowledgeAlertInput, Alert[]>({
     mutationFn: ({ id, note }) =>
       request<AlertDetail>(`/alerts/${id}/acknowledge`, {
@@ -230,7 +476,9 @@ export function useAcknowledgeAlert() {
     broadcast: true,
     onSuccess: (detail, vars) => {
       qc.setQueryData(notificationKeys.alertDetail(vars.id), detail);
-      success('toast.alerts.ack.success', 'Alert acknowledged');
+      if (showSuccessToast) {
+        success('toast.alerts.ack.success', 'Alert acknowledged');
+      }
     },
     onError: (e) =>
       error(e, 'toast.alerts.ack.error', 'Failed to acknowledge alert'),
@@ -372,6 +620,7 @@ export function useSaveAlertRule() {
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.alertRules });
       success('toast.alerts.saveRule.success', 'Alert rule saved');
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.packInstallations });
     },
     onError: (e) => error(e, 'toast.alerts.saveRule.error', 'Failed to save alert rule'),
   });
@@ -386,12 +635,14 @@ export function useDeleteAlertRule() {
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.alertRules });
       success('toast.alerts.deleteRule.success', 'Alert rule deleted');
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.packInstallations });
     },
     onError: (e) => error(e, 'toast.alerts.deleteRule.error', 'Failed to delete alert rule'),
   });
 }
 
 export function useToggleAlertRule() {
+  const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useOptimisticMutation<
     AlertRule,
@@ -407,6 +658,7 @@ export function useToggleAlertRule() {
       });
     },
     queryKeys: [notificationKeys.alertRules],
+    onSettled: () => invalidateAndBroadcast(qc, { queryKey: notificationKeys.packInstallations }),
     updater: (prev, { id, enabled }) =>
       prev?.map((r) => (r.id === id ? { ...r, enabled } : r)),
     broadcast: true,
@@ -443,6 +695,7 @@ export function useBulkEnableRules() {
       success('toast.bulk.enable.success', '{{count}} enabled', {
         count: res.updated ?? 0,
       });
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.packInstallations });
     },
     onError: (e) => error(e, 'toast.bulk.enable.error', 'Failed to enable selection'),
   });
@@ -463,6 +716,7 @@ export function useBulkDisableRules() {
       success('toast.bulk.disable.success', '{{count}} disabled', {
         count: res.updated ?? 0,
       });
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.packInstallations });
     },
     onError: (e) => error(e, 'toast.bulk.disable.error', 'Failed to disable selection'),
   });
@@ -485,6 +739,23 @@ export function useTestAlertRule() {
 }
 
 /**
+ * A snooze request CLEARS an existing snooze — rather than extending one —
+ * when the caller passes a non-positive `minutes` OR an `until` timestamp at
+ * or before now. This mirrors the backend's unsnooze semantics and the
+ * AlertRuleSnoozeRequest doc comment. The previous inline check only looked at
+ * `minutes`, so a past-`until` clear was mis-announced to the user as
+ * "Rule snoozed" instead of "Snooze cleared".
+ */
+function snoozeRequestClears(req: AlertRuleSnoozeRequest): boolean {
+  if (req.minutes != null && req.minutes <= 0) return true;
+  if (typeof req.until === 'string' && req.until.trim() !== '') {
+    const untilMs = Date.parse(req.until);
+    return !Number.isNaN(untilMs) && untilMs <= Date.now();
+  }
+  return false;
+}
+
+/**
  * useSnoozeAlertRule mutes a single rule for a fixed duration.
  * Pass minutes=0 (or a past `until`) to clear an existing snooze.
  * Snooze is layered on top of cooldown / trigger_mode and auto-expires.
@@ -501,7 +772,7 @@ export function useSnoozeAlertRule() {
       }),
     onSuccess: (_data, vars) => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.alertRules });
-      const cleared = vars.minutes != null && vars.minutes <= 0;
+      const cleared = snoozeRequestClears(vars);
       success(
         cleared ? 'toast.alerts.snooze.cleared' : 'toast.alerts.snooze.success',
         cleared ? 'Snooze cleared' : 'Rule snoozed',
@@ -519,6 +790,94 @@ export function useNotificationChannels() {
   });
 }
 
+export function useNotificationEventTypes() {
+  return useQuery({
+    queryKey: notificationKeys.eventTypes,
+    queryFn: ({ signal }) =>
+      request<NotificationEventType[]>('/notifications/event-types', { signal }),
+    select: safeArray,
+    staleTime: INTERVALS.STATIC,
+  });
+}
+
+export function useNotificationPreferences(channelId: number | null) {
+  const enabled = channelId !== null && Number.isInteger(channelId) && channelId > 0;
+  return useQuery({
+    queryKey: enabled
+      ? notificationKeys.preferences(channelId)
+      : ['notification-preferences', 'disabled'],
+    queryFn: ({ signal }) =>
+      request<NotificationPreference[]>(`/notifications/${channelId}/preferences`, { signal }),
+    enabled,
+    select: safeArray,
+  });
+}
+
+export interface UpdateNotificationPreferenceInput {
+  channel_id: number;
+  event_type: string;
+  enabled: boolean;
+}
+
+export function useUpdateNotificationPreference() {
+  const qc = useQueryClient();
+  const { success, error } = useMutationToast();
+  return useMutation({
+    mutationFn: ({ channel_id, event_type, enabled }: UpdateNotificationPreferenceInput) =>
+      request<void>(`/notifications/${channel_id}/preferences`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event_type, enabled }),
+      }),
+    onMutate: async (vars) => {
+      const queryKey = notificationKeys.preferences(vars.channel_id);
+      await qc.cancelQueries({ queryKey });
+      const previous = qc.getQueryData<NotificationPreference[]>(queryKey);
+      qc.setQueryData<NotificationPreference[]>(queryKey, (current = []) => {
+        const exists = current.some((item) => item.event_type === vars.event_type);
+        if (exists) {
+          return current.map((item) =>
+            item.event_type === vars.event_type
+              ? { ...item, enabled: vars.enabled }
+              : item,
+          );
+        }
+        return [
+          ...current,
+          {
+            id: 0,
+            channel_id: vars.channel_id,
+            event_type: vars.event_type,
+            enabled: vars.enabled,
+          },
+        ];
+      });
+      return { previous };
+    },
+    onSuccess: () => {
+      success(
+        'toast.notifications.preferences.saved',
+        'Notification preference updated',
+      );
+    },
+    onError: (e, vars, context) => {
+      if (context) {
+        qc.setQueryData(notificationKeys.preferences(vars.channel_id), context.previous);
+      }
+      error(
+        e,
+        'toast.notifications.preferences.error',
+        'Failed to update notification preference',
+      );
+    },
+    onSettled: (_data, _mutationError, vars) => {
+      invalidateAndBroadcast(qc, {
+        queryKey: notificationKeys.preferences(vars.channel_id),
+      });
+    },
+  });
+}
+
 export function useNotificationLogs(
   filters: NotificationFilters = {},
   options?: { enabled?: boolean },
@@ -532,6 +891,67 @@ export function useNotificationLogs(
     queryFn: ({ signal }) => request<NotificationLog[]>(`/notifications/logs${qs ? `?${qs}` : ''}`, { signal }),
     enabled: options?.enabled ?? true,
     select: safeArray,
+  });
+}
+
+export function useNotificationLogCount(
+  filters: NotificationFilters,
+  options?: { grouped?: boolean },
+) {
+  const countFilters = { ...filters };
+  delete countFilters.limit;
+  delete countFilters.offset;
+  const params = new URLSearchParams(serializeNotificationFilters(countFilters));
+  params.set('count_only', 'true');
+  if (options?.grouped) params.set('grouped', 'true');
+  return useQuery({
+    queryKey: notificationKeys.logsCount(countFilters, options?.grouped),
+    queryFn: ({ signal }) =>
+      request<{ total: number }>(`/notifications/logs?${params}`, { signal }),
+  });
+}
+
+const ANALYSIS_PAGE_SIZE = 1000;
+
+async function fetchAnalysisLogs(view: 'inbox' | 'deliveries', signal: AbortSignal): Promise<NotificationLog[]> {
+  const logs: NotificationLog[] = [];
+  let cursor: Pick<NotificationLog, 'created_at' | 'id'> | undefined;
+  for (;;) {
+    const params = new URLSearchParams({ view, archived: 'all', limit: String(ANALYSIS_PAGE_SIZE) });
+    if (cursor) {
+      params.set('before_created_at', cursor.created_at);
+      params.set('before_id', String(cursor.id));
+    }
+    const page = await request<NotificationLog[]>(`/notifications/logs?${params}`, { signal });
+    if (!Array.isArray(page)) {
+      throw new Error('Invalid notification history response');
+    }
+    logs.push(...page);
+    if (page.length < ANALYSIS_PAGE_SIZE) return logs;
+    const last = page[page.length - 1]!;
+    if (!last.created_at || !Number.isSafeInteger(last.id) || last.id <= 0 ||
+        (cursor && cursor.created_at === last.created_at && cursor.id === last.id)) {
+      throw new Error('Notification history cursor did not advance');
+    }
+    cursor = { created_at: last.created_at, id: last.id };
+  }
+}
+
+/** All recorded delivery attempts, including archived and historical rows. */
+export function useNotificationDeliveryLogs() {
+  return useQuery({
+    queryKey: notificationKeys.deliveryLogs,
+    queryFn: ({ signal }) => fetchAnalysisLogs('deliveries', signal),
+    staleTime: STALE_TIMES.MODERATE,
+  });
+}
+
+/** All canonical inbox triggers and legacy uncorrelated events for fatigue analysis. */
+export function useNotificationAnalysisLogs() {
+  return useQuery({
+    queryKey: notificationKeys.analysisLogs,
+    queryFn: ({ signal }) => fetchAnalysisLogs('inbox', signal),
+    staleTime: STALE_TIMES.MODERATE,
   });
 }
 
@@ -576,6 +996,8 @@ export function useNotificationGroups(
  * Inherits filters (severity/vehicle/from/to/etc.) from the parent inbox so
  * the expanded list mirrors the same window the user is viewing — anything
  * that didn't make it into the group's `count` won't show up here either.
+ * Parent limit/offset paginate threads, not their members. Read member pages
+ * with the existing created_at/id cursor and return the original flat shape.
  */
 export function useGroupMembers(
   groupKey: string | null | undefined,
@@ -584,14 +1006,31 @@ export function useGroupMembers(
 ) {
   const trimmed = (groupKey ?? '').trim();
   const enabled = trimmed.length > 0 && (options?.enabled ?? true);
-  const merged: NotificationFilters = { ...filters, group_key: trimmed };
+  const merged: NotificationFilters = { ...filters, group_key: trimmed, limit: ANALYSIS_PAGE_SIZE, offset: 0 };
   const qs = serializeNotificationFilters(merged);
   return useQuery({
-    queryKey: enabled
-      ? notificationKeys.logsFiltered(merged)
-      : ['notification-logs', 'group-members', 'disabled'],
-    queryFn: ({ signal }) =>
-      request<NotificationLog[]>(`/notifications/logs${qs ? `?${qs}` : ''}`, { signal }),
+    queryKey: notificationKeys.groupMembers(merged),
+    queryFn: async ({ signal }): Promise<NotificationLog[]> => {
+      const members: NotificationLog[] = [];
+      let cursor: Pick<NotificationLog, 'created_at' | 'id'> | undefined;
+      for (;;) {
+        const params = new URLSearchParams(qs);
+        if (cursor) {
+          params.set('before_created_at', cursor.created_at);
+          params.set('before_id', String(cursor.id));
+        }
+        const page = await request<NotificationLog[]>(`/notifications/logs?${params}`, { signal });
+        if (!Array.isArray(page)) throw new Error('Invalid notification members response');
+        members.push(...page);
+        if (page.length < ANALYSIS_PAGE_SIZE) return members;
+        const last = page[page.length - 1]!;
+        if (!last.created_at || !Number.isSafeInteger(last.id) || last.id <= 0 ||
+            (cursor && cursor.created_at === last.created_at && cursor.id === last.id)) {
+          throw new Error('Notification member cursor did not advance');
+        }
+        cursor = { created_at: last.created_at, id: last.id };
+      }
+    },
     enabled,
     select: safeArray,
     staleTime: STALE_TIMES.QUICK,
@@ -897,6 +1336,15 @@ export function useNotificationStats() {
   });
 }
 
+export function useNotificationReport(fromInstant: string, toExclusive: string, timezone: string) {
+  const params = new URLSearchParams({ from_instant: fromInstant, to_exclusive: toExclusive, timezone });
+  return useQuery({
+    queryKey: notificationKeys.report(fromInstant, toExclusive, timezone),
+    queryFn: ({ signal }) => request<NotificationReport>(`/notifications/report?${params}`, { signal }),
+    enabled: Boolean(fromInstant && toExclusive && timezone),
+  });
+}
+
 export function useSaveChannel() {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
@@ -914,6 +1362,7 @@ export function useSaveChannel() {
     },
     onSuccess: (_data, vars) => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.channels });
+      invalidateAndBroadcast(qc, { queryKey: notificationKeys.stats });
       const isUpdate = 'id' in vars && typeof vars.id === 'number';
       success(
         isUpdate ? 'toast.channels.save.updated' : 'toast.channels.save.created',
@@ -926,43 +1375,40 @@ export function useSaveChannel() {
 
 export function useDeleteChannel() {
   const qc = useQueryClient();
-  const { success, error } = useMutationToast();
+  // ChannelCard owns feedback; keep cache invalidation here without a second toast.
   return useMutation({
     mutationFn: (id: number) =>
       request<void>(`/notifications/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.channels });
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.stats });
-      success('toast.channels.delete.success', 'Channel deleted');
     },
-    onError: (e) => error(e, 'toast.channels.delete.error', 'Failed to delete channel'),
   });
 }
 
 export function useToggleChannel() {
   const qc = useQueryClient();
-  const { success, error } = useMutationToast();
+  // ChannelCard owns state-specific feedback and releases its latch on settlement.
   return useMutation({
     mutationFn: (id: number) =>
       request<NotificationChannel>(`/notifications/${id}/toggle`, { method: 'POST' }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.channels });
       invalidateAndBroadcast(qc, { queryKey: notificationKeys.stats });
-      success('toast.channels.toggle.success', 'Channel toggled');
     },
-    onError: (e) => error(e, 'toast.channels.toggle.error', 'Failed to toggle channel'),
   });
 }
 
 export function useTestChannel() {
-  const { success, error } = useMutationToast();
+  // The card and modal own feedback so each attempt produces only one toast.
   return useMutation({
-    mutationFn: (id: number) =>
-      request<{ success: boolean; error?: string }>(`/notifications/${id}/test`, { method: 'POST' }),
-    onSuccess: () => {
-      success('toast.channels.test.success', 'Test notification sent');
+    mutationFn: async (id: number) => {
+      const result = await request<{ success: boolean; error?: string }>(
+        `/notifications/${id}/test`, { method: 'POST' },
+      );
+      if (!result.success) throw new Error(result.error);
+      return result;
     },
-    onError: (e) => error(e, 'toast.channels.test.error', 'Failed to send test'),
   });
 }
 

@@ -1,18 +1,25 @@
 import { useTranslation } from 'react-i18next';
 import { Home } from 'lucide-react';
 import { useTeslaEnergySites, useTeslaEnergySiteInfo } from '@/api/hooks/useEnergy';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import { knownNumber, knownString } from '@/api/dataState';
+import { Skeleton } from '@/components/feedback';
+import { useDataState } from '@/hooks/useDataState';
+import { useUnits } from '@/hooks/useUnits';
+
 import { WidgetDetailCard, type DetailEntry } from './shared';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
-export default function EnergySiteInfoWidget({ size }: WidgetProps) {
+export default function EnergySiteInfoWidget(_props: WidgetProps) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const isCompact = size.cols <= 1;
+  const { formatPower, formatEnergy } = useUnits();
 
   const {
     data: sites,
     isLoading: sitesLoading,
+    error: sitesError,
     isFetching: sitesFetching,
     isStale: sitesStale,
     isError: sitesIsError,
@@ -37,7 +44,7 @@ export default function EnergySiteInfoWidget({ size }: WidgetProps) {
   const isFetching = sitesFetching || infoFetching;
   const isStale = sitesStale || infoStale;
   const isError = sitesIsError || infoIsError;
-  const updatedAt = Math.max(sitesUpdatedAt ?? 0, infoUpdatedAt ?? 0);
+  const updatedAt = siteId ? infoUpdatedAt : sitesUpdatedAt;
 
   const handleRefresh = () => {
     refetchSites();
@@ -46,25 +53,38 @@ export default function EnergySiteInfoWidget({ size }: WidgetProps) {
 
   const info = infoResponse?.data ?? null;
   const hasSites = (sites ?? []).length > 0;
+  const error = sitesError ?? infoError;
+  const dataState = useDataState({
+    data: siteId ? info ?? (isLoading || isError || error ? undefined : null)
+      : isLoading || isError || error ? undefined : sites ?? null,
+    error,
+    isError,
+    isFetching,
+    dataUpdatedAt: siteId ? infoUpdatedAt : sitesUpdatedAt,
+    refetch: handleRefresh,
+  }, { provenance: 'cached', partial: !!info && [
+    info.nameplate_power, info.nameplate_energy, info.battery_count,
+  ].some((value) => knownNumber(value) == null) });
 
-  // Format installation date if present
-  const installDate = (() => {
-    const raw = info?.installation_time_zone;
-    // installation_time_zone is just a timezone string, not a date
-    // The actual install date may come from other fields; show timezone as location context
-    return raw ?? null;
-  })();
+  const solarPower = formatPower(knownNumber(info?.nameplate_power));
 
-  const solarKw = info?.nameplate_power != null
-    ? fmtNumber(info.nameplate_power / 1000, 1)
-    : null;
+  const batteryCount = knownNumber(info?.battery_count);
+  const batteryCapacity = knownNumber(info?.nameplate_energy);
+  const batteryEnergy = formatEnergy(batteryCapacity);
 
-  const batteryCount = info?.battery_count ?? 0;
-  const batteryKwh = info?.nameplate_energy != null
-    ? fmtNumber(info.nameplate_energy / 1000, 1)
-    : null;
+  const gatewayFirmware = knownString(info?.version);
+  const backupReserve = knownNumber(info?.backup_reserve_percent);
+  const operationMode = knownString(info?.default_real_mode);
 
-  const gatewayFirmware = info?.version ?? null;
+  const operationModeLabel = operationMode == null
+    ? null
+    : operationMode === 'self_consumption'
+      ? t('energy.siteInfo.mode.selfConsumption', 'Self-Powered')
+      : operationMode === 'autonomous'
+        ? t('energy.siteInfo.mode.autonomous', 'Time-Based Control')
+        : operationMode === 'backup'
+          ? t('energy.siteInfo.mode.backup', 'Backup Only')
+          : operationMode;
 
   // Build entries for WidgetDetailCard
   const entries: DetailEntry[] = [];
@@ -73,48 +93,60 @@ export default function EnergySiteInfoWidget({ size }: WidgetProps) {
     // No sites — show empty via WidgetDetailCard (entries is [])
   } else if (info) {
     entries.push({
-      label: t('widget.energySiteInfo.solarSize', 'Solar System'),
-      value: solarKw != null ? `${solarKw} kW` : '—',
+      id: 'solar',
+      label: t('widget.energySiteInfo.solarSize', 'Solar system'),
+      value: solarPower,
     });
     entries.push({
+      id: 'powerwalls',
       label: t('widget.energySiteInfo.powerwall', 'Powerwalls'),
-      value: batteryCount > 0
-        ? `${fmtInt(batteryCount)} × ${batteryKwh ?? '—'} kWh`
-        : '—',
+      // nameplate_energy is the site's total capacity, not capacity per pack.
+      value: batteryCount == null && batteryCapacity == null
+        ? '—' : `${batteryCount == null ? '—' : fmtInt(batteryCount)} · ${batteryEnergy}`,
     });
     entries.push({
-      label: t('widget.energySiteInfo.firmware', 'Gateway Firmware'),
+      id: 'firmware',
+      label: t('widget.energySiteInfo.firmware', 'Gateway firmware'),
       value: gatewayFirmware,
       mono: true,
     });
     entries.push({
-      label: t('widget.energySiteInfo.timezone', 'Installation Timezone'),
-      value: installDate,
+      id: 'backup-reserve',
+      label: t('widget.energySiteInfo.backupReserve', 'Backup reserve'),
+      value: backupReserve == null ? '—' : `${fmtInt(backupReserve)}%`,
     });
+    entries.push({
+      id: 'operation-mode',
+      label: t('widget.energySiteInfo.operationMode', 'Operating mode'),
+      value: operationModeLabel,
+    });
+    // Installation timezone and calendar labels stay out of this card.
   }
 
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.energySiteInfo.title', 'Energy Site')}
-      icon={isCompact ? undefined : <Home className="h-3.5 w-3.5 text-neon-green" />}
+      title={t('widget.energySiteInfo.title', 'Energy site')}
+      icon={<Home className="h-3.5 w-3.5" />}
       loading={isLoading}
-      error={infoError ? String(infoError) : null}
+      dataState={dataState}
+      loadingContent={<Skeleton className="h-full min-h-16 rounded-shape-sm" />}
       updatedAt={updatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
       onRefresh={handleRefresh}
     >
-      <WidgetDetailCard
-        entries={entries}
-        compact={isCompact}
-        emptyMessage={
-          !hasSites
-            ? t('widget.energySiteInfo.noSite', 'No Tesla Energy site linked')
-            : t('widget.energySiteInfo.noData', 'No site info available')
-        }
-        emptyIcon={<Home className="h-5 w-5" />}
-      />
+      <div className="h-full min-w-0">
+        <WidgetDetailCard
+          entries={entries}
+          emptyMessage={
+            !hasSites
+              ? t('widget.energySiteInfo.noSite', 'No Tesla energy site linked')
+              : t('widget.energySiteInfo.noData', 'No site info available')
+          }
+          emptyIcon={<Home className="h-5 w-5" />}
+        />
+      </div>
     </WidgetShell>
   );
 }

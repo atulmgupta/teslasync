@@ -1,125 +1,171 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Cog } from 'lucide-react';
-import { EmptyState } from '@/components/feedback';
+import { QueryError, Skeleton, StaleRefreshWarning } from '@/components/feedback';
+import { Caption } from '@/components/ui';
+import { SourceContent } from '@/components/layout';
 import { useDrivetrainHealth } from '@/api/hooks/useDriving';
 import { useMotorLatest } from '@/api/hooks/useVehicles';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { combineDataStates } from '@/api/dataState';
+
 import { WidgetShell } from './WidgetShell';
-import { WidgetGaugeHero, type GaugeHeroStat } from './shared';
+import { WidgetBigNumber, WidgetStatusGrid } from './shared';
 import type { WidgetProps } from './types';
 import { convertTempFromSI } from '@/lib/unitConversion';
-
-function healthScore(overall: string | undefined): number {
-  if (overall === 'good') return 95;
-  if (overall === 'warning') return 60;
-  if (overall === 'critical') return 25;
-  return 0;
-}
-
-function healthColor(score: number): string {
-  if (score >= 80) return '#10b981';
-  if (score >= 50) return '#f59e0b';
-  return '#ef4444';
-}
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 export default function DrivetrainHealthWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
   const { unitPrefs } = useUnits();
-  const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
-
   const tempUnit = unitPrefs.temperature;
-  const { data: vehicles } = useVehicles();
+  const toTemperatureDisplay = useCallback(
+    (value: number) => convertTempFromSI(value, tempUnit),
+    [tempUnit],
+  );
+  const { data: vehicles, isLoading: vehiclesLoading } = useVehicles();
   const vid = vehicleId ?? vehicles?.[0]?.id;
   const vehicleIdStr = vid != null ? String(vid) : undefined;
 
+  const healthQuery = useDrivetrainHealth(vehicleIdStr);
   const {
-    data: health, isLoading: healthLoading, error: healthError,
+    data: health, isLoading: healthLoading,
     isFetching: healthFetching, isStale: healthStale, isError: healthIsError,
     dataUpdatedAt: healthUpdatedAt, refetch: healthRefetch,
-  } = useDrivetrainHealth(vehicleIdStr);
+  } = healthQuery;
 
+  const motorQuery = useMotorLatest(vid ?? 0);
   const {
     data: motor, isLoading: motorLoading,
     dataUpdatedAt: motorUpdatedAt,
     isFetching: motorFetching,
-  } = useMotorLatest(vid ?? 0);
+  } = motorQuery;
 
-  const isLoading = healthLoading || motorLoading;
+  // Vehicle resolution is the only page-level loading dependency. Health and
+  // motor snapshots remain independent so one source never suppresses evidence
+  // returned by the other.
+  const isLoading = vehicleId == null && vehiclesLoading;
   const isCompact = size.cols <= 1;
   const hasData = !!health || !!motor;
 
-  const score = useMemo(() => healthScore(health?.overallHealth), [health?.overallHealth]);
-  const color = useMemo(() => healthColor(score), [score]);
+  const healthTrust = useDataState({
+    ...healthQuery,
+    data: health ?? (healthLoading || healthIsError ? undefined : null),
+  }, { provenance: 'inferred' });
+  const motorTrust = useDataState({
+    ...motorQuery,
+    data: motor ?? (motorLoading || motorQuery.isError ? undefined : null),
+  }, { provenance: 'cached', maxAgeMs: 120_000 });
+  const combined = combineDataStates([healthTrust, motorTrust]);
+  const statusLabel = useMemo(() => {
+    switch (health?.overallHealth) {
+      case 'good':
+        return t('widget.drivetrainHealth.statusGood', 'Healthy');
+      case 'warning':
+        return t('widget.drivetrainHealth.statusWarning', 'Warning');
+      case 'critical':
+        return t('widget.drivetrainHealth.statusCritical', 'Critical');
+      default:
+        return t('widget.drivetrainHealth.statusUnknown', 'Unknown');
+    }
+  }, [health?.overallHealth, t]);
 
-  const gaugeConfig = useMemo(() => ({
-    value: score,
-    max: 100,
-    label: `${fmtInt(score)}`,
-    unit: t('widget.drivetrainHealth.score', 'health'),
-    color,
-  }), [score, color, t]);
+  // The API supplies a categorical assessment, not a numerical score.
+  // A good assessment must never become a fabricated "95%" reading.
+  const assessmentStatus = health?.overallHealth === 'good'
+    ? 'ok' : health?.overallHealth === 'warning'
+      ? 'warning' : health?.overallHealth === 'critical' ? 'error' : 'unknown';
+  const assessment = [{
+    id: 'assessment',
+    label: t('widget.drivetrainHealth.assessment', 'Assessment'),
+    status: assessmentStatus,
+    statusLabel,
+  }] satisfies Parameters<typeof WidgetStatusGrid>[0]['cells'];
 
   const motorTemp = health?.frontMotorTempC ?? motor?.motor_temp_c_front ?? null;
-  const statorTemp = motor?.di_stator_temp ?? health?.rearMotorTempC ?? null;
+  const statorTemp = motor?.di_stator_temp ?? null;
   const inverterTemp = health?.inverterTempC ?? motor?.inverter_temp_c ?? null;
-  const driveState = motor?.state_front ?? health?.motorStatus ?? '—';
+  const rearMotorTemp = health?.rearMotorTempC ?? motor?.motor_temp_c_rear;
+  const reading = (value: number | null | undefined) =>
+    value != null && Number.isFinite(value) ? `${fmtNumber(toTemperatureDisplay(value), 0)} ${tempUnit}` : undefined;
 
-  const stats: GaugeHeroStat[] = useMemo(() => [
+  const detailCells = [
     {
-      label: t('widget.drivetrainHealth.motorTemp', 'Motor Temp'),
-      value: motorTemp != null ? fmtNumber(toTemperatureDisplay(motorTemp), 0) : '—',
-      unit: tempUnit,
+      id: 'front-motor',
+      label: t('widget.drivetrainHealth.motorTemp', 'Motor temp'),
+      value: reading(motorTemp),
+      status: motorTemp == null ? 'unknown' as const : assessmentStatus,
+      statusLabel: motorTemp == null
+        ? t('widget.drivetrainHealth.statusUnknown', 'Unknown')
+        : statusLabel,
     },
     {
-      label: t('widget.drivetrainHealth.statorTemp', 'Stator Temp'),
-      value: statorTemp != null ? fmtNumber(toTemperatureDisplay(statorTemp), 0) : '—',
-      unit: tempUnit,
+      id: 'rear-motor',
+      label: t('widget.drivetrainHealth.rearMotorTemp', 'Rear motor temp'),
+      value: reading(rearMotorTemp),
+      status: rearMotorTemp == null ? 'unknown' as const : assessmentStatus,
+      statusLabel: rearMotorTemp == null
+        ? t('widget.drivetrainHealth.statusUnknown', 'Unknown')
+        : statusLabel,
     },
     {
+      id: 'inverter',
       label: t('widget.drivetrainHealth.inverterHealth', 'Inverter'),
-      value: inverterTemp != null ? fmtNumber(toTemperatureDisplay(inverterTemp), 0) : '—',
-      unit: tempUnit,
+      value: reading(inverterTemp),
+      status: inverterTemp == null ? 'unknown' as const : assessmentStatus,
+      statusLabel: inverterTemp == null
+        ? t('widget.drivetrainHealth.statusUnknown', 'Unknown')
+        : statusLabel,
     },
     {
-      label: t('widget.drivetrainHealth.driveState', 'Drive State'),
-      value: driveState ?? '—',
+      id: 'stator',
+      label: t('widget.drivetrainHealth.statorTemp', 'Stator temp'),
+      value: reading(statorTemp),
+      status: statorTemp == null ? 'unknown' as const : assessmentStatus,
+      statusLabel: statorTemp == null
+        ? t('widget.drivetrainHealth.statusUnknown', 'Unknown')
+        : statusLabel,
     },
-  ], [health, motor, motorTemp, statorTemp, inverterTemp, driveState, toTemperatureDisplay, tempUnit, t]);
+  ] satisfies Parameters<typeof WidgetStatusGrid>[0]['cells'];
 
-  const updatedAt = Math.max(healthUpdatedAt ?? 0, motorUpdatedAt ?? 0);
+  const updatedAt = combined.updatedAt ?? Math.min(healthUpdatedAt || Infinity, motorUpdatedAt || Infinity);
 
   const shellProps = {
     loading: isLoading,
-    error: healthError ? String(healthError) : null,
-    updatedAt,
+    dataState: {
+      ...combined,
+      status: !hasData && isLoading ? 'initial' : combined.status,
+      data: [health, motor],
+      hasData,
+      fatalError: hasData ? null : combined.fatalError,
+      retry: () => { void healthRefetch(); void motorQuery.refetch?.(); },
+    } satisfies Parameters<typeof WidgetShell>[0]['dataState'],
+    loadingContent: <Skeleton className="h-24 w-full" />,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
     isFetching: healthFetching || motorFetching,
     isStale: healthStale,
     isError: healthIsError,
-    onRefresh: () => healthRefetch(),
+    onRefresh: () => { void healthRefetch(); void motorQuery.refetch?.(); },
   };
 
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={healthUpdatedAt}
-      isFetching={healthFetching}
-      isStale={healthStale}
-      isError={healthIsError}
-      onRefresh={() => healthRefetch()}
-    >
+      <WidgetShell title={t('widget.drivetrainHealth.title', 'Drivetrain health')} {...shellProps}>
         <div className="h-full flex flex-col items-center justify-center min-h-[44px]">
-          {hasData ? (
-            <WidgetGaugeHero gauge={gaugeConfig} compact />
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Cog className="h-5 w-5" />}
-              message={t('widget.drivetrainHealth.noData', 'No drivetrain data')}
-              className="py-2"
-            />
-          )}
+          <SourceContent
+            state={healthTrust.fatalError ? 'error' : !healthTrust.hasData && healthLoading ? 'loading' : 'ready'}
+            label={t('widget.drivetrainHealth.assessment', 'Assessment')}
+            emptyMessage={t('widget.drivetrainHealth.noData', 'No drivetrain data')}
+            errorMessage={t('widget.drivetrainHealth.assessmentError', 'The drivetrain assessment could not be loaded.')}
+            error={healthTrust.fatalError}
+            errorRecovery={{ onRetry: healthTrust.retry ?? undefined }}
+          >
+          <WidgetStatusGrid cells={assessment} compact />
+          </SourceContent>
+          {!hasData && <Caption className="break-words">{t('widget.drivetrainHealth.noData', 'No drivetrain data')}</Caption>}
         </div>
       </WidgetShell>
     );
@@ -127,19 +173,38 @@ export default function DrivetrainHealthWidget({ vehicleId, size }: WidgetProps)
 
   return (
     <WidgetShell
-      title={t('widget.drivetrainHealth.title', 'Drivetrain Health')}
+      title={t('widget.drivetrainHealth.title', 'Drivetrain health')}
       icon={<Cog className="h-3.5 w-3.5 text-emerald-400" />}
       {...shellProps}
     >
-      {hasData ? (
-        <WidgetGaugeHero gauge={gaugeConfig} stats={stats} />
-      ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Cog className="h-5 w-5" />}
-          message={t('widget.drivetrainHealth.noData', 'No drivetrain data')}
-          className="py-4"
-        />
-      )}
+      <div className="flex min-w-0 flex-col gap-3">
+        <SourceContent
+          state={healthTrust.fatalError ? 'error' : !healthTrust.hasData && healthLoading ? 'loading' : health == null ? 'empty' : healthTrust.refreshError ? 'retained' : 'ready'}
+          label={t('widget.drivetrainHealth.assessment', 'Assessment')}
+          emptyMessage={t('widget.drivetrainHealth.noData', 'No drivetrain data')}
+          errorMessage={t('widget.drivetrainHealth.assessmentError', 'The drivetrain assessment could not be loaded.')}
+          error={healthTrust.fatalError}
+          errorRecovery={{ onRetry: healthTrust.retry ?? undefined }}
+          emptyContent={<WidgetStatusGrid cells={assessment} />}
+          retainedMessage={t('widget.drivetrainHealth.assessmentRetained', 'The previous drivetrain assessment remains visible while it refreshes.')}
+        >
+          <WidgetBigNumber
+            value={health ? statusLabel : t('widget.drivetrainHealth.statusUnknown', 'Unknown')}
+            subtitle={t('widget.drivetrainHealth.assessment', 'Assessment')}
+            animated={false}
+            align="start"
+          />
+        </SourceContent>
+        <div data-testid="dashboard-drivetrain-readings-brief">
+          <WidgetStatusGrid cells={detailCells} cols={2} emptyMessage={t('widget.drivetrainHealth.noData', 'No drivetrain data')} />
+        </div>
+        <StaleRefreshWarning state={motorTrust} />
+        {motorTrust.fatalError && <QueryError error={motorTrust.fatalError} onRetry={motorTrust.retry ?? undefined} />}
+        <Caption className="block break-words">
+          {t('widget.drivetrainHealth.assessmentCaveat', 'Assessment from available telemetry; not a mechanical inspection.')}
+        </Caption>
+        {!hasData && <Caption className="block break-words">{t('widget.drivetrainHealth.noData', 'No drivetrain data')}</Caption>}
+      </div>
     </WidgetShell>
   );
 }

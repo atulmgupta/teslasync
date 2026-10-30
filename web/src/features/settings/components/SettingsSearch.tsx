@@ -10,7 +10,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Search } from 'lucide-react';
-import { Input } from '@/components/ui';
+import { Button, Input, Text } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { getSettingsIndex, searchSettings, type SettingsEntry } from '../searchIndex';
 
@@ -33,6 +33,7 @@ export function SettingsSearch({ className }: SettingsSearchProps) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
   const listboxId = useId();
 
   const index = useMemo(() => getSettingsIndex(t), [t]);
@@ -61,6 +62,14 @@ export function SettingsSearch({ className }: SettingsSearchProps) {
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, [open]);
 
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) {
+        window.clearTimeout(scrollTimerRef.current);
+      }
+    };
+  }, []);
+
   function commit(entry: SettingsEntry) {
     setQuery('');
     setOpen(false);
@@ -72,7 +81,12 @@ export function SettingsSearch({ className }: SettingsSearchProps) {
     // resolver and our smooth-scroll behave consistently.
     const id = entry.href.split('#')[1];
     if (!id) return;
-    window.setTimeout(() => {
+    if (scrollTimerRef.current !== null) {
+      window.clearTimeout(scrollTimerRef.current);
+    }
+    scrollTimerRef.current = window.setTimeout(() => {
+      scrollTimerRef.current = null;
+      if (typeof document === 'undefined') return;
       const el = document.getElementById(id);
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, SCROLL_FALLBACK_DELAY_MS);
@@ -152,26 +166,29 @@ export function SettingsSearch({ className }: SettingsSearchProps) {
             const active = idx === activeIndex;
             return (
               <li key={entry.id}>
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  wrapLabel
+                  size="sm"
                   id={`${listboxId}-option-${entry.id}`}
                   role="option"
                   aria-selected={active}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => commit(entry)}
                   className={cn(
-                    'flex w-full flex-col items-start gap-0.5 px-4 py-2 text-left transition-colors',
+                    'h-auto w-full flex-col items-start gap-0.5 rounded-none px-4 py-2 text-start',
                     'focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-primary)]',
                     active
                       ? 'bg-white/[0.06] text-[var(--text-primary)]'
                       : 'text-[var(--text-secondary)] hover:bg-white/[0.04]',
                   )}
                 >
-                  <span className="text-sm font-medium text-[var(--text-primary)]">{entry.title}</span>
+                  <Text variant="body" className="font-medium break-words [overflow-wrap:anywhere]">{entry.title}</Text>
                   {entry.description && (
-                    <span className="text-xs text-[var(--text-muted)]">{entry.description}</span>
+                    <Text variant="caption" className="break-words [overflow-wrap:anywhere]">{entry.description}</Text>
                   )}
-                </button>
+                </Button>
               </li>
             );
           })}

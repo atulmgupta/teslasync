@@ -5,17 +5,14 @@ import { EmptyState } from '@/components/feedback';
 import { useMediaHistory } from '@/api/hooks/useVehicleSystems';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { WidgetShell } from './WidgetShell';
-import { WidgetEventFeed } from './shared';
-import type { EventFeedItem } from './shared';
+import { WidgetDetailCard, type DetailEntry } from './shared';
 import type { WidgetProps } from './types';
-
-// ── Source → badge variant mapping ───────────────────────────────────
-
-function sourceLabel(source: string): string {
-  const lower = source.toLowerCase();
-  if (lower === 'usb') return 'USB';
-  return source.charAt(0).toUpperCase() + source.slice(1);
-}
+import { useDataState } from '@/hooks/useDataState';
+import { dashboardTokens } from '../lib/dashboardTokens';
+import { cleanNil } from '@/lib/cleanNil';
+import { safeArray } from '@/lib/safeArray';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { useDateLabels } from '@/hooks/useDateLabels';
 
 // ── Compact layout (1×2) ─────────────────────────────────────────────
 
@@ -28,15 +25,17 @@ function CompactView({
   artist: string;
   t: (key: string, fallback: string) => string;
 }) {
+  const hasTitle = title !== '—';
+  const label = hasTitle
+    ? artist !== '—'
+      ? `${title} — ${artist}`
+      : title
+    : t('widget.noMediaPlayed', 'No tracks played');
   return (
     <div className="flex items-center gap-2 min-h-[44px]">
-      <Music className="h-4 w-4 flex-shrink-0 text-neon-cyan" />
+      <Music className="h-4 w-4 flex-shrink-0 text-neon-cyan" aria-hidden />
       <div className="min-w-0 flex-1">
-        <p className="text-sm text-[var(--text-primary)] truncate">
-          {title !== '—'
-            ? `${title} — ${artist}`
-            : t('widget.noMediaPlayed', 'No tracks played')}
-        </p>
+        <p className={dashboardTokens.metricLabel} title={label}>{label}</p>
       </div>
     </div>
   );
@@ -46,10 +45,15 @@ function CompactView({
 
 export default function MediaHistoryWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
+  const { formatTime, formatDateTime } = useDateFormat();
+  const { formatRelativeDays } = useDateLabels();
+  const vehicleQuery = useVehicles();
+  const { data: vehicles } = vehicleQuery;
+  const vehicleState = useDataState(vehicleQuery);
   const vid = vehicleId ?? vehicles?.[0]?.id;
   const vidStr = vid != null ? String(vid) : undefined;
 
+  const query = useMediaHistory(vidStr ?? '');
   const {
     data: history,
     isLoading,
@@ -58,50 +62,78 @@ export default function MediaHistoryWidget({ vehicleId, size }: WidgetProps) {
     isError,
     dataUpdatedAt,
     refetch,
-  } = useMediaHistory(vidStr ?? '');
+  } = query;
+  const state = useDataState({ ...query, data: history ?? undefined }, { provenance: 'historical' });
+  const displayState = vid === undefined && (vehicleState.fatalError || vehicleQuery.isLoading) ? vehicleState : state;
+  const recover = () => {
+    if (vid === undefined) void vehicleQuery.refetch();
+    else void refetch();
+  };
 
   const isCompact = size.cols <= 1;
-  const list = history ?? [];
+  const list = useMemo(() => safeArray(history), [history]);
 
-  const feedItems = useMemo<EventFeedItem[]>(
-    () =>
-      list.map((item) => {
-        const trackTitle = item.title ?? '—';
-        const artist = item.artist ?? '—';
-        const source = item.source ?? '';
-        const isPlaying = (item.playbackStatus ?? '').toLowerCase() === 'playing';
+  const entries = useMemo<DetailEntry[]>(() => {
+    const rows = list.map((item) => {
+      const trackTitle = cleanNil(item.now_playing_title) ?? '—';
+      const artist = cleanNil(item.now_playing_artist);
+      const source = cleanNil(item.playback_source);
+      const subtitle = [artist, source].filter(Boolean).join(' · ') || undefined;
+      const timestamp = cleanNil(item.created_at) ?? '';
+      return {
+        id: item.id ?? `${timestamp}-${trackTitle}-${artist ?? ''}-${source ?? ''}`,
+        label: trackTitle,
+        sublabel: subtitle,
+        value: timestamp,
+      };
+    });
 
-        return {
-          id: item.id,
-          icon: <Music className="h-3.5 w-3.5" />,
-          title: `🎵 ${trackTitle} — ${artist}`,
-          subtitle: source ? sourceLabel(source) : undefined,
-          timestamp: item.timestamp ?? new Date(0).toISOString(),
-          color: isPlaying ? '#22c55e' : '#6b7280',
-          severity: 'info' as const,
-        };
-      }),
-    [list],
-  );
+    return rows.sort((a, b) => {
+      const timestampA = typeof a.value === 'string' ? new Date(a.value).getTime() : Number.NaN;
+      const timestampB = typeof b.value === 'string' ? new Date(b.value).getTime() : Number.NaN;
+      const epochA = Number.isNaN(timestampA) ? Number.NEGATIVE_INFINITY : timestampA;
+      const epochB = Number.isNaN(timestampB) ? Number.NEGATIVE_INFINITY : timestampB;
+      return epochA === epochB ? 0 : epochA > epochB ? -1 : 1;
+    }).map((entry) => {
+      const timestamp = typeof entry.value === 'string' ? entry.value : '';
+      const ms = new Date(timestamp).getTime();
+      let value = '—';
+      if (!Number.isNaN(ms)) {
+        const diffMin = Math.floor((Date.now() - ms) / 60_000);
+        if (diffMin < 1) {
+          value = formatTime(timestamp);
+        } else if (diffMin < 60) {
+          value = t('widget.eventFeed.minutesAgo', '{{minutes}}m ago', { minutes: diffMin });
+        } else {
+          const day = formatRelativeDays(timestamp);
+          value = day === 'Today' || day === 'Yesterday'
+            ? `${day} ${formatTime(timestamp)}`
+            : formatDateTime(timestamp);
+        }
+      }
+      return { ...entry, value };
+    });
+  }, [list, t, formatRelativeDays, formatTime, formatDateTime]);
 
   const lastTrack = list.length > 0 ? list[0] : null;
 
   return (
     <WidgetShell
-      title={t('widget.mediaHistory', 'Media History')}
+      title={t('widget.mediaHistory', 'Media history')}
       icon={<ListMusic className="h-3.5 w-3.5 text-neon-cyan" />}
       loading={isLoading}
+      dataState={{ ...displayState, status: displayState.status === 'initial' && !isLoading && !vehicleQuery.isLoading ? 'unavailable' : displayState.status }}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => refetch()}
+      onRefresh={recover}
     >
       {isCompact ? (
         lastTrack ? (
           <CompactView
-            title={lastTrack.title ?? '—'}
-            artist={lastTrack.artist ?? '—'}
+            title={cleanNil(lastTrack.now_playing_title) ?? '—'}
+            artist={cleanNil(lastTrack.now_playing_artist) ?? '—'}
             t={t}
           />
         ) : (
@@ -113,9 +145,8 @@ export default function MediaHistoryWidget({ vehicleId, size }: WidgetProps) {
         )
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
-          <WidgetEventFeed
-            items={feedItems}
-            maxItems={10}
+          <WidgetDetailCard
+            entries={entries.slice(0, 10)}
             compact={false}
             emptyMessage={t('widget.noMediaPlayed', 'No tracks played')}
             emptyIcon={<ListMusic className="h-5 w-5" />}

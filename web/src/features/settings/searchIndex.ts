@@ -48,6 +48,90 @@ export interface SettingsEntry {
  */
 export function getSettingsIndex(t: TFunction): SettingsEntry[] {
   return [
+    {
+      id: 'fleet.setup',
+      href: '/settings/fleet-setup',
+      section: 'fleet',
+      title: t('search.entries.fleet.setup.title', 'Fleet setup'),
+      description: t(
+        'search.entries.fleet.setup.desc',
+        'Connect Tesla, keep the Fleet token fresh, subscribe telemetry on a vehicle, and confirm streaming.',
+      ),
+      keywords: ['onboarding', 'oauth', 'telemetry', 'subscribe', 'fleet api', 'token', 'vin'],
+    },
+
+    // ── Workspace preferences ───────────────────────────────────────
+    {
+      id: 'workspace.persona',
+      href: '/settings#workspace',
+      section: 'workspace',
+      title: t(
+        'search.entries.workspace.persona.title',
+        'Workspace profile',
+      ),
+      description: t(
+        'search.entries.workspace.persona.desc',
+        'Prioritize navigation for an owner, fleet operator, analyst, or administrator.',
+      ),
+      keywords: ['persona', 'role', 'priorities', 'operator', 'analyst'],
+    },
+    {
+      id: 'workspace.landing',
+      href: '/settings#workspace',
+      section: 'workspace',
+      title: t(
+        'search.entries.workspace.landing.title',
+        'Preferred landing page',
+      ),
+      description: t(
+        'search.entries.workspace.landing.desc',
+        'Choose the first page shown when TeslaSync opens.',
+      ),
+      keywords: ['startup', 'home', 'dashboard', 'default page'],
+    },
+    {
+      id: 'workspace.vehicle',
+      href: '/settings#workspace',
+      section: 'workspace',
+      title: t(
+        'search.entries.workspace.vehicle.title',
+        'Default active vehicle',
+      ),
+      description: t(
+        'search.entries.workspace.vehicle.desc',
+        'Choose the vehicle used for the global scope on a fresh app load.',
+      ),
+      keywords: ['car', 'fleet', 'selector', 'vehicle scope'],
+    },
+    {
+      id: 'workspace.range',
+      href: '/settings#workspace',
+      section: 'workspace',
+      title: t(
+        'search.entries.workspace.range.title',
+        'Default analysis window',
+      ),
+      description: t(
+        'search.entries.workspace.range.desc',
+        'Choose the default time range used by global analysis controls.',
+      ),
+      keywords: ['date', 'time', 'period', '7 days', '30 days'],
+    },
+    {
+      id: 'workspace.discovery',
+      href: '/settings#workspace',
+      section: 'workspace',
+      title: t(
+        'search.entries.workspace.discovery.title',
+        'Help and release highlights',
+      ),
+      description: t(
+        'search.entries.workspace.discovery.desc',
+        'Control contextual explanations and product-change highlights.',
+      ),
+      keywords: ['help', 'tooltips', 'what is new', 'changelog', 'release'],
+    },
+
     // ── Tesla account ───────────────────────────────────────────────
     {
       id: 'tesla.connect',
@@ -126,7 +210,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
       href: '/settings#general',
       section: 'general',
       title: t('search.entries.general.temperature.title', 'Temperature unit'),
-      description: t('search.entries.general.temperature.desc', 'Show temperatures in Celsius or Fahrenheit.'),
+      description: t('search.entries.general.temperature.desc', 'Show temperatures in celsius or fahrenheit.'),
       keywords: ['celsius', 'fahrenheit', 'c', 'f'],
     },
     {
@@ -134,7 +218,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
       href: '/settings#general',
       section: 'general',
       title: t('search.entries.general.pressure.title', 'Tire pressure unit'),
-      description: t('search.entries.general.pressure.desc', 'Show tire pressure in Bar or PSI.'),
+      description: t('search.entries.general.pressure.desc', 'Show tire pressure in bar or PSI.'),
       keywords: ['psi', 'bar', 'tire', 'tyre'],
     },
     {
@@ -291,7 +375,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
       id: 'quiet-hours.windows',
       href: '/notifications/quiet-hours',
       section: 'quiet-hours',
-      title: t('search.entries.quietHours.windows.title', 'Quiet hours windows'),
+      title: t('search.entries.quietHours.windows.title', 'Quiet hours Windows'),
       description: t('search.entries.quietHours.windows.desc', 'Defer non-critical notifications during sleep, work meetings, or any time-of-day window.'),
       keywords: ['dnd', 'do not disturb', 'sleep', 'mute', 'silence', 'night'],
     },
@@ -428,9 +512,9 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
       title: t('search.entries.privacy.recentPagesClear.title', 'Clear recently viewed pages'),
       description: t(
         'search.entries.privacy.recentPagesClear.desc',
-        'Wipe the local list of pages used by the dashboard widget and the Recent section in the command palette.',
+        'Wipe the local list of pages used by the status bar and the Recent section in the command palette.',
       ),
-      keywords: ['recent', 'history', 'clear', 'wipe', 'pages', 'palette', 'dashboard'],
+      keywords: ['recent', 'history', 'clear', 'wipe', 'pages', 'palette', 'status bar', 'footer'],
     },
     {
       id: 'privacy.consent.manage',
@@ -477,7 +561,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
     // ── Webhook channels ────────────────────────────────────────────
     {
       id: 'webhooks.list',
-      href: '/notifications/webhooks',
+      href: '/notifications/channels',
       section: 'webhooks',
       title: t('search.entries.webhooks.list.title', 'Webhook channels'),
       description: t(
@@ -497,7 +581,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
     },
     {
       id: 'webhooks.signing',
-      href: '/notifications/webhooks',
+      href: '/notifications/channels',
       section: 'webhooks',
       title: t('search.entries.webhooks.signing.title', 'Webhook HMAC signing'),
       description: t(
@@ -508,7 +592,7 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
     },
     {
       id: 'webhooks.test',
-      href: '/notifications/webhooks',
+      href: '/notifications/channels',
       section: 'webhooks',
       title: t('search.entries.webhooks.test.title', 'Test a webhook channel'),
       description: t(
@@ -594,12 +678,13 @@ export function getSettingsIndex(t: TFunction): SettingsEntry[] {
  * of `needle` appears in `haystack` in order (e.g. "lng" → "Language").
  *
  * Empty needles never match (the caller is expected to short-circuit on
- * empty queries) and an empty haystack only matches the empty needle.
+ * empty queries), so an empty haystack never matches anything either.
+ * Nullish inputs are coerced to empty strings rather than throwing.
  */
 export function fuzzyMatch(needle: string, haystack: string): boolean {
-  if (needle.length === 0) return false;
+  if (!needle) return false;
   const n = needle.toLowerCase();
-  const h = haystack.toLowerCase();
+  const h = (haystack ?? '').toLowerCase();
   let i = 0;
   for (const ch of n) {
     const found = h.indexOf(ch, i);
@@ -618,15 +703,15 @@ export function fuzzyMatch(needle: string, haystack: string): boolean {
  * cap the list (e.g. `.slice(0, 8)`) before rendering.
  */
 export function searchSettings(index: readonly SettingsEntry[], query: string): SettingsEntry[] {
-  const q = query.trim().toLowerCase();
+  const q = (query ?? '').trim().toLowerCase();
   if (q.length === 0) return [];
 
   type Scored = { entry: SettingsEntry; score: number };
   const scored: Scored[] = [];
 
-  for (const entry of index) {
-    const title = entry.title.toLowerCase();
-    const desc = entry.description.toLowerCase();
+  for (const entry of index ?? []) {
+    const title = (entry.title ?? '').toLowerCase();
+    const desc = (entry.description ?? '').toLowerCase();
     const keywordHit = (entry.keywords ?? []).some((k) => k.toLowerCase().includes(q));
 
     let score = 0;
@@ -635,8 +720,8 @@ export function searchSettings(index: readonly SettingsEntry[], query: string): 
     else if (title.includes(q)) score = 600;
     else if (keywordHit) score = 400;
     else if (desc.includes(q)) score = 300;
-    else if (fuzzyMatch(q, entry.title)) score = 200;
-    else if (fuzzyMatch(q, entry.description)) score = 100;
+    else if (fuzzyMatch(q, title)) score = 200;
+    else if (fuzzyMatch(q, desc)) score = 100;
 
     if (score > 0) scored.push({ entry, score });
   }

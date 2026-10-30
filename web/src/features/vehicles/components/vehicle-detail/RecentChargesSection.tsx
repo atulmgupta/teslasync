@@ -1,54 +1,87 @@
+import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { BatteryCharging, ChevronRight } from 'lucide-react'
 
-import { GlassPanel, DataTable, type Column } from '@/components/ui'
+import { GlassPanel, DataTable, PanelTitle, type Column } from '@/components/ui'
 import { EmptyState } from '@/components/feedback'
 import { formatDateTime } from '@/lib/dateFormat'
-import { fmtNumber } from '@/lib/numberFormat'
+
 import { convertEnergyFromSI } from '@/lib/unitConversion'
 import { useFormatting } from '@/hooks/useFormatting'
 import type { ChargingSession } from '@/api/types'
 import { durationStr } from './helpers'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 interface RecentChargesSectionProps {
   sessions: ChargingSession[] | undefined
 }
 
+/** Resolve a charging session duration in minutes from canonical SI seconds. */
+export function chargeDurationMinutes(session: ChargingSession): number {
+  const seconds = session.duration_s
+  if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+    return seconds / 60
+  }
+  const start = session.started_at ?? session.start_ts
+  const end = session.ended_at ?? session.end_ts
+  if (!start || !end) return 0
+  const ms = new Date(end).getTime() - new Date(start).getTime()
+  if (!Number.isFinite(ms) || ms <= 0) return 0
+  return ms / 60_000
+}
+
 function useChargeColumns(): Column<ChargingSession>[] {
+  const { fmtNumber, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation()
   const { formatCurrency } = useFormatting()
-  return [
-    {
-      key: 'date',
-      header: t('common.date', 'Date'),
-      render: (s) => formatDateTime(s.start_ts),
-    },
-    {
-      key: 'energy',
-      header: t('common.energy', 'Energy'),
-      render: (s) => `${fmtNumber(convertEnergyFromSI(s.total_energy_added_wh ?? 0, 'kWh'))} kWh`,
-      sortable: true,
-    },
-    {
-      key: 'duration',
-      header: t('common.duration', 'Duration'),
-      render: (s) => durationStr(s.duration_min),
-    },
-    {
-      key: 'cost',
-      header: t('common.cost', 'Cost'),
-      render: (s) => (s.cost != null ? formatCurrency(s.cost) : '—'),
-    },
-    {
-      key: 'battery',
-      header: t('common.battery', 'Battery'),
-      render: (s) =>
-        s.end_soc_pct != null
-          ? `${s.start_soc_pct}% → ${s.end_soc_pct}%`
-          : `${s.start_soc_pct}%`,
-    },
-  ]
+
+  return useMemo<Column<ChargingSession>[]>(
+    () => [
+      {
+        key: 'date',
+        header: t('common.date', 'Date'),
+        // The list endpoint sends `started_at`; `start_ts` is the dashboard /
+        // live-detail alias. Coalesce so the date never collapses to "—".
+        render: (s) => formatDateTime(s.started_at ?? s.start_ts),
+      },
+      {
+        key: 'energy',
+        align: 'right',
+        header: t('common.energy', 'Energy'),
+        render: (s) => `${fmtNumber(convertEnergyFromSI(s.total_energy_added_wh ?? 0, 'kWh'))} kWh`,
+        sortable: true,
+      },
+      {
+        key: 'duration',
+        align: 'right',
+        header: t('common.duration', 'Duration'),
+        render: (s) => durationStr(chargeDurationMinutes(s)),
+      },
+      {
+        key: 'cost',
+        align: 'right',
+        header: t('common.cost', 'Cost'),
+        // `cost_decimal` is the SI-canonical column; `cost` is the legacy alias.
+        render: (s) => {
+          const cost = s.cost ?? s.cost_decimal
+          return cost != null ? formatCurrency(cost) : '—'
+        },
+      },
+      {
+        key: 'battery',
+        align: 'right',
+        header: t('common.battery', 'Battery'),
+        render: (s) => {
+          if (s.start_soc_pct == null) return '—'
+          return s.end_soc_pct != null
+            ? `${s.start_soc_pct}% → ${s.end_soc_pct}%`
+            : `${s.start_soc_pct}%`
+        },
+      },
+    ],
+    [t, formatCurrency, fmtNumber, displayPrecision, displayLocale],
+  )
 }
 
 export function RecentChargesSection({ sessions }: RecentChargesSectionProps) {
@@ -57,24 +90,23 @@ export function RecentChargesSection({ sessions }: RecentChargesSectionProps) {
 
   return (
     <GlassPanel className="p-6">
-      <div className="flex items-center justify-between mb-4">
-        <div className="flex items-center gap-2">
-          <BatteryCharging className="h-4 w-4 text-[var(--neon-green)]" />
-          <span className="text-lg font-bold text-[var(--text-primary)]">
-            {t('common.recentCharges', 'Recent Charges')}
-          </span>
-        </div>
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <PanelTitle className="flex items-center gap-2">
+          <BatteryCharging className="h-4 w-4 text-emerald-300" aria-hidden="true" />
+          {t('common.recentCharges', 'Recent charges')}
+        </PanelTitle>
         <Link
           to="/charging"
-          className="text-xs text-[var(--text-muted)] hover:text-[var(--neon-green)] transition-colors flex items-center gap-1"
+          className="flex items-center gap-1 text-xs text-[var(--text-muted)] transition-colors hover:text-emerald-300"
         >
-          {t('common.viewAll', 'View all')} <ChevronRight className="h-3 w-3" />
+          {t('common.viewAll', 'View all')} <ChevronRight className="h-3 w-3" aria-hidden="true" />
         </Link>
       </div>
       {sessions && sessions.length > 0 ? (
         <DataTable
           tableId="vehicles:detail-recent-charges"
           columns={chargeColumns}
+          mobileColumns={['date', 'energy', 'battery']}
           data={sessions}
           keyExtractor={(s) => s.id}
           compact

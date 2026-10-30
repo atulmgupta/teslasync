@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { ChargingSession } from '@/api/types';
 import {
   ChartContainer,
+  ChartLegend,
   ChartTooltip,
   chartGrid,
   axisTickSm,
@@ -15,8 +16,9 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from '@/components/charts';
+import { useHiddenSeries } from '@/hooks/useHiddenSeries';
 import { useChartPalette } from '@/hooks/useChartPalette';
-import { isDcSession, avg } from './helpers';
+import { isDcSession, availableAverage } from './helpers';
 import { convertPowerFromSI } from '@/lib/unitConversion';
 import type { MonthlySpeed } from './types';
 
@@ -27,26 +29,53 @@ interface SpeedTrendChartProps {
 export default function SpeedTrendChart({ sessions }: SpeedTrendChartProps) {
   const { t } = useTranslation();
   const palette = useChartPalette();
+  const hidden = useHiddenSeries('charging-speed-trend');
 
   const monthlyTrend = useMemo((): MonthlySpeed[] => {
-    if (!sessions.length) return [];
+    const rows = sessions ?? [];
+    if (rows.length === 0) return [];
     const byMonth = new Map<string, { dc: number[]; ac: number[] }>();
-    sessions.forEach((s) => {
+    rows.forEach((s) => {
       const month = (s.started_at ?? '').slice(0, 7);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !Number.isFinite(Date.parse(s.started_at))) return;
       if (!byMonth.has(month)) byMonth.set(month, { dc: [], ac: [] });
       const group = byMonth.get(month)!;
-      const power = convertPowerFromSI(s.peak_power_w ?? 0, 'kW');
+      if (typeof s.peak_power_w !== 'number' || !Number.isFinite(s.peak_power_w)) return;
+      const power = convertPowerFromSI(s.peak_power_w, 'kW');
       if (isDcSession(s)) group.dc.push(power);
       else group.ac.push(power);
     });
     return Array.from(byMonth.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([month, { dc, ac }]) => ({
-        month,
-        dcAvgKw: Math.round(avg(dc) * 10) / 10,
-        acAvgKw: Math.round(avg(ac) * 10) / 10,
-      }));
+      .map(([month, { dc, ac }]) => {
+        const dcAvg = availableAverage(dc);
+        const acAvg = availableAverage(ac);
+        return {
+          month,
+          dcAvgKw: dcAvg == null ? null : Math.round(dcAvg * 10) / 10,
+          acAvgKw: acAvg == null ? null : Math.round(acAvg * 10) / 10,
+        };
+      });
   }, [sessions]);
+
+  const tableData = useMemo(
+    () =>
+      monthlyTrend.map((m) => ({
+        month: m.month,
+        dcAvgKw: m.dcAvgKw,
+        acAvgKw: m.acAvgKw,
+      })),
+    [monthlyTrend],
+  );
+
+  const dataColumns = useMemo(
+    () => [
+      { key: 'month', label: t('charging.curve.col.month', 'Month') },
+      { key: 'dcAvgKw', label: t('charging.curve.col.dcAvgKw', 'DC Avg kW') },
+      { key: 'acAvgKw', label: t('charging.curve.col.acAvgKw', 'AC Avg kW') },
+    ],
+    [t],
+  );
 
   return (
     <ChartContainer
@@ -56,18 +85,17 @@ export default function SpeedTrendChart({ sessions }: SpeedTrendChartProps) {
         'Monthly average DC vs AC charge rate',
       )}
       ariaLabel={t(
-        'charging.curve.speedTrend.aria',
+        'charging.curve.speedTrendAria',
         'Monthly average DC and AC charging speed line chart',
       )}
-      data={monthlyTrend.map((m) => ({ month: m.month, dcAvgKw: m.dcAvgKw, acAvgKw: m.acAvgKw }))}
-      dataColumns={[
-        { key: 'month', label: t('charging.curve.col.month', 'Month') },
-        { key: 'dcAvgKw', label: t('charging.curve.col.dcAvgKw', 'DC Avg kW') },
-        { key: 'acAvgKw', label: t('charging.curve.col.acAvgKw', 'AC Avg kW') },
-      ]}
+      data={tableData}
+      exportData={tableData}
+      dataColumns={dataColumns}
+      empty={!monthlyTrend.some(m => m.dcAvgKw != null || m.acAvgKw != null)}
       height={280}
       exportable
       exportFilename="charging-speed-trend"
+      chartKey="charging-speed-trend"
     >
       <ResponsiveContainer width="100%" height={280}>
         <LineChart
@@ -82,10 +110,11 @@ export default function SpeedTrendChart({ sessions }: SpeedTrendChartProps) {
               value: t('charging.curve.avgKw', 'Avg kW'),
               angle: -90,
               position: 'insideLeft',
-              style: { fill: 'rgba(255,255,255,0.4)', fontSize: 11 },
+              style: axisTickSm,
             }}
           />
           <Tooltip content={<ChartTooltip />} />
+          <ChartLegend state={hidden} />
           <Line
             {...AREA_DEFAULTS}
             dataKey="dcAvgKw"
@@ -93,6 +122,7 @@ export default function SpeedTrendChart({ sessions }: SpeedTrendChartProps) {
             stroke={palette[0]}
             dot={{ r: 3, fill: palette[0] }}
             unit=" kW"
+            hide={hidden.isHidden('dcAvgKw')}
           />
           <Line
             {...AREA_DEFAULTS}
@@ -101,19 +131,10 @@ export default function SpeedTrendChart({ sessions }: SpeedTrendChartProps) {
             stroke={palette[1]}
             dot={{ r: 3, fill: palette[1] }}
             unit=" kW"
+            hide={hidden.isHidden('acAvgKw')}
           />
         </LineChart>
       </ResponsiveContainer>
-      <div className="mt-3 flex gap-4 px-2">
-        <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-          <span className="inline-block h-2 w-3 rounded-sm bg-[#00f0ff]" />
-          {t('charging.curve.dcFast', 'DC Fast')}
-        </div>
-        <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
-          <span className="inline-block h-2 w-3 rounded-sm bg-emerald-500" />
-          {t('charging.curve.acHome', 'AC / Home')}
-        </div>
-      </div>
     </ChartContainer>
   );
 }

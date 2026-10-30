@@ -7,6 +7,9 @@ export interface Drive {
   durationS: number;
   /** Distance travelled in meters (SI canonical). */
   distanceM: number;
+  /** Recorded drive endpoint odometers in meters; null means not recorded. */
+  start_odometer_m?: number | null;
+  end_odometer_m?: number | null;
   startAddress: string | null;
   endAddress: string | null;
   startLat: number | null;
@@ -100,11 +103,19 @@ export interface DrivingStats {
   totalDrives: number;
   totalDistanceKm: number;
   totalDurationS: number;
-  avgEfficiencyWhKm: number;
-  avgSpeedKmh: number;
-  topSpeedKmh: number;
-  regenRatio: number;
-  regenEnergyWh: number;
+  avgEfficiencyWhKm: number | null;
+  avgSpeedKmh: number | null;
+  topSpeedKmh: number | null;
+  /**
+   * Recorded recovered/used energy ratio bounded to **0-1**.
+   * Null when energy coverage is incomplete or used energy is not positive.
+   *
+   * Note this differs from {@link RegenEfficiencyData.regenRatio}, which
+   * carries the same name but is already a 0-100 percentage. Multiply this one
+   * by 100 before displaying it as a percentage.
+   */
+  regenRatio: number | null;
+  regenEnergyWh: number | null;
   co2SavedKg: number;
 }
 
@@ -138,23 +149,88 @@ export interface SpeedProfileData {
 }
 
 export interface SpeedBucket {
+  /** Bucket label as sent by the API, e.g. "20-40" (snake_case original). */
   speed_bucket: string;
+  /** camelCase alias exposed by camelCaseKeys() over the API response. */
   speedBucket?: string;
   readings: number;
-  avg_power_kw?: number;
-  avgPowerKw?: number;
-  // Legacy field names (may not exist from API)
-  range?: string;
-  percentage?: number;
-  driveCount?: number;
+  /** Average power for the bucket in watts (W, SI canonical). */
+  avg_power_w?: number;
+  /** camelCase alias exposed by camelCaseKeys() over the API response. */
+  avgPowerW?: number;
 }
 
+/**
+ * Legacy per-drive evidence embedded in `/analytics/regen`.
+ *
+ * The page intentionally uses canonical {@link Drive} rows from `/drives`
+ * instead: this embedded shape contains legacy distance semantics and does not
+ * expose measured recovered energy. It remains typed here because it is part
+ * of the complete response contract.
+ */
+export interface RegenEfficiencyDriveSummary {
+  id: number;
+  startDate: string;
+  /** Legacy miles field from the regen handler; do not use for SI displays. */
+  distance: number;
+  /** Drive duration in seconds (SI canonical). */
+  durationS: number;
+  /** Average speed in metres per second (SI canonical). */
+  avgSpeedMps: number | null;
+  /** Average absolute drive power in watts; not regenerative power. */
+  avgPowerW: number | null;
+  /** Minimum observed drive power in watts. */
+  minPowerW: number | null;
+  startSocPct: number | null;
+  endSocPct: number | null;
+  efficiency: number;
+  regenScore: number;
+}
+
+/**
+ * Legacy month summary embedded in `/analytics/regen`.
+ *
+ * `avgRegenPowerKw` is the camel-cased form of the historical
+ * `avg_regen_power_kw` key, but its value is watts and represents average
+ * absolute drive power. It is not measured regenerative power.
+ */
+export interface RegenEfficiencyMonthlySummary {
+  month: string;
+  driveCount: number;
+  avgRegenPowerKw: number;
+  /** Legacy miles-per-hour value from this endpoint; do not use for SI displays. */
+  avgSpeed: number;
+  avgEfficiency: number;
+}
+
+export type RegenCapacitySource =
+  | 'vin_estimate'
+  | 'model_estimate'
+  | 'default';
+
 export interface RegenEfficiencyData {
+  vehicleId: number;
   totalRegenWh: number;
   totalDriveWh: number;
+  /**
+   * Recovery rate as a **percentage (0-100)** — the API computes
+   * `totalRegenWh / totalDriveWh * 100` (internal/api/regen/handler.go).
+   *
+   * Note this differs from {@link DrivingStats.regenRatio}, which carries the
+   * same name but is a 0-1 fraction. Do not multiply this one by 100.
+   */
   regenRatio: number;
+  /**
+   * Average of the legacy monthly absolute-drive-power field, in watts.
+   * This is not regenerative power and must not be presented as such.
+   */
   monthlyAvgRegen: number;
   freeCharges: number;
+  monthlySummary: RegenEfficiencyMonthlySummary[];
+  drives: RegenEfficiencyDriveSummary[];
+  /** Estimated usable battery capacity in watt-hours. */
+  batteryCapacityWh: number;
+  capacitySource: RegenCapacitySource;
 }
 
 export interface RouteEfficiencyData {
@@ -189,7 +265,7 @@ export interface DrivingCoachData {
 
 export interface CoachPatterns {
   hard_accel_pct: number;
-  hard_brake_pct: number;
+  hard_brake_pct: number | null;
   highway_pct: number;
   short_trip_pct: number;
   cold_start_pct: number;
@@ -230,6 +306,8 @@ export interface TripPlanPreferences {
   speed_factor?: number;
   include_weather?: boolean;
   prefer_superchargers?: boolean;
+  gas_price_per_gallon?: number;
+  gas_mpg?: number;
 }
 
 export interface TripPlanRequest {
@@ -294,6 +372,36 @@ export interface TripPlan {
   charge_stops: TripChargeStop[];
   weather_impact: TripWeatherImpact;
   soc_curve: TripSOCPoint[];
+  cost_comparison?: TripCostComparison | null;
+}
+
+export interface TripCostComparison {
+  ev_cost: number;
+  gas_cost: number;
+  gas_gallons: number;
+  savings: number;
+  savings_pct: number;
+  gas_price_per_gallon: number;
+  gas_mpg: number;
+}
+
+export interface TripConfidenceRequest {
+  current_soc: number;
+  battery_capacity_kwh?: number;
+  remaining_km: number;
+  efficiency_wh_km?: number;
+  efficiency_factor?: number;
+  min_arrival_soc?: number;
+}
+
+export interface TripConfidence {
+  arrival_soc: number;
+  usable_kwh: number;
+  needed_kwh: number;
+  margin_kwh: number;
+  charge_needed_kwh: number;
+  verdict: 'comfortable' | 'tight' | 'charge_now';
+  explanation: string;
 }
 
 export interface GeocodeResult {

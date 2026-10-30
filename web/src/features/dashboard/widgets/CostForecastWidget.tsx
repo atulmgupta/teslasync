@@ -1,183 +1,238 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { TrendingUp, TrendingDown } from 'lucide-react';
-import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
-  chartGrid, chartMargin, axisTick, axisTickSm, chartAnimation, fmt,
-} from '@/components/charts';
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, chartGrid, chartMargin, axisTick, axisTickSm, chartAnimation, ChartTooltip, EmbeddedChart, Cell, Legend, useThemeChartPalette, useMeasuredAxisWidth, type ChartDataRow } from '@/components/charts';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useCostForecast } from '@/api/hooks/useCharging';
 import { useFormatting } from '@/hooks/useFormatting';
-import { WidgetChartSummary, type ChartSummaryStat } from './shared';
+import { useDataState } from '@/hooks/useDataState';
+import { knownNumber, knownString } from '@/api/dataState';
+import { EmptyState, Skeleton } from '@/components/feedback';
+import { WidgetBigNumber } from './shared';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
 import type { CostHistoricalMonth, CostForecastMonth } from '@/types/charging';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useTimezone } from '@/lib/timezone';
+import { useDateLabels } from '@/hooks/useDateLabels';
 
-interface BarDatum {
+interface BarDatum extends ChartDataRow {
   month: string;
-  cost: number;
-  isForecast: boolean;
+  cost: number | null;
+  period: 'actual' | 'forecast';
 }
 
 function buildChartData(
   historical: CostHistoricalMonth[],
   forecast: CostForecastMonth[],
 ): BarDatum[] {
-  const hist: BarDatum[] = historical.map((h) => ({
-    month: h.month ?? '—',
-    cost: h.cost ?? 0,
-    isForecast: false,
+  // The backend contract promises arrays, but a malformed payload must degrade
+  // cleanly instead of throwing at `.map` and blanking the whole widget.
+  const histArr = Array.isArray(historical) ? historical : [];
+  const foreArr = Array.isArray(forecast) ? forecast : [];
+  const hist: BarDatum[] = histArr.filter((h) => h != null && typeof h === 'object').map((h) => ({
+    month: knownString(h.month) ?? '—',
+    cost: knownNumber(h.cost),
+    period: 'actual',
   }));
-  const fore: BarDatum[] = forecast.map((f) => ({
-    month: f.month ?? '—',
-    cost: f.cost ?? 0,
-    isForecast: true,
+  const fore: BarDatum[] = foreArr.filter((f) => f != null && typeof f === 'object').map((f) => ({
+    month: knownString(f.month) ?? '—',
+    cost: knownNumber(f.cost),
+    period: 'forecast',
   }));
   return [...hist, ...fore].slice(-6);
 }
 
-export default function CostForecastWidget({ vehicleId, size }: WidgetProps) {
+export default function CostForecastWidget({ vehicleId, config, size }: WidgetProps) {
+  const { fmtNumber: fmt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const vid = vehicleId ?? vehicles?.[0]?.id ?? null;
+  const vehiclesQuery = useVehicles();
+  const vid = vehicleId ?? config?.vehicleId ?? vehiclesQuery.data?.[0]?.id ?? null;
+  const timezone = useTimezone('vehicle');
+  const { formatMonthName } = useDateLabels('vehicle');
 
   const {
-    data, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch, } = useCostForecast(vid != null ? String(vid) : null);
+    data, isLoading: forecastLoading, error: forecastError, isFetching, isStale,
+    isError: forecastIsError, dataUpdatedAt, refetch,
+  } = useCostForecast(vid != null ? String(vid) : null, 6, timezone);
 
-  const { formatCurrency } = useFormatting();
-  const { currencySymbol } = useFormatting();
+  const { formatCurrency, currencySymbol } = useFormatting();
+  const palette = useThemeChartPalette();
+  const isLoading = forecastLoading || (vid == null && (vehiclesQuery.isLoading ?? false));
+  const error = forecastError ?? (vid == null ? vehiclesQuery.error : null);
+  const isError = forecastIsError || (vid == null && (vehiclesQuery.isError ?? false));
+
+  const handleRefresh = useCallback(() => {
+    if (vid == null) vehiclesQuery.refetch?.();
+    else refetch();
+  }, [vid, vehiclesQuery.refetch, refetch]);
 
   const chartData = useMemo(
     () => buildChartData(data?.historical ?? [], data?.forecast ?? []),
     [data],
   );
 
-  const nextForecast = (data?.forecast ?? [])[0];
-  const nextCost = nextForecast?.cost ?? 0;
-
-  const hist = data?.historical ?? [];
-  const lastHistorical = hist.length > 0 ? hist[hist.length - 1] : undefined;
-  const lastCost = lastHistorical?.cost ?? 0;
-  const trendUp = nextCost >= lastCost;
+  const rawForecast = data?.forecast;
+  const forecastMonths = Array.isArray(rawForecast) ? rawForecast : [];
+  const rawHistorical = data?.historical;
+  const hist = Array.isArray(rawHistorical) ? rawHistorical : [];
+  const forecastCosts = forecastMonths.map((entry) => knownNumber(entry?.cost));
+  const nextCost = forecastCosts.length > 0 && forecastCosts.every((cost) => cost != null)
+    ? forecastCosts.reduce<number>((sum, cost) => sum + (cost ?? 0), 0)
+    : null;
 
   const isCompact = size.cols <= 1;
-  const hasData = chartData.length > 0;
+  const axisLabels = useMemo(
+    () => [0, ...chartData.map((entry) => entry.cost)]
+      .filter((value): value is number => value != null && Number.isFinite(value))
+      .map((value) => `${currencySymbol}${fmt(value)}`),
+    [chartData, currencySymbol, fmt],
+  );
+  const axisWidth = useMeasuredAxisWidth({
+    labels: axisLabels, fontSize: size.cols >= 3 ? 11 : 10, minWidth: 40, padding: 20, enabled: !isCompact,
+  });
+  const dataState = useDataState({
+    data: data ?? (isLoading || isError || error ? undefined : null),
+    error, isError, isLoading, isFetching, dataUpdatedAt, refetch: handleRefresh,
+  }, {
+    provenance: 'inferred',
+    partial: data != null && (
+      !Array.isArray(data.historical) || !Array.isArray(data.forecast)
+      || [...hist, ...forecastMonths].some((entry) => entry == null || knownNumber(entry.cost) == null)
+      || (forecastMonths.length > 0 && nextCost == null)
+    ),
+  });
+
+  const shellProps = {
+    title: t('widget.costForecast.title', 'Cost forecast'),
+  };
 
   // ── Compact (1×2): big predicted cost + trend ──
   if (isCompact) {
     return (
       <WidgetShell
+        {...shellProps}
         loading={isLoading}
-        error={error ? String(error) : null}
+        dataState={dataState}
+        loadingContent={<Skeleton className="h-full min-h-16 rounded-shape-sm" />}
         updatedAt={dataUpdatedAt}
         isFetching={isFetching}
         isStale={isStale}
         isError={isError}
-        onRefresh={() => refetch()}
+        onRefresh={handleRefresh}
       >
-        <WidgetChartSummary
-          compact
-          isEmpty={!hasData}
-          emptyMessage={t('widget.costForecast.noData', 'No forecast data')}
-          emptyIcon={<TrendingUp className="h-5 w-5" />}
-          stats={hasData ? [
-            {
-              label: t('widget.costForecast.nextMonth', 'Next Month'),
-              value: formatCurrency(nextCost, 0),
-            },
-            {
-              label: t('widget.costForecast.trend', 'Trend'),
-              value: trendUp ? '↑' : '↓',
-            },
-          ] : []}
-          chart={null}
+        <WidgetBigNumber
+          value={nextCost == null ? null : formatCurrency(nextCost)}
+          label={t('widget.costForecast.nextPeriod', 'Next {{count}} months', { count: forecastMonths.length || 6 })}
+          animated={false}
         />
+        {data == null && <EmptyState message={t('widget.costForecast.noData', 'No forecast data')}
+          action={{ label: t('common.refresh', 'Refresh'), onClick: handleRefresh }} />}
       </WidgetShell>
     );
   }
 
   // ── Standard (2×4): stat header + bar chart ──
-  const stats: ChartSummaryStat[] = hasData
-    ? [
-        {
-          label: t('widget.costForecast.nextMonth', 'Next Month'),
-          value: formatCurrency(nextCost, 0),
-        },
-        {
-          label: t('widget.costForecast.avgPerKwh', 'Avg $/kWh'),
-          value: lastHistorical
-            ? formatCurrency(lastHistorical.cost_per_kwh ?? 0, 2)
-            : '—',
-        },
-        {
-          label: t('widget.costForecast.trend', 'Trend'),
-          value: trendUp
-            ? `↑ ${formatCurrency(nextCost - lastCost, 0)}`
-            : `↓ ${formatCurrency(lastCost - nextCost, 0)}`,
-        },
-      ]
-    : [];
-
   const isWide = size.cols >= 3;
   const tick = isWide ? axisTick : axisTickSm;
+  const chartLabels = chartData.map((entry) => ({
+    ...entry,
+    month: formatMonthName(entry.month),
+  }));
 
   return (
     <WidgetShell
-      title={t('widget.costForecast.title', 'Cost Forecast')}
-      icon={
-        trendUp
-          ? <TrendingUp className="h-3.5 w-3.5 text-amber-400" />
-          : <TrendingDown className="h-3.5 w-3.5 text-emerald-400" />
-      }
+      {...shellProps}
       loading={isLoading}
-      error={error ? String(error) : null}
+      dataState={dataState}
+      loadingContent={<Skeleton className="h-full min-h-24 rounded-shape-sm" />}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => refetch()}
+      onRefresh={handleRefresh}
     >
-      <WidgetChartSummary
-        isEmpty={!hasData}
-        emptyMessage={t('widget.costForecast.noData', 'No forecast data')}
-        emptyIcon={<TrendingUp className="h-5 w-5" />}
-        stats={stats}
-        chart={
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={chartMargin} {...chartAnimation}>
-              {chartGrid}
-              <XAxis dataKey="month" tick={tick} tickLine={false} axisLine={false} />
-              <YAxis
-                tick={tick}
-                tickLine={false}
-                axisLine={false}
-                width={40}
-                tickFormatter={(v: number) => `${currencySymbol}${fmt(v, 0)}`}
-              />
-              <Tooltip
-                contentStyle={{
-                  background: 'rgba(0,0,0,0.85)',
-                  border: '1px solid rgba(255,255,255,0.1)',
-                  borderRadius: 8,
-                  fontSize: 12,
-                }}
-                formatter={(value: number) => [
-                  formatCurrency(value),
-                  t('widget.costForecast.costLabel', 'Cost'),
-                ]}
-                cursor={{ fill: 'rgba(255,255,255,0.04)' }}
-              />
-              <Bar
-                dataKey="cost"
-                radius={[4, 4, 0, 0]}
-                maxBarSize={32}
-                fill="#6366f1"
-                name={t('widget.costForecast.costLabel', 'Cost')}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        }
-      />
+      <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
+        <div className="shrink-0">
+          <WidgetBigNumber
+            value={nextCost == null ? null : formatCurrency(nextCost)}
+            subtitle={t('widget.costForecast.nextPeriod', 'Next {{count}} months', { count: forecastMonths.length || 6 })}
+            animated={false}
+          />
+        </div>
+        <div className="min-h-0 flex-1">
+          <EmbeddedChart
+            title={t('widget.costForecast.title', 'Cost forecast')}
+            ariaLabel={t(
+              'widget.costForecast.chartLabel',
+              'Monthly charging cost history and forecast',
+            )}
+            data={chartLabels}
+            dataColumns={[
+              { key: 'month', label: t('widget.costForecast.month', 'Month') },
+              {
+                key: 'cost',
+                label: t('widget.costForecast.costLabel', 'Cost'),
+                format: (value) => {
+                  const amount = knownNumber(value);
+                  return amount == null ? '—' : formatCurrency(amount);
+                },
+              },
+              {
+                key: 'period',
+                label: t('widget.costForecast.periodType', 'Period type'),
+                format: (value) => value === 'forecast'
+                  ? t('widget.costForecast.forecast', 'Forecast')
+                  : t('widget.costForecast.actual', 'Actual'),
+              },
+            ]}
+            className="h-full w-full"
+            empty={chartData.length === 0}
+            emptyMessage={t('widget.costForecast.noData', 'No forecast data')}
+          >
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartLabels} margin={{ ...chartMargin, left: 4 }} {...chartAnimation}>
+                {chartGrid}
+                <XAxis dataKey="month" tick={tick} tickLine={false} axisLine={false} />
+                <YAxis
+                  tick={tick}
+                  tickLine={false}
+                  axisLine={false}
+                  width={axisWidth}
+                  tickFormatter={(v: number) => `${currencySymbol}${fmt(v)}`}
+                />
+                <Tooltip
+                  content={<ChartTooltip />}
+                  formatter={(value: number) => [
+                    knownNumber(value) == null ? '—' : formatCurrency(value),
+                    t('widget.costForecast.costLabel', 'Cost'),
+                  ]}
+                  cursor={{ fill: palette.neutral, fillOpacity: 0.08 }}
+                />
+                <Legend payload={[
+                  { value: t('widget.costForecast.actual', 'Actual'), type: 'square', color: palette.primary },
+                  { value: t('widget.costForecast.forecast', 'Forecast'), type: 'square', color: palette.neutral },
+                ]} iconSize={8} />
+                <Bar
+                  dataKey="cost"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={32}
+                  fill={palette.primary}
+                  name={t('widget.costForecast.costLabel', 'Cost')}
+                >
+                  {chartLabels.map((entry, index) => (
+                    <Cell
+                      key={`${entry.period}-${entry.month}-${index}`}
+                      fill={entry.period === 'forecast' ? palette.neutral : palette.primary}
+                      stroke={entry.period === 'forecast' ? palette.primary : undefined}
+                      strokeDasharray={entry.period === 'forecast' ? '3 3' : undefined}
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </EmbeddedChart>
+        </div>
+      </div>
     </WidgetShell>
   );
 }

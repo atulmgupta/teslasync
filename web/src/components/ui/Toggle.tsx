@@ -5,6 +5,7 @@ export interface ToggleProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onCha
   label?: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
+  disabled?: boolean;
   size?: 'sm' | 'md';
   className?: string;
 }
@@ -37,58 +38,100 @@ const thumbTranslate = {
  *   `role="switch"` control.
  * - `aria-checked` reflects the current state; clicking the label text also
  *   toggles via the wrapper's onClick (delegating to the button).
+ * - Icon-only switches (no visible `label`) can be named by passing
+ *   `aria-label`/`aria-labelledby`; these — along with `aria-describedby`
+ *   and `title` — are forwarded to the button so they name/describe the
+ *   actual control rather than the neutral wrapper `<div>`.
  */
 export const Toggle = forwardRef<HTMLDivElement, ToggleProps>(
-  ({ label, checked, onChange, size = 'md', className, ...props }, ref) => {
+  (
+    {
+      label,
+      checked,
+      onChange,
+      disabled = false,
+      size = 'md',
+      className,
+      // Naming/description attributes belong on the interactive
+      // `role="switch"` button, not the neutral wrapper `<div>`.
+      // Pulling them out of `...props` means a caller that passes
+      // `aria-label` (icon-only switch with no visible `label`) actually
+      // names the control instead of a generic div a screen reader skips.
+      'aria-label': ariaLabel,
+      'aria-labelledby': ariaLabelledBy,
+      'aria-describedby': ariaDescribedBy,
+      title,
+      ...props
+    },
+    ref,
+  ) => {
     const labelId = useId();
+    // `role="switch"` REQUIRES a boolean `aria-checked`; a nullish `checked`
+    // (JS callers / loosely-typed props) would otherwise drop the attribute
+    // and leave the state unannounced. Normalise once and reuse everywhere.
+    const isChecked = checked ?? false;
     return (
       <div
         ref={ref}
-        className={cn('inline-flex items-center gap-2 cursor-pointer select-none', className)}
+        className={cn(
+          'inline-flex max-w-full items-center gap-2 select-none',
+          disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
+          className,
+        )}
         onClick={(e) => {
+          if (disabled) return;
           // Allow clicking the label text to toggle, but ignore clicks that
           // already targeted the button (which fires its own onClick).
           if ((e.target as HTMLElement).closest('button')) return;
-          onChange(!checked);
+          onChange(!isChecked);
         }}
         {...props}
       >
         <button
           type="button"
           role="switch"
-          aria-checked={checked}
-          aria-labelledby={label ? labelId : undefined}
-          onClick={() => onChange(!checked)}
+          aria-checked={isChecked}
+          // Visible `label` wins (points at the rendered span); otherwise
+          // fall back to a caller-supplied `aria-labelledby`/`aria-label`.
+          aria-label={ariaLabel}
+          aria-labelledby={label ? labelId : ariaLabelledBy}
+          aria-describedby={ariaDescribedBy}
+          title={title}
+          disabled={disabled}
+          onClick={() => onChange(!isChecked)}
           className={cn(
-            'relative inline-flex shrink-0 rounded-full transition-colors duration-normal',
-            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 focus-visible:ring-offset-1 focus-visible:ring-offset-transparent',
-            // Forced-colors mode flattens the
-            // track tint to a system colour, making on/off visually
-            // identical. Add a system-colour border on the track and
-            // (below) on the thumb so the off-state knob is visible
-            // and the switch boundary survives Windows High Contrast.
-            'forced-colors:border forced-colors:border-[ButtonBorder]',
-            trackSize[size],
-            checked
-              ? 'bg-cyan-500 dark:bg-cyan-600'
-              : 'bg-gray-300 dark:bg-gray-600',
+            'inline-flex h-11 min-w-11 shrink-0 items-center justify-center rounded-full md:h-6 md:min-w-0',
+            'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring)]',
+            size === 'sm' ? 'md:w-9' : 'md:w-11',
           )}
         >
           <span
             className={cn(
-              'pointer-events-none inline-block rounded-full bg-white shadow-sm transition-transform duration-normal',
-              // Outline the thumb so it remains
-              // distinguishable from the (now system-coloured) track.
+              'relative inline-flex shrink-0 items-center rounded-full px-0.5 ring-1 ring-inset ring-[var(--control-border)] transition-colors duration-fast ease-standard motion-reduce:transition-none',
+              // Preserve track boundaries when forced colors flatten the tint.
               'forced-colors:border forced-colors:border-[ButtonBorder]',
-              thumbSize[size],
-              'translate-y-[3px] translate-x-[3px]',
-              checked && thumbTranslate[size],
+              trackSize[size],
+              isChecked
+                ? 'bg-[var(--theme-primary)]'
+                : 'bg-[var(--control-track-off)]',
             )}
-            aria-hidden="true"
-          />
+          >
+            <span
+              className={cn(
+                'pointer-events-none inline-block rounded-full transition-transform duration-fast ease-standard motion-reduce:transition-none',
+                // The thumb takes the readable on-accent colour; the track keeps the exact accent.
+                isChecked ? 'bg-[var(--theme-on-primary)]' : 'bg-[var(--control-thumb)]',
+                'forced-colors:border forced-colors:border-[ButtonBorder]',
+                thumbSize[size],
+                'translate-x-0',
+                isChecked && thumbTranslate[size],
+              )}
+              aria-hidden="true"
+            />
+          </span>
         </button>
         {label && (
-          <span id={labelId} className="text-sm font-medium text-gray-700 dark:text-[var(--text-secondary)]">
+          <span id={labelId} className="min-w-0 break-words text-sm font-medium text-[var(--text-secondary)]">
             {label}
           </span>
         )}

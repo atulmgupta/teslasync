@@ -13,32 +13,50 @@ import {
   Line,
   XAxis,
   YAxis,
-  CartesianGrid,
+  chartGrid,
+  axisTick,
   Tooltip,
   ResponsiveContainer,
-  Legend,
   AREA_DEFAULTS,
 } from '@/components/charts';
-import { EmptyState } from '@/components/feedback';
+import { EmptyState, QueryError, Skeleton } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
 import { useHiddenSeries } from '@/hooks/useHiddenSeries';
 import { useDateFormat } from '@/hooks/useDateFormat';
-import type { MotorSnapshot } from '@/api/types';
+import { useMotorHistory, type MotorHistoryQuery } from '@/api/hooks/useVehicles';
+import { INTERVALS } from '@/lib/constants';
+import { MOTOR_HISTORY_LIMIT } from './useMotorStats';
+import { CHART_COLORS } from '@/lib/colors';
 
 interface MotorHistoryChartsProps {
-  motorHistory: MotorSnapshot[] | undefined;
+  vehicleId: number | null | undefined;
   toSpeedDisplay: (v: number) => number;
   speedUnit: string;
+  historyQuery?: MotorHistoryQuery;
 }
 
-export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsProps) {
+export default function MotorHistoryCharts({
+  vehicleId,
+  historyQuery,
+}: MotorHistoryChartsProps) {
   const { t } = useTranslation();
   const { formatTime } = useDateFormat();
+
+  // Same query key as useMotorStats, so the four history-derived panels
+  // share one request and one cache entry while each refreshes on its own.
+  const query = useMotorHistory(vehicleId ?? 0, {
+    limit: MOTOR_HISTORY_LIMIT,
+    refetchInterval: INTERVALS.FAST,
+    ...historyQuery,
+  });
+  const { data: motorHistory } = query;
 
   // URL-persisted hidden-series state for the
   // power-vs-regen trace; users often want to isolate one or the other
   // when looking at a regen-heavy descent or a sustained throttle pull.
   const powerHidden = useHiddenSeries('motor-power-history');
+  const torqueHidden = useHiddenSeries('motor-torque-history');
+  const rpmHidden = useHiddenSeries('motor-rpm-history');
 
   const powerChartData = useMemo(
     () =>
@@ -70,7 +88,27 @@ export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsP
     [motorHistory, formatTime],
   );
 
-  const noData = (
+  // A snapshot window can carry samples whose series are all null (e.g. a
+  // torque-only telemetry burst has no power/regen, a pre-Raven car reports
+  // no per-axle rpm). Plotting those would leave an axis-only blank panel, so
+  // gate each chart on "has at least one finite value" and fall back to the
+  // placeholder — never a mute frame.
+  const powerHasData = useMemo(
+    () => powerChartData.some((d) => Number.isFinite(d.power) || Number.isFinite(d.regen)),
+    [powerChartData],
+  );
+  const torqueHasData = useMemo(
+    () => torqueChartData.some((d) => Number.isFinite(d.front) || Number.isFinite(d.rear)),
+    [torqueChartData],
+  );
+  const rpmHasData = useMemo(
+    () => rpmChartData.some((d) => Number.isFinite(d.front) || Number.isFinite(d.rear)),
+    [rpmChartData],
+  );
+
+  const noData = query.isLoading ? <Skeleton className="h-48" /> : query.isError ? (
+    <QueryError error={query.error} onRetry={() => void query.refetch()} />
+  ) : (
     <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
       icon={<Activity className="h-5 w-5" />}
       message={t('dynamics.awaitingData', 'Awaiting motor telemetry data...')}
@@ -78,33 +116,36 @@ export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsP
   );
 
   return (
-    <>
+    <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2 xl:gap-5">
       {/* Motor Power Over Time */}
-      <FadeIn delay={0.2}>
+      <FadeIn delay={0.1} className="min-w-0 xl:col-span-2">
         {/* chart-a11y:no-table dense per-sample telemetry trace; CSV export available */}
         <ChartContainer
           title={t('dynamics.powerOverTime', 'Motor Power Over Time')}
           subtitle={t('dynamics.powerOverTimeDesc', 'Drive and regen power from motor telemetry')}
-          ariaLabel={t('dynamics.powerOverTime.aria', 'Motor power and regen over time area chart')}
+          ariaLabel={t('dynamics.powerOverTimeAria', 'Motor power and regen over time area chart')}
           height={280}
+          loading={query.isLoading}
+          error={query.isError ? query.error : null}
+          onRetry={() => void query.refetch()}
           chartKey="motor-power-history"
           exportable
           exportFilename="motor-power"
         >
-          {powerChartData.length > 0 ? (
+          {powerHasData ? (
             <ResponsiveContainer width="100%" height={280}>
               <AreaChart data={powerChartData}>
                 <defs>
-                  <ChartGradient id="powerAreaGrad" color="#06b6d4" />
-                  <ChartGradient id="regenAreaGrad" color="#22c55e" />
+                  <ChartGradient id="powerAreaGrad" color={CHART_COLORS[1]} />
+                  <ChartGradient id="regenAreaGrad" color={CHART_COLORS[2]} />
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
-                <XAxis dataKey="time" tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} />
-                <YAxis tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} unit=" kW" />
+                {chartGrid}
+                <XAxis dataKey="time" tick={axisTick} />
+                <YAxis tick={axisTick} unit=" kW" />
                 <Tooltip content={<ChartTooltip />} />
-                <ChartLegend state={powerHidden} wrapperStyle={{ color: 'rgba(255,255,255,0.6)' }} />
-                <Area {...AREA_DEFAULTS} dataKey="power" stroke="#06b6d4" fill="url(#powerAreaGrad)" name={t('dynamics.power', 'Power')} hide={powerHidden.isHidden('power')} />
-                <Area {...AREA_DEFAULTS} dataKey="regen" stroke="#22c55e" fill="url(#regenAreaGrad)" name={t('dynamics.regen', 'Regen')} hide={powerHidden.isHidden('regen')} />
+                <ChartLegend state={powerHidden} />
+                <Area {...AREA_DEFAULTS} dataKey="power" stroke={CHART_COLORS[1]} fill="url(#powerAreaGrad)" name={t('dynamics.power', 'Power')} hide={powerHidden.isHidden('power')} />
+                <Area {...AREA_DEFAULTS} dataKey="regen" stroke={CHART_COLORS[2]} fill="url(#regenAreaGrad)" name={t('dynamics.regen', 'Regen')} hide={powerHidden.isHidden('regen')} />
               </AreaChart>
             </ResponsiveContainer>
           ) : (
@@ -119,21 +160,25 @@ export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsP
         <ChartContainer
           title={t('dynamics.torqueHistory', 'Motor Torque History')}
           subtitle={t('dynamics.torqueHistoryDesc', 'Front and rear motor torque over time')}
-          ariaLabel={t('dynamics.torqueHistory.aria', 'Front and rear motor torque over time line chart')}
+          ariaLabel={t('dynamics.torqueHistoryAria', 'Front and rear motor torque over time line chart')}
           height={280}
+          loading={query.isLoading}
+          error={query.isError ? query.error : null}
+          onRetry={() => void query.refetch()}
           exportable
           exportFilename="torque-history"
+          chartKey="motor-torque-history"
         >
-          {torqueChartData.length > 0 ? (
+          {torqueHasData ? (
             <ResponsiveContainer width="100%" height={280}>
               <LineChart data={torqueChartData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
-                <XAxis dataKey="time" tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} />
-                <YAxis tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} unit=" Nm" />
+                {chartGrid}
+                <XAxis dataKey="time" tick={axisTick} />
+                <YAxis tick={axisTick} unit=" Nm" />
                 <Tooltip content={<ChartTooltip />} />
-                <Legend wrapperStyle={{ color: 'rgba(255,255,255,0.6)' }} />
-                <Line {...AREA_DEFAULTS} dataKey="front" stroke="#3b82f6" name={t('dynamics.torqueFront', 'Front Torque')} />
-                <Line {...AREA_DEFAULTS} dataKey="rear" stroke="#a855f7" name={t('dynamics.torqueRear', 'Rear Torque')} />
+                <ChartLegend state={torqueHidden} />
+                <Line {...AREA_DEFAULTS} dataKey="front" stroke={CHART_COLORS[0]} name={t('dynamics.torqueFront', 'Front Torque')} hide={torqueHidden.isHidden('front')} />
+                <Line {...AREA_DEFAULTS} dataKey="rear" stroke={CHART_COLORS[6]} name={t('dynamics.torqueRear', 'Rear Torque')} hide={torqueHidden.isHidden('rear')} />
               </LineChart>
             </ResponsiveContainer>
           ) : (
@@ -148,21 +193,25 @@ export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsP
         <ChartContainer
           title={t('dynamics.rpmHistory', 'Motor RPM History')}
           subtitle={t('dynamics.rpmHistoryDesc', 'Front and rear motor RPM over time')}
-          ariaLabel={t('dynamics.rpmHistory.aria', 'Front and rear motor RPM over time line chart')}
+          ariaLabel={t('dynamics.rpmHistoryAria', 'Front and rear motor RPM over time line chart')}
           height={280}
+          loading={query.isLoading}
+          error={query.isError ? query.error : null}
+          onRetry={() => void query.refetch()}
           exportable
           exportFilename="motor-rpm"
+          chartKey="motor-rpm-history"
         >
-          {rpmChartData.length > 0 ? (
+          {rpmHasData ? (
             <ResponsiveContainer width="100%" height={280}>
               <LineChart data={rpmChartData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
-                <XAxis dataKey="time" tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} />
-                <YAxis tick={{ fill: 'rgba(255,255,255,0.5)', fontSize: 11 }} unit=" RPM" />
+                {chartGrid}
+                <XAxis dataKey="time" tick={axisTick} />
+                <YAxis tick={axisTick} unit=" rpm" />
                 <Tooltip content={<ChartTooltip />} />
-                <Legend wrapperStyle={{ color: 'rgba(255,255,255,0.6)' }} />
-                <Line {...AREA_DEFAULTS} dataKey="front" stroke="#06b6d4" name={t('dynamics.rpmFront', 'Front RPM')} />
-                <Line {...AREA_DEFAULTS} dataKey="rear" stroke="#a855f7" name={t('dynamics.rpmRear', 'Rear RPM')} />
+                <ChartLegend state={rpmHidden} />
+                <Line {...AREA_DEFAULTS} dataKey="front" stroke={CHART_COLORS[1]} name={t('dynamics.rpmFront', 'Front RPM')} hide={rpmHidden.isHidden('front')} />
+                <Line {...AREA_DEFAULTS} dataKey="rear" stroke={CHART_COLORS[6]} name={t('dynamics.rpmRear', 'Rear RPM')} hide={rpmHidden.isHidden('rear')} />
               </LineChart>
             </ResponsiveContainer>
           ) : (
@@ -170,6 +219,6 @@ export default function MotorHistoryCharts({ motorHistory }: MotorHistoryChartsP
           )}
         </ChartContainer>
       </FadeIn>
-    </>
+    </div>
   );
 }

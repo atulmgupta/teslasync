@@ -1,49 +1,61 @@
 /**
- * ExplorePage — the Feature Hub. v2 iteration.
+ * ExplorePage — the Feature Hub. Modern-UI full-width redesign.
  *
- * A "front door" to every feature in the app. Built additively on top of
- * the existing sidebar IA — we re-use `navSections` verbatim, decorate
- * each entry with a 1-line description (see featureCatalog.ts), and
- * render the whole catalog as a categorized, filterable card grid.
+ * A full-bleed "front door" to every feature in the app. Built additively on
+ * top of the existing sidebar IA — we re-use `navSections` verbatim, decorate
+ * each entry with a 1-line description (see featureCatalog.ts), and render the
+ * whole catalog as a categorized, filterable, full-width bento of cards that
+ * reflows into more columns on wide monitors without compressing descriptions.
  *
- * v2 additions (this iteration):
- *   1. Recently-visited strip at the top — reuses the existing
- *      `recentPages` localStorage registry that the command palette
- *      already maintains. Zero new state, immediate value.
- *   2. Sticky search panel — stays visible as you scroll through the
- *      ~95 cards so you can refine without scrolling back to the top.
- *   3. Match counts on the section anchor chips ("Driving · 12").
- *   4. Highlighted search terms inside card titles + descriptions —
- *      <mark> tags wrapped via a safe non-HTML splitter.
- *   5. "Did you mean" suggestions in the empty state — uses the
- *      existing `closestRoutes` Levenshtein engine.
+ * Page anatomy (top → bottom):
+ *   1. KPI overview band — derived, at-a-glance counts (features / categories /
+ *      showing / vehicles). No new API; computed from the same catalog.
+ *   2. Search and category filters — same labeled input and rectangular
+ *      selected/unselected buttons as the rule-template gallery.
+ *   3. Results — per-section card bands, or a helpful empty state with
+ *      "did you mean" suggestions from the Levenshtein route engine.
  *
  * Design rules preserved:
- *   - URL-driven state (`?q=`) so a link reproduces the user's view.
- *   - No raw HTML elements where a shared component exists; the few
- *     <button>/<a> tags here all have focus rings + ARIA.
- *   - Visibility gates (`minVehicles`, `requiresAuth`) honored so the
- *     hub never surfaces something the sidebar would hide.
+ *   - URL-driven state (`?q=&section=`) so a link reproduces the user's view.
+ *   - Shared components + design tokens only (Button / Input / GlassPanel /
+ *     OperationalBrief / typography). The few `<a>` tags are internal navigation and
+ *     keep focus rings + ARIA.
+ *   - Visibility gates (`minVehicles`, `requiresAuth`) honored so the hub never
+ *     surfaces something the sidebar would hide.
+ *   - Every result region owns its own empty state; nothing is gated behind a
+ *     single `{data && …}`.
  */
-import { useMemo, useRef, useEffect, useState } from 'react';
+import { useMemo, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel, Input } from '@/components/ui';
-import { VisuallyHidden } from '@/components/a11y';
+import { PageLayout } from '@/components/layout';
+import { PillFilterBar } from '@/components/forms';
+import {
+  GlassPanel,
+  Input,
+  Badge,
+  Button,
+  BUTTON_BASE,
+  SectionTitle,
+  Text,
+  Caption,
+} from '@/components/ui';
+import { OperationalBrief } from '@/components/data-display';
+import type { StatMetric } from '@/components/data-display/stat-reference/types';
+import { DataStateNotice, StaleRefreshWarning } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
 import { Icons } from '@/lib/icons';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { useIsForwardAuth } from '@/api/hooks/useAuthMode';
+import { useAuthMode } from '@/api/hooks/useAuthMode';
 import { cn } from '@/lib/cn';
-import {
-  getRecentPages,
-  subscribeRecentPages,
-  type RecentEntry,
-} from '@/lib/recentPages';
 import { closestRoutes } from '@/lib/closestRoute';
 import { ROUTE_REGISTRY } from '@/lib/routeRegistry';
+import { isInsideModalSurface, isTextEntryElement } from '@/lib/routeFocus';
 
 import {
   buildFeatureCatalog,
@@ -52,10 +64,13 @@ import {
   type FeatureCatalogEntry,
 } from '../featureCatalog';
 
-const RECENT_LIMIT = 6;
+/** Full-width card-grid reflow with a readable minimum card width. */
+const CARD_GRID =
+  'grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-3 2xl:grid-cols-4 3xl:grid-cols-5';
 
 export default function ExplorePage() {
   const { t } = useTranslation();
+  const { formatDateTime } = useDateFormat();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -64,11 +79,20 @@ export default function ExplorePage() {
 
   // Gating — same predicates the sidebar uses, so this page surfaces
   // exactly what the user would see in the legacy nav.
-  const { data: vehicles } = useVehicles();
-  const isForwardAuth = useIsForwardAuth();
+  const vehiclesQuery = useVehicles();
+  const { data: vehicles } = vehiclesQuery;
+  const fleetState = useDataState(vehiclesQuery);
+  const authQuery = useAuthMode();
+  const authState = useDataState(authQuery);
+  const isForwardAuth = authState.data?.mode === 'forward_auth';
+  const authFeaturesLabel = buildFeatureCatalog()
+    .filter(entry => entry.requiresAuth)
+    .map(entry => t(entry.labelKey, entry.label))
+    .join(', ');
   const vehicleCount = vehicles?.length ?? 0;
 
   const query = searchParams.get('q') ?? '';
+  const selectedSection = searchParams.get('section') ?? 'all';
 
   // ── Catalog ─────────────────────────────────────────────────────────
   const visibleCatalog = useMemo(() => {
@@ -81,10 +105,23 @@ export default function ExplorePage() {
   }, [vehicleCount, isForwardAuth]);
 
   const filtered = useMemo(
-    () => filterFeatureCatalog(visibleCatalog, query),
-    [visibleCatalog, query],
+    () => filterFeatureCatalog(visibleCatalog, query, (key, fallback) => t(key, fallback)),
+    [visibleCatalog, query, t],
   );
-  const grouped = useMemo(() => groupFeatureCatalog(filtered), [filtered]);
+  const allGroups = useMemo(() => groupFeatureCatalog(filtered), [filtered]);
+  const grouped = useMemo(
+    () => selectedSection === 'all'
+      ? allGroups
+      : allGroups.filter((group) => slugify(group.section) === selectedSection),
+    [allGroups, selectedSection],
+  );
+
+  // Stable count of distinct categories across the whole visible catalog —
+  // drives the KPI band and stays constant while the user filters.
+  const categoriesCount = useMemo(
+    () => new Set(visibleCatalog.map((e) => e.section)).size,
+    [visibleCatalog],
+  );
 
   const updateQuery = (next: string) => {
     const params = new URLSearchParams(searchParams);
@@ -92,53 +129,99 @@ export default function ExplorePage() {
     else params.delete('q');
     setSearchParams(params, { replace: true });
   };
-
-  // ── Recently visited ────────────────────────────────────────────────
-  // Subscribed via useState + useEffect (not useSyncExternalStore) because
-  // `getRecentPages()` returns a freshly-allocated array each call, which
-  // breaks USE's Object.is snapshot equality and triggers an infinite
-  // re-render loop ("Maximum update depth exceeded"). Storing the array
-  // in component state keeps the reference stable until the store fires.
-  const [recent, setRecent] = useState<RecentEntry[]>(() => getRecentPages(RECENT_LIMIT));
-  useEffect(() => {
-    const unsubscribe = subscribeRecentPages(() => {
-      setRecent(getRecentPages(RECENT_LIMIT));
-    });
-    return unsubscribe;
-  }, []);
-  const visibleByTo = useMemo(() => {
-    const map = new Map<string, FeatureCatalogEntry>();
-    for (const e of visibleCatalog) map.set(e.to, e);
-    return map;
-  }, [visibleCatalog]);
-  const recentResolved = useMemo(
-    () =>
-      recent
-        .map((r) => visibleByTo.get(r.path))
-        .filter((x): x is FeatureCatalogEntry => Boolean(x))
-        .slice(0, RECENT_LIMIT),
-    [recent, visibleByTo],
-  );
+  const updateSection = (next: string) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'all') params.delete('section');
+    else params.set('section', next);
+    setSearchParams(params, { replace: true });
+  };
 
   // ── "/" focuses the search box (Tesla-app muscle memory). ⌘K continues
   // to open the command palette — global handler upstream owns that.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const inEditable =
-        tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable;
-      if (!inEditable && e.key === '/') {
-        e.preventDefault();
-        inputRef.current?.focus();
-      }
+      if (
+        e.key !== '/' || e.defaultPrevented || e.ctrlKey || e.metaKey ||
+        e.altKey || e.shiftKey || e.isComposing
+      ) return;
+
+      const target = e.target instanceof Element ? e.target : null;
+      const active = document.activeElement;
+      const ownsEntryOrOverlay = (element: Element | null) => {
+        const editable = element?.closest('[contenteditable]');
+        return isTextEntryElement(element) ||
+          Boolean(editable && editable.getAttribute('contenteditable') !== 'false') ||
+          Boolean(element?.closest('input, textarea, select, [role="textbox"], [role="combobox"], [role="searchbox"], [role="spinbutton"], [role="menu"], [role="listbox"]')) ||
+          isInsideModalSurface(element);
+      };
+      if (ownsEntryOrOverlay(target) || ownsEntryOrOverlay(active)) return;
+
+      e.preventDefault();
+      inputRef.current?.focus();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
   const totalFeatures = visibleCatalog.length;
-  const matchCount = filtered.length;
+  const matchCount = grouped.reduce((count, group) => count + group.entries.length, 0);
+  const sourceStatus = fleetState.fatalError
+    ? 'unavailable'
+    : fleetState.isRefreshBlocked
+      ? 'offline'
+      : fleetState.refreshError
+        ? 'retained'
+        : !fleetState.hasData
+          ? 'pending'
+          : fleetState.isRefreshing
+            ? 'refreshing'
+            : 'ready';
+  const statusLabels = {
+    unavailable: t('explore.brief.status.unavailable', 'Fleet unavailable'),
+    offline: t('dataSources.status.paused', 'Refresh paused'),
+    retained: t('explore.brief.status.retained', 'Retained fleet'),
+    pending: t('explore.brief.status.pending', 'Fleet pending'),
+    refreshing: t('explore.brief.status.refreshing', 'Fleet refreshing'),
+    ready: t('explore.brief.status.ready', 'Catalog ready'),
+  };
+  const filterCaption = query
+    ? t('explore.kpi.filtered', 'matching filter')
+    : selectedSection !== 'all'
+      ? t('explore.brief.selectedCategory', 'selected category')
+      : t('explore.kpi.all', 'all features');
+  const scopeLabel = t('explore.brief.scope', 'Visible catalog and returned fleet list · no date window');
+  const freshnessLabel = fleetState.updatedAt == null
+    ? t('explore.brief.freshnessUnknown', 'Fleet load time not supplied')
+    : t('explore.brief.freshness', 'Fleet last loaded: {{time}}', { time: formatDateTime(new Date(fleetState.updatedAt)) });
+  const metrics: readonly StatMetric[] = [
+    {
+      metricId: 'count', occurrenceId: 'features', rawValue: totalFeatures,
+      label: t('explore.kpi.features', 'Features'),
+      description: t('explore.brief.featuresDetail', 'Visible catalog entries after vehicle and authentication gates; unaffected by search or category filters.'),
+    },
+    {
+      metricId: 'count', occurrenceId: 'categories', rawValue: categoriesCount,
+      label: t('explore.kpi.categories', 'Categories'),
+      description: t('explore.brief.categoriesDetail', 'Distinct categories in the visible catalog before search and category filters.'),
+    },
+    {
+      metricId: 'count', occurrenceId: 'showing', rawValue: matchCount,
+      label: t('explore.kpi.showing', 'Showing'),
+      description: filterCaption,
+      context: t('explore.brief.filterContext', 'Search: {{query}} · Category: {{category}}', {
+        query: query || t('explore.brief.noSearch', 'No search filter'),
+        category: selectedSection === 'all' ? t('explore.all', 'All') : selectedSection,
+      }),
+    },
+    {
+      metricId: 'count', occurrenceId: 'vehicles', rawValue: vehicles?.length,
+      label: t('explore.kpi.vehicles', 'Vehicles'),
+      description: t('explore.brief.vehiclesDetail', 'Vehicles in the returned fleet list, not the workspace vehicle selection or a historical total.'),
+      missingReason: t('explore.brief.vehiclesMissing', 'No fleet list is available; vehicle-gated destinations remain hidden.'),
+      context: <><div>{statusLabels[sourceStatus]}</div><div>{scopeLabel}</div><div>{freshnessLabel}</div></>,
+    },
+  ];
+  const operationalMetrics = useOperationalMetrics(metrics);
 
   const subtitle = query
     ? t('explore.subtitle.filtered', '{{matches}} of {{total}} features match "{{query}}"', {
@@ -146,196 +229,202 @@ export default function ExplorePage() {
         total: totalFeatures,
         query,
       })
+    : selectedSection !== 'all'
+      ? t('explore.subtitle.category', '{{matches}} features in the selected category', {
+          matches: matchCount,
+        })
     : t('explore.subtitle.all', 'Every feature in TeslaSync — {{total}} in total.', {
         total: totalFeatures,
       });
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('explore.title', 'Explore features')}
-      subtitle={subtitle}
+      metadataActions={<Text variant="caption">{subtitle}</Text>}
     >
       <div className="space-y-6">
-        {/* Recently visited — only when not filtering. Filtering implies
-            the user wants to narrow the full catalog; recents would be
-            noise in that mode. */}
-        {!query && recentResolved.length > 0 && (
-          <RecentStrip
-            entries={recentResolved}
-            onNavigate={(to) => navigate(to)}
+        {/* Catalog counts remain usable independently of the fleet source. */}
+        <FadeIn>
+          <OperationalBrief
+            compact
+            testId="explore-operational-brief"
+            eyebrow={t('explore.brief.eyebrow', 'Feature discovery')}
+            title={t('explore.overview', 'Feature overview')}
+            description={t('explore.brief.description', 'Catalog counts follow visibility gates; showing follows your search and category. Fleet availability is independent of catalog navigation.')}
+            statusLabel={statusLabels[sourceStatus]}
+            statusTone={sourceStatus === 'ready' ? 'neutral' : 'warning'}
+            metrics={operationalMetrics}
+            scope={<Caption>{scopeLabel}</Caption>}
+            freshness={<Caption>{freshnessLabel}</Caption>}
+            provenance={t('explore.brief.provenance', 'Local navigation catalog, authentication mode, and the vehicles query snapshot. Catalog counts are derived, not vehicle telemetry.')}
+            attention={sourceStatus === 'unavailable' || sourceStatus === 'pending' || sourceStatus === 'offline'
+              ? [{
+                key: 'fleet-source',
+                title: statusLabels[sourceStatus],
+                description: vehicles == null
+                  ? t('explore.brief.vehiclesMissing', 'No fleet list is available; vehicle-gated destinations remain hidden.')
+                  : t('explore.brief.offlineRetained', 'Fleet refresh is paused; retained vehicles still determine destination eligibility.'),
+                tone: 'warning',
+              }]
+              : []}
           />
-        )}
-
-        {/* Sticky search panel. `top-0` works because Layout's main scroll
-            container is the page itself. `z-30` keeps us under modals
-            (z-90+) and the command palette (z-100) but over normal page
-            content. */}
-        <div
-          className={cn(
-            'sticky top-0 z-30 -mx-4 px-4 pt-2 pb-3 md:-mx-6 md:px-6',
-            'bg-[var(--bg)]/85 backdrop-blur supports-[backdrop-filter]:bg-[var(--bg)]/70',
+          <StaleRefreshWarning state={fleetState} label={t('explore.kpi.vehicles', 'Vehicles')} />
+          {!fleetState.hasData && fleetState.retry != null && (fleetState.fatalError || fleetState.isRefreshBlocked) && (
+            <Button
+              variant="secondary"
+              onClick={fleetState.retry}
+              disabled={vehiclesQuery.isFetching}
+              aria-label={`${t('error.retry', 'Retry')} · ${t('explore.kpi.vehicles', 'Vehicles')}`}
+            >
+              {t('error.retry', 'Retry')} · {t('explore.kpi.vehicles', 'Vehicles')}
+            </Button>
           )}
+          <div data-testid="explore-auth-source" className="mt-4 space-y-2">
+            {(!authState.hasData || !isForwardAuth) && (
+              <DataStateNotice
+                state={authState.fatalError ? 'unavailable' : !authState.hasData ? 'partial' : 'unsupported'}
+                title={t('requiresAuth.title', '{{feature}} requires authentication mode', {
+                  feature: authFeaturesLabel,
+                })}
+              >
+                {!authState.hasData && (
+                  <Text as="p" variant="bodySm" color="secondary" role="status">
+                    {authState.fatalError
+                      ? t('dataSources.status.failed', 'Failed')
+                      : authState.isRefreshBlocked
+                        ? t('dataSources.status.paused', 'Refresh paused')
+                        : authQuery.isFetching
+                          ? t('dataSources.status.loading', 'Loading')
+                          : t('dataSources.status.pending', 'Pending')}
+                    {' · '}{t('dataSources.unavailableMessage', 'No requested source has returned usable data yet.')}
+                  </Text>
+                )}
+                <Text as="p" variant="bodySm" color="secondary">
+                  {t('requiresAuth.body', '{{feature}} is only available when TeslaSync is configured behind an authentication provider (Authentik, Authelia, oauth2-proxy, Keycloak, or similar). Set FORWARD_AUTH_HEADER on the API service to enable it.', {
+                    feature: authFeaturesLabel,
+                  })}
+                </Text>
+                {!authState.hasData && authState.retry != null && (authState.fatalError || authState.isRefreshBlocked) && (
+                  <Button variant="secondary" onClick={authState.retry} disabled={authQuery.isFetching}>
+                    {t('error.retry', 'Retry')}
+                  </Button>
+                )}
+              </DataStateNotice>
+            )}
+            <StaleRefreshWarning
+              state={authState}
+              label={authFeaturesLabel}
+            />
+          </div>
+        </FadeIn>
+
+        {/* Match the rule-template gallery: labeled search, outlined category
+            buttons, and a visible count of results. */}
+        <div
           data-testid="explore-search-panel"
         >
-          <GlassPanel className="p-4 md:p-5">
-            <VisuallyHidden as="label" htmlFor="explore-search">
-              {t('explore.searchLabel', 'Filter features')}
-            </VisuallyHidden>
-            <div className="relative">
-              <Icons.search
-                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]"
-                aria-hidden="true"
-              />
-              <Input
-                id="explore-search"
-                ref={inputRef}
-                type="search"
-                autoComplete="off"
-                value={query}
-                onChange={(e) => updateQuery(e.target.value)}
-                placeholder={t(
-                  'explore.searchPlaceholder',
-                  'Filter features by name, section, or description (press / to focus)',
-                )}
-                aria-label={t('explore.searchLabel', 'Filter features')}
-                className="pl-9"
-                data-testid="explore-search"
-              />
-            </div>
-            {grouped.length > 0 && (
-              <SectionAnchorStrip
-                groups={grouped.map((g) => ({
+          <GlassPanel className="p-4 sm:p-5">
+            <Input
+              id="explore-search"
+              label={t('explore.searchLabel', 'Filter features')}
+              ref={inputRef}
+              type="search"
+              autoComplete="off"
+              value={query}
+              onChange={(e) => updateQuery(e.target.value)}
+              placeholder={t(
+                'explore.searchPlaceholder',
+                'Filter features by name, section, or description (press / to focus)',
+              )}
+              aria-label={t('explore.searchLabel', 'Filter features')}
+              icon={<Icons.search className="h-4 w-4" aria-hidden="true" />}
+              data-testid="explore-search"
+            />
+            {allGroups.length > 0 && (
+              <SectionFilter
+                groups={allGroups.map((g) => ({
                   section: g.section,
+                  sectionKey: g.sectionKey,
                   count: g.entries.length,
                 }))}
+                total={filtered.length}
+                selected={selectedSection}
+                onSelect={updateSection}
               />
             )}
+            <Caption role="status" className="mt-4 block">
+              {t('explore.showing', '{{count}} of {{total}} features', {
+                count: matchCount,
+                total: totalFeatures,
+              })}
+            </Caption>
           </GlassPanel>
         </div>
 
-        {grouped.length === 0 ? (
-          <EmptyResult
-            query={query}
-            catalog={visibleCatalog}
-            onPickSuggestion={(to) => {
-              updateQuery('');
-              navigate(to);
-            }}
-            onClear={() => updateQuery('')}
-          />
-        ) : (
-          <div className="space-y-10">
-            {grouped.map(({ section, entries }) => (
-              <SectionBand
-                key={section}
-                section={section}
-                entries={entries}
-                query={query}
-                onNavigate={(to) => navigate(to)}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-    </PageContainer>
-  );
-}
-
-// ─── Recently visited ────────────────────────────────────────────────
-
-function RecentStrip({
-  entries,
-  onNavigate,
-}: {
-  entries: FeatureCatalogEntry[];
-  onNavigate: (to: string) => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <section
-      aria-labelledby="explore-recent-heading"
-      data-testid="explore-recent-strip"
-    >
-      <div className="mb-2 flex items-baseline justify-between">
-        <h2
-          id="explore-recent-heading"
-          className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
-        >
-          {t('explore.recent.heading', 'Recently visited')}
-        </h2>
-        <span className="text-xs text-[var(--text-muted)]">{entries.length}</span>
-      </div>
-      <ul className="flex flex-wrap gap-2">
-        {entries.map((entry) => {
-          const Icon = entry.icon;
-          return (
-            <li key={entry.to}>
-              <a
-                href={entry.to}
-                data-testid={`explore-recent-${entry.to}`}
-                onClick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-                  e.preventDefault();
-                  onNavigate(entry.to);
-                }}
-                className={cn(
-                  'inline-flex items-center gap-2 rounded-full px-3 py-1.5',
-                  'border border-[var(--glass-border)] bg-[var(--surface-1)]',
-                  'text-xs text-[var(--text-primary)]',
-                  'hover:bg-[var(--surface-2)]',
-                  'outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]',
-                  'transition-colors',
-                )}
-              >
-                <Icon className={cn('h-3.5 w-3.5', entry.color)} aria-hidden="true" />
-                <span>{entry.label}</span>
-              </a>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
-  );
-}
-
-// ─── Anchor strip ────────────────────────────────────────────────────
-
-function SectionAnchorStrip({
-  groups,
-}: {
-  groups: { section: string; count: number }[];
-}) {
-  const { t } = useTranslation();
-  return (
-    <div
-      className="mt-3 flex flex-wrap gap-2"
-      role="navigation"
-      aria-label={t('explore.sectionsAriaLabel', 'Jump to section')}
-      data-testid="explore-anchor-strip"
-    >
-      {groups.map(({ section, count }) => (
-        <a
-          key={section}
-          href={`#explore-section-${slugify(section)}`}
-          className={cn(
-            'inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs',
-            'bg-white/[0.04] text-[var(--text-secondary)]',
-            'hover:bg-white/[0.08] hover:text-[var(--text-primary)]',
-            'border border-[var(--glass-border)]',
-            'outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]',
-            'transition-colors',
+        {/* 4 — Results: full-width bento of section bands, or a self-contained
+            empty state. The results region owns its own empty handling. */}
+        <FadeIn delay={0.1}>
+          {grouped.length === 0 ? (
+            <EmptyResult
+              query={query}
+              selectedSection={selectedSection}
+              catalog={visibleCatalog}
+              onPickSuggestion={(to) => {
+                setSearchParams({}, { replace: true });
+                navigate(to);
+              }}
+              onClear={() => setSearchParams({}, { replace: true })}
+            />
+          ) : (
+            <div className="space-y-8">
+              {grouped.map(({ section, sectionKey, entries }) => (
+                <SectionBand
+                  key={section}
+                  section={section}
+                  sectionKey={sectionKey}
+                  entries={entries}
+                  query={query}
+                  onNavigate={(to) => navigate(to)}
+                />
+              ))}
+            </div>
           )}
-        >
-          <span>{section}</span>
-          <span
-            className="text-[10px] text-[var(--text-muted)] tabular-nums"
-            aria-label={t('explore.anchorCountAria', '{{count}} features', { count })}
-          >
-            {count}
-          </span>
-        </a>
-      ))}
-    </div>
+        </FadeIn>
+      </div>
+    </PageLayout>
+  );
+}
+
+// ─── Category filter ────────────────────────────────────────────────
+
+function SectionFilter({
+  groups,
+  total,
+  selected,
+  onSelect,
+}: {
+  groups: { section: string; sectionKey: string; count: number }[];
+  total: number;
+  selected: string;
+  onSelect: (section: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <PillFilterBar
+      semanticMode="filters"
+      scrollable={false}
+      className="mt-4 flex-wrap gap-2"
+      ariaLabel={t('explore.sectionsAriaLabel', 'Filter features by category')}
+      testId="explore-anchor-strip"
+      activeKey={selected}
+      onChange={onSelect}
+      items={[
+        { key: 'all', label: t('explore.all', 'All'), count: total },
+        ...groups.map(({ section, sectionKey, count }) => ({
+          key: slugify(section), label: t(sectionKey, section), count,
+        })),
+      ]}
+    />
   );
 }
 
@@ -343,36 +432,33 @@ function SectionAnchorStrip({
 
 function SectionBand({
   section,
+  sectionKey,
   entries,
   query,
   onNavigate,
 }: {
   section: string;
+  sectionKey: string;
   entries: FeatureCatalogEntry[];
   query: string;
   onNavigate: (to: string) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <section
       id={`explore-section-${slugify(section)}`}
       aria-labelledby={`explore-section-heading-${slugify(section)}`}
       className="scroll-mt-24"
     >
-      <div className="mb-3 flex items-baseline justify-between">
-        <h2
-          id={`explore-section-heading-${slugify(section)}`}
-          className="text-sm font-semibold uppercase tracking-wider text-[var(--text-secondary)]"
-        >
-          {section}
-        </h2>
-        <span className="text-xs text-[var(--text-muted)] tabular-nums">
+      <div className="mb-3 flex items-baseline justify-between gap-3">
+        <SectionTitle id={`explore-section-heading-${slugify(section)}`} className="min-w-0 break-words">
+          {t(sectionKey, section)}
+        </SectionTitle>
+        <Badge variant="neutral" size="sm" className="shrink-0 tabular-nums">
           {entries.length}
-        </span>
+        </Badge>
       </div>
-      <ul
-        className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
-        data-testid={`explore-section-${slugify(section)}`}
-      >
+      <ul className={CARD_GRID} data-testid={`explore-section-${slugify(section)}`}>
         {entries.map((entry) => (
           <FeatureCard
             key={entry.to}
@@ -397,6 +483,7 @@ function FeatureCard({
   query: string;
   onNavigate: (to: string) => void;
 }) {
+  const { t } = useTranslation();
   const Icon = entry.icon;
   return (
     <li>
@@ -409,30 +496,36 @@ function FeatureCard({
           onNavigate(entry.to);
         }}
         className={cn(
-          'group block h-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-1)] p-4',
-          'hover:border-[var(--glass-border-strong,rgba(255,255,255,0.18))] hover:bg-[var(--surface-2)]',
-          'outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]',
-          'transition-colors',
+          BUTTON_BASE,
+          'group block h-full rounded-shape-lg border border-[var(--border-default)] bg-[var(--surface-1)] p-4',
+          'hover:border-[var(--control-border-hover)] hover:bg-[var(--surface-2)]',
+          'forced-colors:border-[ButtonBorder]',
         )}
       >
         <div className="flex items-start gap-3">
           <div
             className={cn(
-              'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg',
-              'bg-white/[0.04] border border-[var(--glass-border)]',
-              entry.color,
+              'flex h-9 w-9 shrink-0 items-center justify-center rounded-shape-md',
+              'border border-[var(--border-default)] bg-[var(--surface-2)]',
+              // Neutral icon tone: per-page rainbow colors carried no
+              // information, so color is reserved for status instead.
+              'text-[var(--text-secondary)]',
             )}
             aria-hidden="true"
           >
             <Icon className="h-4 w-4" />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium text-[var(--text-primary)]">
-              <Highlight text={entry.label} query={query} />
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)] line-clamp-2">
+            <Text as="div" size="sm" weight="medium" color="primary" className="break-words">
+              <Highlight text={t(entry.labelKey, entry.label)} query={query} />
+            </Text>
+            <Text
+              as="p"
+              variant="bodySm"
+              className="mt-1 break-words leading-relaxed"
+            >
               <Highlight text={entry.description} query={query} />
-            </p>
+            </Text>
           </div>
         </div>
       </a>
@@ -458,7 +551,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
         .trim()
         .toLowerCase()
         .split(/\s+/)
-        .filter((t) => t.length > 0),
+        .filter((tok) => tok.length > 0),
     [query],
   );
 
@@ -483,7 +576,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
         return (
           <mark
             key={i}
-            className="rounded bg-[var(--theme-primary)]/25 px-0.5 text-[var(--text-primary)]"
+            className="rounded-shape-xs bg-[var(--control-bg)] px-0.5 font-medium text-[var(--text-primary)] underline decoration-[var(--text-secondary)] underline-offset-2 forced-colors:bg-[Highlight] forced-colors:text-[HighlightText]"
           >
             {part}
           </mark>
@@ -501,16 +594,22 @@ function escapeRegExp(s: string): string {
 
 function EmptyResult({
   query,
+  selectedSection,
   catalog,
   onPickSuggestion,
   onClear,
 }: {
   query: string;
+  selectedSection: string;
   catalog: FeatureCatalogEntry[];
   onPickSuggestion: (to: string) => void;
   onClear: () => void;
 }) {
   const { t } = useTranslation();
+  const selectedCategory = catalog.find(entry => slugify(entry.section) === selectedSection);
+  const categoryLabel = selectedCategory
+    ? t(selectedCategory.sectionKey, selectedCategory.section)
+    : selectedSection;
   // Suggest the closest known routes — combines (a) full route registry
   // (so we pick up hidden pages too) and (b) catalog labels (so we match
   // the user's mental model). De-dupe by path; honor the catalog's
@@ -524,7 +623,7 @@ function EmptyResult({
         path: c.to,
         name: c.label.replace(/\s+/g, ''),
         label: c.label,
-        i18nKey: '',
+        i18nKey: c.labelKey,
       })),
       5,
     );
@@ -541,59 +640,65 @@ function EmptyResult({
   }, [query, catalog, visiblePaths]);
 
   return (
-    <GlassPanel className="p-8 text-center" data-testid="explore-empty">
-      <Icons.search className="mx-auto h-6 w-6 text-[var(--text-muted)]" />
-      <h3 className="mt-3 text-base font-medium text-[var(--text-primary)]">
-        {t('explore.empty.title', 'No features match "{{query}}"', { query })}
-      </h3>
-      <p className="mt-1 text-sm text-[var(--text-secondary)]">
+    <GlassPanel className="p-6 text-center sm:p-8" data-testid="explore-empty">
+      <Icons.search className="mx-auto h-6 w-6 text-[var(--text-muted)]" aria-hidden="true" />
+      <SectionTitle className="mt-3">
+        {selectedSection === 'all'
+          ? t('explore.empty.title', 'No features match "{{query}}"', { query })
+          : t('explore.subtitle.category', '{{matches}} features in the selected category', { matches: 0 })}
+      </SectionTitle>
+      {selectedSection !== 'all' && (
+        <Caption as="p" className="mt-2 break-words">
+          {t('explore.brief.filterContext', 'Search: {{query}} · Category: {{category}}', {
+            query: query || t('explore.brief.noSearch', 'No search filter'),
+            category: categoryLabel,
+          })}
+        </Caption>
+      )}
+      <Text as="p" variant="bodySm" className="mx-auto mt-1 max-w-md">
         {t(
           'explore.empty.body',
           'Try a different word, or open the command palette (⌘K) to search across pages, settings, and actions.',
         )}
-      </p>
+      </Text>
 
       {suggestions.length > 0 && (
         <div className="mt-5 text-left" data-testid="explore-empty-suggestions">
-          <p className="mb-2 text-center text-xs uppercase tracking-wider text-[var(--text-muted)]">
+          <Text as="p" variant="label" className="mb-2 text-center">
             {t('explore.empty.didYouMean', 'Did you mean')}
-          </p>
+          </Text>
           <ul className="mx-auto flex max-w-md flex-col gap-1">
             {suggestions.map((s) => (
               <li key={s.path}>
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  wrapLabel
                   onClick={() => onPickSuggestion(s.path)}
-                  className={cn(
-                    'flex w-full items-center justify-between rounded-md px-3 py-2 text-sm',
-                    'bg-white/[0.04] text-[var(--text-primary)]',
-                    'hover:bg-white/[0.08]',
-                    'outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]',
-                    'transition-colors',
-                  )}
+                  className="w-full justify-between border border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
                 >
-                  <span>{s.label}</span>
-                  <span className="text-xs text-[var(--text-muted)]">{s.path}</span>
-                </button>
+                  <span className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-start">
+                    <span className="min-w-0 break-words">{t(s.i18nKey, s.label)}</span>
+                    {/* Word separator for the accessible name; a whitespace-only
+                        anonymous flex item is not rendered, so layout is unchanged. */}
+                    {' '}
+                    <Caption className="break-all">{s.path}</Caption>
+                  </span>
+                </Button>
               </li>
             ))}
           </ul>
         </div>
       )}
 
-      <button
-        type="button"
+      <Button
+        variant="secondary"
+        size="sm"
+        wrapLabel
         onClick={onClear}
-        className={cn(
-          'mt-5 inline-flex items-center gap-2 rounded-md px-3 py-1.5',
-          'bg-white/[0.06] text-sm text-[var(--text-primary)]',
-          'hover:bg-white/[0.10]',
-          'outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]',
-          'transition-colors',
-        )}
+        className="mt-5"
       >
         {t('explore.empty.clear', 'Clear filter')}
-      </button>
+      </Button>
     </GlassPanel>
   );
 }

@@ -13,7 +13,7 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
 - Status: **OK**
 - Instrumented files matched: 5 (threshold ≥ 4)
 - Matched files:
-  - `internal/api/middleware.go`
+  - `internal/api/middleware/observability.go`
   - `internal/database/database.go`
   - `internal/platform/httputil/client.go`
   - `internal/platform/httputil/timeout.go`
@@ -25,7 +25,7 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
 - Instrumented files matched: 7 (threshold ≥ 4)
 - Matched files:
   - `internal/adapter/tesla/client.go`
-  - `internal/api/middleware.go`
+  - `internal/api/middleware/observability.go`
   - `internal/platform/httputil/client.go`
   - `internal/tesla/client.go`
   - `internal/tesla/client_auth.go`
@@ -73,7 +73,7 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
 - Status: **OK**
 - Instrumented files matched: 1 (threshold ≥ 1)
 - Matched files:
-  - `internal/api/sse_handler.go`
+  - `internal/api/sse/handler.go`
 
 ## cmd/resubscribe per-vehicle Tesla MQTT push — `resubscribe_push`
 
@@ -89,11 +89,12 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
 - Matched files:
   - `internal/tracing/fsmtracer.go`
 
-## Per-iteration spans for in-API background tickers — `in_api_workers`
+## Spans for in-API background workers — `in_api_workers`
 
 - Status: **OK**
-- Instrumented files matched: 4 (threshold ≥ 4)
+- Instrumented files matched: 5 (threshold ≥ 5)
 - Matched files:
+  - `internal/api/telemetry/telemetry_sessions_charge_geofence_pricing.go`
   - `internal/app/new.go`
   - `internal/worker/gas_price_worker.go`
   - `internal/worker/maintenance_worker.go`
@@ -106,12 +107,20 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
 - Matched files:
   - `internal/ai/provider/trace.go`
 
+## Scheduled data-repair tick → advisory-locked scan → durable case materialization — `data_repair_scan`
+
+- Status: **OK**
+- Instrumented files matched: 2 (threshold ≥ 2)
+- Matched files:
+  - `internal/api/datarepair/scanner.go`
+  - `internal/app/new.go`
+
 ## Tesla per-field MQTT signal → VIN resolve → codec decode → router → writers → DB save → side-effects — `tesla_signal_ingest_to_db`
 
 - Status: **OK**
 - Instrumented files matched: 16 (threshold ≥ 14)
 - Matched files:
-  - `internal/api/telemetry_handler_ingest.go`
+  - `internal/api/telemetry/telemetry_handler_ingest.go`
   - `internal/mqtt/mqtt.go`
   - `internal/mqtt/vin_cache.go`
   - `internal/signal/redis_cache.go`
@@ -127,4 +136,3 @@ go run ./cmd/trace-coverage-audit -report docs/runbooks/phase-44-trace-coverage-
   - `internal/tesla/router/writers/tracing.go`
   - `internal/tesla/unit_history/repo.go`
   - `internal/tesla_pipeline/side_effects_observer.go`
-

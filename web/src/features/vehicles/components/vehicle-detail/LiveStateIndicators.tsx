@@ -12,10 +12,19 @@ export function LiveStateIndicators({ state }: LiveStateIndicatorsProps) {
   const { t } = useTranslation()
   const { formatSpeed } = useUnits()
 
+  // The Fleet API serialises `speed` as null while the car is parked even
+  // though the type models it as a number; coerce so a null/NaN value can't
+  // silently skew the "moving" decision.
+  const isMoving = (state.speed ?? 0) > 0
+
   return (
-    <div className="flex flex-wrap gap-2">
-      <Badge variant={state.speed > 0 ? 'success' : 'neutral'} dot size="lg">
-        {t('common.speed', 'Speed')}: {formatSpeed(state.speed, { precision: 0 })}
+    <div
+      className="flex flex-wrap gap-2"
+      role="group"
+      aria-label={t('vehicles.detail.liveState', 'Live state')}
+    >
+      <Badge variant={isMoving ? 'success' : 'neutral'} dot size="lg">
+        {t('common.speed', 'Speed')}: {formatSpeed(state.speed)}
       </Badge>
       <Badge variant={state.is_locked ? 'success' : 'danger'} dot size="lg">
         {state.is_locked ? t('common.locked', 'Locked') : t('common.unlocked', 'Unlocked')}
@@ -27,7 +36,7 @@ export function LiveStateIndicators({ state }: LiveStateIndicatorsProps) {
         {t('common.climate', 'Climate')}: {state.is_climate_on ? t('common.on', 'On') : t('common.off', 'Off')}
       </Badge>
       <Badge variant={state.is_charging ? 'warning' : 'neutral'} dot size="lg">
-        {state.is_charging ? t('common.charging', 'Charging') : t('common.notCharging', 'Not Charging')}
+        {state.is_charging ? t('common.charging', 'Charging') : t('common.notCharging', 'Not charging')}
       </Badge>
     </div>
   )

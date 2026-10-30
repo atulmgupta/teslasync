@@ -1,139 +1,245 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Server } from 'lucide-react';
-import { StatusBadge, StatCard } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
-import { useSystemHealth, useDBStats, useConnectionPool } from '@/api/hooks/useAdmin';
-import { fmtInt } from '@/lib/numberFormat';
+import { Badge } from '@/components/ui';
+import { EmptyState, Skeleton } from '@/components/feedback';
+import { combineDataStates, deriveDataState, knownNumber, type DataState } from '@/api/dataState';
+import { useSystemHealth, useConnectionPool, useDBStats } from '@/api/hooks/useAdmin';
+import { useVersionInfo } from '@/api/hooks/useSettings';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+
 import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid, WidgetStatusGrid, type StatusCell } from './shared';
 import type { WidgetProps } from './types';
 
-type ServiceStatus = 'ok' | 'healthy' | 'degraded' | 'unhealthy';
+type Translate = (key: string, fallback: string) => string;
+
+export type StatusTier = 'ok' | 'degraded' | 'unknown' | 'down';
 
 const SERVICE_KEYS = [
-  { key: 'database', i18n: 'db', emoji: '🟢' },
-  { key: 'mqtt', i18n: 'mqtt', emoji: '🟢' },
-  { key: 'tesla_api', i18n: 'teslaApi', emoji: '🟢' },
-  { key: 'fleet_telemetry', i18n: 'workers', emoji: '🟢' },
+  { key: 'database', i18n: 'db' },
+  { key: 'mqtt', i18n: 'mqtt' },
+  { key: 'tesla_api', i18n: 'teslaApi' },
+  { key: 'fleet_telemetry', i18n: 'workers' },
 ] as const;
 
-function statusColor(status: ServiceStatus): string {
-  if (status === 'ok' || status === 'healthy') return 'bg-green-500 shadow-green-500/40';
-  if (status === 'degraded') return 'bg-amber-400 shadow-amber-400/40';
-  return 'bg-red-500 shadow-red-500/40';
+export function statusTier(status: string | null | undefined): StatusTier {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'ok':
+    case 'healthy':
+      return 'ok';
+    case 'degraded':
+    case 'warning':
+      return 'degraded';
+    case 'unknown':
+    case '':
+      return 'unknown';
+    case 'unhealthy':
+    case 'offline':
+    case 'down':
+    case 'failed':
+      return 'down';
+    default:
+      return 'unknown';
+  }
 }
 
-function StatusDot({ status }: { status: ServiceStatus }) {
-  return <span className={`inline-block h-2.5 w-2.5 rounded-full shadow-[0_0_6px] ${statusColor(status)}`} />;
+export function formatUptime(seconds: unknown): string | null {
+      if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
+      const total = Math.floor(seconds);
+      const days = Math.floor(total / 86_400);
+      const hours = Math.floor((total % 86_400) / 3_600);
+      const minutes = Math.floor((total % 3_600) / 60);
+      if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+      if (hours > 0) return `${hours}h ${minutes}m`;
+      return `${minutes}m`;
 }
 
-function overallLabel(status: string, t: (key: string, fallback: string) => string): string {
-  if (status === 'healthy') return t('widget.systemHealth.healthy', 'Healthy');
-  if (status === 'degraded') return t('widget.systemHealth.degraded', 'Degraded');
-  return t('widget.systemHealth.down', 'Down');
+const TIER_LABEL: Record<StatusTier, { key: string; fallback: string }> = {
+  ok: { key: 'widget.systemHealth.statusOk', fallback: 'Healthy' },
+  degraded: { key: 'widget.systemHealth.statusDegraded', fallback: 'Degraded' },
+  unknown: { key: 'widget.systemHealth.statusUnknown', fallback: 'Unknown' },
+  down: { key: 'widget.systemHealth.statusDown', fallback: 'Down' },
+};
+
+function tierLabel(tier: StatusTier, t: Translate): string {
+  const meta = TIER_LABEL[tier];
+  return t(meta.key, meta.fallback);
 }
 
-function overallBadgeStatus(status: string): 'online' | 'away' | 'offline' {
-  if (status === 'healthy') return 'online';
-  if (status === 'degraded') return 'away';
-  return 'offline';
+export function overallLabel(status: string, t: Translate): string {
+  return tierLabel(statusTier(status), t);
+}
+
+export function overallBadgeStatus(status: string): 'online' | 'away' | 'offline' | 'unknown' {
+  switch (statusTier(status)) {
+    case 'ok':
+      return 'online';
+    case 'degraded':
+      return 'away';
+    case 'down':
+      return 'offline';
+    default:
+      return 'unknown';
+  }
 }
 
 export default function SystemHealthWidget({ size }: WidgetProps) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-
   const health = useSystemHealth();
-  const dbStats = useDBStats();
   const pool = useConnectionPool();
-
+  const db = useDBStats();
+  const version = useVersionInfo();
   const isCompact = size.cols <= 1;
 
-  const services = useMemo(() => {
-    const components = health.data?.components ?? {};
-    return SERVICE_KEYS.map((svc) => ({
-      key: svc.key,
-      label: t(`widget.systemHealth.${svc.i18n}`, svc.key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())),
-      status: (components[svc.key]?.status ?? 'unhealthy') as ServiceStatus,
+  const services = useMemo(() => SERVICE_KEYS.map((svc) => {
+    const status = health.data?.components?.[svc.key]?.status;
+    const tier = statusTier(status);
+    const label = t(
+      `widget.systemHealth.${svc.i18n}`,
+      svc.key === 'tesla_api' ? 'Tesla API'
+        : svc.key === 'mqtt' ? 'MQTT'
+          : svc.key === 'fleet_telemetry' ? 'Fleet Telemetry'
+          : svc.key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase()),
+    );
+    return { key: svc.key, label, tier };
+  }), [health.data, t]);
+
+  const sourceStates = [health, pool, ...(db ? [db] : []), version].map((query) =>
+    deriveDataState({
+      ...query,
+      data: query.data ?? (query.isLoading || query.isError || query.error ? undefined : null),
     }));
-  }, [health.data, t]);
+  const state: DataState<unknown> = {
+    ...combineDataStates(sourceStates),
+    hasData: health.data != null || pool.data != null || db.data != null || version.data != null,
+    data: health.data != null || pool.data != null || db.data != null || version.data != null
+      ? { health: health.data, pool: pool.data, db: db.data, version: version.data }
+      : undefined,
+    status: health.isError && health.data == null
+      && pool.data == null && db.data == null && version.data == null
+      ? 'initialFailure'
+      : combineDataStates(sourceStates).status,
+    fatalError: health.isError && health.data == null
+      && pool.data == null && db.data == null && version.data == null
+      ? (health.error instanceof Error ? health.error : new Error('Unable to load system health'))
+      : null,
+    retry: () => {
+      void health.refetch();
+      void pool.refetch();
+      void db.refetch();
+      void version.refetch();
+    },
+  };
 
   const overallStatus = health.data?.status ?? 'unknown';
-  const healthyCount = services.filter((s) => s.status === 'ok' || s.status === 'healthy').length;
+  const healthyCount = services.filter((service) => service.tier === 'ok').length;
+  const summary = health.data ? `${healthyCount}/${services.length}` : null;
+  const poolRecord = pool.data as {
+    memoryMB?: number;
+    memory?: { allocBytes?: number; alloc_bytes?: number };
+    goroutines?: number;
+    max_open?: number;
+    maxOpen?: number;
+    in_use?: number;
+    inUse?: number;
+  } | undefined;
+  const memory = poolRecord?.memoryMB != null
+    ? knownNumber(poolRecord.memoryMB)
+    : knownNumber(poolRecord?.memory?.allocBytes ?? poolRecord?.memory?.alloc_bytes);
+  const memoryMB = memory != null && poolRecord?.memoryMB == null ? memory / 1024 / 1024 : memory;
+  const memoryValue = memory == null ? null : `${fmtInt(memory)} MB`;
+  const formattedMemoryValue = poolRecord?.memoryMB != null
+    ? memoryValue
+    : memoryMB == null ? null : `${fmtInt(memoryMB)} MB`;
+  const goroutines = knownNumber(poolRecord?.goroutines);
+  const activeConns = knownNumber(poolRecord?.inUse ?? poolRecord?.in_use);
+  const maxConns = knownNumber(poolRecord?.maxOpen ?? poolRecord?.max_open);
+  const connectionValue = activeConns == null
+    ? null
+    : maxConns != null && maxConns > 0
+      ? `${fmtInt(activeConns)}/${fmtInt(maxConns)}`
+      : fmtInt(activeConns);
+  const dbSize = health.data?.databaseSize ?? db.data?.databaseSize ?? null;
+  const uptimeSeconds = knownNumber((version.data as { uptime_seconds?: unknown } | undefined)?.uptime_seconds);
+  const uptimeValue = formatUptime(uptimeSeconds);
 
-  const dbSize = health.data?.databaseSize ?? dbStats.data?.databaseSize ?? '—';
-  const activeConns = pool.data?.inUse ?? 0;
-  const maxConns = pool.data?.maxOpen ?? 0;
-  const goroutines = (pool.data as Record<string, unknown> | undefined)?.goroutines;
-  const memory = (pool.data as Record<string, unknown> | undefined)?.memoryMB;
+  const cells: StatusCell[] = services.map((service) => ({
+    id: service.key,
+    label: service.label,
+    status: service.tier === 'degraded'
+      ? 'warning'
+      : service.tier === 'down'
+        ? 'error'
+        : service.tier,
+    statusLabel: tierLabel(service.tier, t),
+  }));
 
-  const isLoading = health.isLoading;
-  const hasError = health.error ? String(health.error) : null;
-  const hasData = health.data != null;
-
+  const isLoading = Boolean(
+    health.isLoading && pool.isLoading && db.isLoading && version.isLoading
+      ? true
+      : health.isLoading && health.data == null
+  );
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.systemHealth.title', 'System Health')}
-      icon={<Server className="h-3.5 w-3.5 text-neon-green" />}
+      title={t('widget.systemHealth.title', 'System health')}
+      icon={<Server className="h-3.5 w-3.5" />}
       loading={isLoading}
-      error={hasError}
-      updatedAt={health.dataUpdatedAt}
-      isFetching={health.isFetching}
-      isStale={health.isStale}
-      isError={health.isError}
-      onRefresh={() => health.refetch()}
+      dataState={state}
+      error={state.fatalError?.message ?? null}
+      updatedAt={state.updatedAt ?? 0}
+      isFetching={health.isFetching || pool.isFetching || db.isFetching || version.isFetching}
+      isStale={health.isStale || pool.isStale || db.isStale || version.isStale}
+      isError={health.isError || pool.isError || db.isError || version.isError}
+      onRefresh={() => {
+        void health.refetch();
+        void pool.refetch();
+        void db.refetch();
+        void version.refetch();
+      }}
     >
-      {hasData ? (
-        isCompact ? (
-          /* ── Compact layout (1×2) ── */
-          <div className="flex flex-col items-center justify-center gap-2 h-full min-h-[44px]">
-            <StatusBadge status={overallBadgeStatus(overallStatus)} size="sm" />
-            <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
-              {overallLabel(overallStatus, t)}
-            </span>
-            <span className="text-xs text-[var(--text-secondary)]">
-              {healthyCount}/{services.length} {t('widget.systemHealth.services', 'services')}
-            </span>
-          </div>
-        ) : (
-          /* ── Standard layout (2×4) ── */
-          <div className="flex flex-col gap-3 h-full">
-            {/* Service status grid */}
-            <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-              {services.map((svc) => (
-                <div key={svc.key} className="flex items-center gap-2 min-h-[44px]">
-                  <StatusDot status={svc.status} />
-                  <span className="text-xs text-[var(--text-secondary)] truncate">{svc.label}</span>
-                </div>
-              ))}
-            </div>
-
-            {/* Stats grid */}
-            <div className="grid grid-cols-2 gap-2 mt-auto">
-              <StatCard
-                label={t('widget.systemHealth.dbSize', 'DB Size')}
-                value={dbSize}
-              />
-              <StatCard
-                label={t('widget.systemHealth.activeConns', 'Active Conns')}
-                value={maxConns > 0 ? `${fmtInt(activeConns)}/${fmtInt(maxConns)}` : fmtInt(activeConns)}
-              />
-              <StatCard
-                label={t('widget.systemHealth.memory', 'Memory')}
-                value={memory != null ? `${fmtInt(memory)} MB` : '—'}
-              />
-              <StatCard
-                label={t('widget.systemHealth.goroutines', 'Goroutines')}
-                value={goroutines != null ? fmtInt(goroutines) : '—'}
-              />
-            </div>
-          </div>
-        )
+      {isCompact ? (
+        <div className="flex h-full min-h-[44px] flex-col items-center justify-center gap-2">
+          <Badge variant={
+            statusTier(overallStatus) === 'ok' ? 'success'
+              : statusTier(overallStatus) === 'degraded' ? 'warning'
+                : statusTier(overallStatus) === 'down' ? 'danger'
+                  : 'neutral'
+          }>
+            {overallLabel(overallStatus, t)}
+          </Badge>
+          <WidgetBigNumber value={summary} label={t('widget.systemHealth.services', "services")} align="center" animated={false} />
+        </div>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Server className="h-5 w-5" />}
-          message={t('widget.systemHealth.noData', 'No system health data')}
-          className="py-4"
-        />
+        <div className="flex h-full min-w-0 flex-col gap-3">
+          {health.data ? (
+            <WidgetStatusGrid cells={cells} cols={size.cols >= 3 ? 4 : 2} />
+          ) : !health.isLoading ? (
+            <EmptyState
+              variant="informational"
+              message={health.isError
+                ? t('widget.systemHealth.healthError', 'Unable to load service health')
+                : t('widget.systemHealth.noData', 'No system health data')}
+              className="py-2"
+            />
+          ) : null}
+          {isLoading && (
+            <div role="status" aria-label={t('widget.systemHealth.loadingServices', 'Loading Services')}>
+              <Skeleton className="h-24 w-full rounded-xl" />
+            </div>
+          )}
+          <WidgetStatGrid
+            cols={3}
+            stats={[
+              { label: t('widget.systemHealth.dbSize', 'DB size'), value: dbSize },
+              { label: t('widget.systemHealth.memory', 'Memory'), value: formattedMemoryValue ?? null },
+              { label: t('widget.systemHealth.activeConns', 'Active conns'), value: connectionValue },
+              { label: t('widget.systemHealth.goroutines', 'Goroutines'), value: goroutines == null ? null : fmtInt(goroutines) },
+              { label: t('widget.versionInfo.serverUptime', 'Server uptime'), value: uptimeValue },
+            ]}
+          />
+        </div>
       )}
     </WidgetShell>
   );

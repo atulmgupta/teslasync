@@ -1,12 +1,17 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useMemo, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Car, Check, ChevronUp } from 'lucide-react';
-import { Tooltip } from '@/components/ui';
+import { Button } from '@/components/ui/Button';
+import { PanelTitle, Text } from '@/components/ui/Typography';
+import { Popover } from '@/components/ui/Popover';
+import { Tooltip } from '@/components/ui/Tooltip';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useVehicleState } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
 import { convertDistanceFromSI } from '@/lib/unitConversion';
 import { cn } from '@/lib/cn';
+import { typography } from '@/lib/tokens';
+import { useStatusBarPopover } from './StatusBarContext';
 
 /**
  * ActiveVehicleSegment.
@@ -15,20 +20,25 @@ import { cn } from '@/lib/cn';
  * opens a small popover with a list of all vehicles — picking one routes
  * the rest of the app via the shared selectedVehicle store.
  *
- * Hidden when only one vehicle is on the account (nothing to switch
- * between) and during the initial fleet-load to avoid flashing a
- * placeholder.
+ * A single vehicle has a static chip; an empty fleet is hidden to avoid
+ * flashing a placeholder during the initial fleet-load.
  */
 
 interface ActiveVehicleSegmentProps {
   iconOnly?: boolean;
+  embedded?: boolean;
+  onSelect?: () => void;
 }
 
-export function ActiveVehicleSegment({ iconOnly = false }: ActiveVehicleSegmentProps) {
+export function ActiveVehicleSegment({
+  iconOnly = false,
+  embedded = false,
+  onSelect,
+}: ActiveVehicleSegmentProps) {
   const { t } = useTranslation();
   const { vehicle, vehicles, vehicleId, setVehicleId } = useSelectedVehicle();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const { open, toggle, close } = useStatusBarPopover('vehicle');
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
 
   // Footer-tier polling: 60s is plenty for an always-mounted micro-segment.
   // The full-vehicle state hook is shared via TanStack Query dedup with any
@@ -41,34 +51,27 @@ export function ActiveVehicleSegment({ iconOnly = false }: ActiveVehicleSegmentP
   const { unitPrefs } = useUnits();
   const distanceLabel = unitPrefs.distance;
   const liveState = stateData?.state;
-  const metricsLabel = liveState
-    ? `${liveState.battery_level ?? 0}% · ${Math.round(convertDistanceFromSI(liveState.rated_range ?? 0, distanceLabel))} ${distanceLabel}`
-    : null;
-
-  // Close popover on outside click / Escape so it behaves like a real menu.
-  useEffect(() => {
-    if (!open) return;
-    const onClick = (e: MouseEvent) => {
-      if (!containerRef.current) return;
-      if (!containerRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onClick);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onClick);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
+  // Compose "<battery>% · <range> <unit>" from the live snapshot. Guard every
+  // numeric against non-finite input — a direct backend `state` payload can
+  // carry nulls the VehicleState type does not model — so the chip can never
+  // render a literal "NaN%" / "NaN km".
+  const metricsLabel = useMemo<string | null>(() => {
+    if (!liveState) return null;
+    const battery = liveState.battery_level != null && Number.isFinite(liveState.battery_level)
+      ? liveState.battery_level : '—';
+    const ratedRangeM = liveState.rated_range;
+    const range = ratedRangeM != null && Number.isFinite(ratedRangeM)
+      ? Math.round(convertDistanceFromSI(ratedRangeM, distanceLabel)) : '—';
+    return `${battery}% · ${range} ${distanceLabel}`;
+  }, [liveState, distanceLabel]);
 
   const pick = useCallback(
     (id: number) => {
       setVehicleId(id);
-      setOpen(false);
+      close();
+      onSelect?.();
     },
-    [setVehicleId],
+    [close, onSelect, setVehicleId],
   );
 
   if (vehicles.length === 0) {
@@ -89,6 +92,71 @@ export function ActiveVehicleSegment({ iconOnly = false }: ActiveVehicleSegmentP
     </span>
   );
 
+  const vehicleOptions = (
+    <div
+      className="max-h-status-options overflow-y-auto p-1"
+    >
+      {vehicles.map((v) => {
+        const selected = v.id === vehicleId;
+        const name =
+          v.display_name ||
+          v.vin ||
+          `${t('statusBar.vehicle.fallback', 'Vehicle')} ${v.id}`;
+        return (
+          <Button
+            key={v.id}
+            type="button"
+            aria-current={selected ? 'true' : undefined}
+            variant="ghost"
+            size="sm"
+            onClick={() => pick(v.id)}
+            className={cn(
+              'flex h-auto min-h-11 md:min-h-9 w-full justify-start gap-2 rounded-shape-sm px-2 py-1.5 text-start',
+              selected
+                ? cn('bg-[var(--surface-2)]', typography.color.primary)
+                : typography.color.secondary,
+            )}
+          >
+            <Car className={cn('h-3.5 w-3.5 shrink-0', typography.color.muted)} aria-hidden />
+            <Text
+              as="span"
+              size="xs"
+              weight="medium"
+              className="min-w-0 flex-1 whitespace-normal break-words text-start"
+            >
+              {name}
+              {v.model && (
+                <Text as="span" variant="caption" className="ms-1.5">
+                  {v.model}
+                </Text>
+              )}
+            </Text>
+            {selected && (
+              <Check className={cn('h-3.5 w-3.5 shrink-0', typography.color.secondary)} aria-hidden />
+            )}
+          </Button>
+        );
+      })}
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <section
+        className="border-b border-[var(--border-subtle)] last:border-b-0"
+        data-testid="status-bar-vehicle-embedded"
+      >
+        <div className="flex items-center justify-between gap-2 px-3 pb-1 pt-3">
+          <PanelTitle>{t('statusBar.vehicle.switch', 'Switch vehicle')}</PanelTitle>
+          <Text as="span" variant="caption" className="min-w-0 max-w-32 truncate" title={label}>
+            {label}
+          </Text>
+        </div>
+        {vehicleOptions}
+      </section>
+    );
+  }
+
   // Single-vehicle owners get a static, non-interactive chip — no need
   // for a switcher when there's nothing to switch to.
   if (vehicles.length === 1) {
@@ -97,16 +165,17 @@ export function ActiveVehicleSegment({ iconOnly = false }: ActiveVehicleSegmentP
         <span
           aria-label={`${t('statusBar.vehicle.aria', 'Active vehicle')}: ${label}`}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] leading-none',
-            'text-[var(--text-secondary)]',
+            'inline-flex min-w-0 items-center gap-1.5 rounded-shape-sm px-1.5 py-0.5',
+            typography.size.xs,
+            typography.color.secondary,
           )}
         >
           <Car className="h-3 w-3 shrink-0" aria-hidden />
           {!iconOnly && (
             <>
-              <span className="font-medium truncate max-w-[160px]">{label}</span>
+              <Text as="span" size="xs" weight="medium" className="truncate max-w-active-vehicle-label">{label}</Text>
               {metricsLabel && (
-                <span className="text-[var(--text-muted)] shrink-0">· {metricsLabel}</span>
+                <Text as="span" variant="caption" className="shrink-0">· {metricsLabel}</Text>
               )}
             </>
           )}
@@ -116,69 +185,47 @@ export function ActiveVehicleSegment({ iconOnly = false }: ActiveVehicleSegmentP
   }
 
   return (
-    <div ref={containerRef} className="relative inline-flex">
+    <div className="relative inline-flex">
       <Tooltip content={tooltip} side="top">
-        <button
+        <Button
           type="button"
+          ref={triggerRef}
+          variant="ghost"
+          size="sm"
           aria-label={`${t('statusBar.vehicle.switch', 'Switch vehicle')} (${label})`}
-          aria-haspopup="listbox"
+          aria-haspopup="dialog"
           aria-expanded={open}
-          onClick={() => setOpen((o) => !o)}
+          onClick={toggle}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] leading-none',
-            'text-[var(--text-secondary)] hover:bg-white/[0.04] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-primary)]',
+            'h-auto min-h-11 md:min-h-5 min-w-11 md:min-w-0 gap-1.5 rounded-shape-sm px-1.5 py-0',
+            typography.size.xs,
+            typography.color.secondary,
           )}
         >
           <Car className="h-3 w-3 shrink-0" aria-hidden />
           {!iconOnly && (
             <>
-              <span className="font-medium truncate max-w-[140px]">{label}</span>
+              <Text as="span" size="xs" weight="medium" className="truncate max-w-active-vehicle-compact-label">{label}</Text>
               {metricsLabel && (
-                <span className="text-[var(--text-muted)] shrink-0">· {metricsLabel}</span>
+                <Text as="span" variant="caption" className="shrink-0">· {metricsLabel}</Text>
               )}
-              <ChevronUp className={cn('h-3 w-3 shrink-0 transition-transform', open ? '' : 'rotate-180')} aria-hidden />
+              <ChevronUp className={cn('h-3 w-3 shrink-0 transition-transform duration-fast ease-standard motion-reduce:transition-none', open ? '' : 'rotate-180')} aria-hidden />
             </>
           )}
-        </button>
+        </Button>
       </Tooltip>
 
-      {open && (
-        <div
-          role="listbox"
-          aria-label={t('statusBar.vehicle.aria', 'Active vehicle')}
-          className={cn(
-            'absolute bottom-full right-0 mb-1 z-[120] min-w-[220px] max-h-[280px] overflow-y-auto',
-            'rounded-lg border border-[var(--glass-border)] bg-[var(--surface-1)] shadow-2xl backdrop-blur-xl',
-            'p-1',
-          )}
-        >
-          {vehicles.map((v) => {
-            const selected = v.id === vehicleId;
-            const name = v.display_name || v.vin || `${t('statusBar.vehicle.fallback', 'Vehicle')} ${v.id}`;
-            return (
-              <button
-                key={v.id}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onClick={() => pick(v.id)}
-                className={cn(
-                  'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs',
-                  'hover:bg-white/[0.06] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-primary)]',
-                  selected ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]',
-                )}
-              >
-                <Car className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" aria-hidden />
-                <span className="flex-1 min-w-0 truncate">
-                  <span className="font-medium">{name}</span>
-                  {v.model && <span className="ml-1.5 text-[var(--text-muted)]">{v.model}</span>}
-                </span>
-                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-300" aria-hidden />}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <Popover
+        open={open}
+        onClose={close}
+        anchorRef={triggerRef}
+        side="top"
+        align="end"
+        ariaLabel={t('statusBar.vehicle.switch', 'Switch vehicle')}
+        className="min-w-vehicle-options"
+      >
+        {vehicleOptions}
+      </Popover>
     </div>
   );
 }

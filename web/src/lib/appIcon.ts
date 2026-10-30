@@ -1,42 +1,56 @@
 /**
  * Dynamic PWA / favicon SVG and PNG generation.
  *
- * The build-time icons in `web/public/icons/` are baked with the cyan→emerald
- * brand gradient. Once a user picks a different theme in Appearance settings
- * (Tesla Red, Matrix Green, etc.) the on-tab favicon and the PWA install
- * icons should reflect that choice — otherwise the running app and its
- * browser-chrome representation are visually out of sync.
+ * Launcher and splash icons are full-bleed: a solid canvas plus the bolt.
+ * Android and iOS apply their own squircle/circle masks, so an inner frame
+ * gets clipped into ugly border arcs on the splash screen.
+ *
+ * Once a user picks a different theme in Appearance settings, the bolt
+ * follows that primary colour. Accent is accepted for API stability but is
+ * not drawn on launcher icons.
  *
  * This module generates all the icon variants we need at runtime as a pure
  * function of (primary, accent). The companion hook `useDynamicAppIcon`
- * wires the output into `<link rel="icon">` etc. and the manifest blob.
- *
- * All SVG strings share the same artwork (rounded square + lightning bolt)
- * as `web/public/icons/icon-192.svg`, `icon-maskable-192.svg`, and
- * `apple-touch-icon.png` so swapping in a dynamic version does not change
- * the silhouette — only the gradient stops.
+ * updates the favicon and Apple touch icon; Android installs use the
+ * build-time manifest and PNG assets.
  */
 
 const VIEWBOX = 200
 const RX_STANDARD = 44
 const BOLT_PATH = 'M112 30L62 108h34L78 170l58-82h-34z'
+const BRAND_BG = '#f5f6f8'
+const DEFAULT_PRIMARY = '#3b82f6'
+const DEFAULT_ACCENT = '#06b6d4'
+
+function bolt(primary: string): string {
+  return `<path d="${BOLT_PATH}" fill="${primary}"/>`
+}
 
 /** Sanity-check a colour string before pasting it into an SVG; defends
- * against malformed values from corrupted localStorage / API. */
+ * against malformed values from corrupted localStorage / API.
+ *
+ * Only the four CSS hex notations are accepted — #RGB (3), #RGBA (4),
+ * #RRGGBB (6), and #RRGGBBAA (8). Five- and seven-digit strings are NOT
+ * valid CSS colours: a renderer silently drops malformed fills and strokes,
+ * would blank the artwork — exactly the corruption this guard exists to
+ * prevent — so they fall back rather than flowing through. */
 function safeHex(value: string, fallback: string): string {
-  return /^#[0-9a-fA-F]{3,8}$/.test(value) ? value : fallback
+  return /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value)
+    ? value
+    : fallback
 }
 
 export type AppIconMode =
-  /** Standard rounded-square brand mark. Used for browser tab favicon
-   *  and as the base for the PWA `icons[]` "any" purpose entries. */
+  /** Rounded-square favicon for browser tabs. Not used as a PWA launcher
+   *  icon — Android/iOS mask those, and a pre-rounded canvas leaves
+   *  transparent corners that look like a clipped frame. */
   | 'standard'
-  /** Maskable variant: same artwork scaled into the inner 80% safe-zone
-   *  so Android's adaptive-icon mask can crop the outer 10% on each
-   *  side without clipping the bolt. See https://web.dev/maskable-icon/. */
+  /** Maskable variant: full-bleed canvas, bolt scaled into the inner 80%
+   *  safe-zone so Android's adaptive-icon mask can crop the outer 10%
+   *  without clipping the bolt. No inner frame. See https://web.dev/maskable-icon/. */
   | 'maskable'
-  /** Apple-touch-icon variant: full-bleed gradient with no rounded
-   *  corners. iOS applies its own clip mask, so we must NOT pre-round. */
+  /** Full-bleed opaque square. Used for apple-touch-icon and PWA `any`
+   *  launcher/splash icons. OS applies its own clip — do not pre-round. */
   | 'apple'
 
 export interface BuildIconOptions {
@@ -55,51 +69,39 @@ export interface BuildIconOptions {
  * favicon for no reason.
  */
 export function buildAppIconSvg(opts: BuildIconOptions): string {
-  const primary = safeHex(opts.primary, '#00f0ff')
-  const accent = safeHex(opts.accent, '#10b981')
+  const primary = safeHex(opts.primary, DEFAULT_PRIMARY)
+  const accent = safeHex(opts.accent, DEFAULT_ACCENT)
   const mode: AppIconMode = opts.mode ?? 'standard'
 
+  // Accent is validated so a corrupt theme cannot leak into SVG, even though
+  // launcher artwork no longer draws a frame stroke.
+  void accent
+
   if (mode === 'apple') {
-    // Full-bleed: no rx, iOS rounds it. Bolt centred at the same scale
-    // as the standard variant so the silhouette matches.
     return [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${VIEWBOX} ${VIEWBOX}">`,
-      `<defs><linearGradient id="g" x1="0" y1="0" x2="${VIEWBOX}" y2="${VIEWBOX}" gradientUnits="userSpaceOnUse">`,
-      `<stop stop-color="${primary}"/><stop offset="1" stop-color="${accent}"/>`,
-      `</linearGradient></defs>`,
-      `<rect width="${VIEWBOX}" height="${VIEWBOX}" fill="url(#g)"/>`,
-      `<path d="${BOLT_PATH}" fill="#ffffff"/>`,
+      `<rect width="${VIEWBOX}" height="${VIEWBOX}" fill="${BRAND_BG}"/>`,
+      bolt(primary),
       `</svg>`,
     ].join('')
   }
 
   if (mode === 'maskable') {
-    // Bolt scaled to ~80% and centred. We keep the gradient full-bleed
-    // so the safe-zone (the inner 80% Android guarantees won't be
-    // cropped) shows the bolt without the bolt itself touching any
-    // edge. The transform: translate(20,20) shifts the bolt into the
-    // safe-zone, then scale(0.8) shrinks it.
     return [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${VIEWBOX} ${VIEWBOX}">`,
-      `<defs><linearGradient id="g" x1="0" y1="0" x2="${VIEWBOX}" y2="${VIEWBOX}" gradientUnits="userSpaceOnUse">`,
-      `<stop stop-color="${primary}"/><stop offset="1" stop-color="${accent}"/>`,
-      `</linearGradient></defs>`,
-      `<rect width="${VIEWBOX}" height="${VIEWBOX}" fill="url(#g)"/>`,
+      `<rect width="${VIEWBOX}" height="${VIEWBOX}" fill="${BRAND_BG}"/>`,
       `<g transform="translate(20 20) scale(0.8)">`,
-      `<path d="${BOLT_PATH}" fill="#ffffff"/>`,
+      bolt(primary),
       `</g>`,
       `</svg>`,
     ].join('')
   }
 
-  // standard
+  // Favicon / browser tab: rounded canvas, still no inner frame.
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${VIEWBOX} ${VIEWBOX}">`,
-    `<defs><linearGradient id="g" x1="0" y1="0" x2="${VIEWBOX}" y2="${VIEWBOX}" gradientUnits="userSpaceOnUse">`,
-    `<stop stop-color="${primary}"/><stop offset="1" stop-color="${accent}"/>`,
-    `</linearGradient></defs>`,
-    `<rect width="${VIEWBOX}" height="${VIEWBOX}" rx="${RX_STANDARD}" fill="url(#g)"/>`,
-    `<path d="${BOLT_PATH}" fill="#ffffff"/>`,
+    `<rect width="${VIEWBOX}" height="${VIEWBOX}" rx="${RX_STANDARD}" fill="${BRAND_BG}"/>`,
+    bolt(primary),
     `</svg>`,
   ].join('')
 }

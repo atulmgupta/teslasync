@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { request } from '../client';
+import { request, isApiError } from '../client';
 import { useMutationToast } from './_toastHelpers';
 import { STALE_TIMES } from '@/lib/constants';
 import { invalidateAndBroadcast } from '@/lib/queryBroadcast';
@@ -32,13 +32,17 @@ export function usePushPublicKey() {
     queryKey: pushKeys.publicKey,
     queryFn: async ({ signal }): Promise<string | null> => {
       try {
-        const res = await request<{ publicKey: string }>('/push/public-key', { signal });
-        return res.publicKey || null;
+        const res = await request<{ publicKey?: string } | null>('/push/public-key', { signal });
+        // Null-safe: a null/empty body (or an empty key) is "disabled",
+        // not a crash — `res?.publicKey` guards the missing-object case.
+        return res?.publicKey || null;
       } catch (err) {
         // 404 from the server means VAPID is unconfigured — surface as
         // "disabled" rather than an error so the channel card can render
-        // its explanatory empty state.
-        if (err instanceof Error && /404|not configured/i.test(err.message)) {
+        // its explanatory empty state. Prefer the structured HTTP status
+        // (robust against copy changes). Unstructured failures cannot
+        // establish that configuration is absent.
+        if (isApiError(err) && err.status === 404) {
           return null;
         }
         throw err;
@@ -91,10 +95,10 @@ export function useSubscribePush() {
  * Remove a single subscription by endpoint. Used both by the per-device
  * "Remove" action and by the unsubscribe path in `useWebPush.unsubscribe()`.
  *
- * The toast helper deliberately uses neutral copy ("removed") rather
- * than "disabled" so the same hook can power both flows.
+ * Lifecycle callers suppress success feedback until browser removal is
+ * confirmed; a successful DELETE alone only proves server removal.
  */
-export function useUnsubscribePush() {
+export function useUnsubscribePush({ notifySuccess = true }: { notifySuccess?: boolean } = {}) {
   const qc = useQueryClient();
   const { success, error } = useMutationToast();
   return useMutation({
@@ -105,7 +109,7 @@ export function useUnsubscribePush() {
       }),
     onSuccess: () => {
       invalidateAndBroadcast(qc, { queryKey: pushKeys.list });
-      success('toast.webpush.unsubscribe.success', 'Browser push removed for this device');
+      if (notifySuccess) success('toast.webpush.unsubscribe.success', 'Browser push removed for this device');
     },
     onError: (e) => error(e, 'toast.webpush.unsubscribe.error', 'Failed to remove browser push'),
   });

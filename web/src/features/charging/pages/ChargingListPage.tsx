@@ -1,68 +1,78 @@
-import { useMemo, useState, useCallback, useEffect, useDeferredValue } from 'react';
+import { useMemo, useState, useCallback, useEffect, useRef, useDeferredValue } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import {
-  Zap, AlertTriangle, Star, Plug, Sun, Tag, List as ListIcon,
-  Trash2, Battery, Activity, Home, Bolt,
+  AlertTriangle, Plug,
+  Trash2, Battery,
+  Activity, Bell, Car, MapPin, Route, Wrench,
 } from 'lucide-react';
-import { PageContainer } from '@/components/layout';
-import { PageHeaderSticky } from '@/components/layout/PageHeaderSticky';
-import { GlassPanel } from '@/components/ui/GlassPanel';
-import { Pagination } from '@/components/ui/Pagination';
-import { FadeIn } from '@/components/motion';
-import { StaggerContainer } from '@/components/motion/StaggerContainer';
-import { StaggerItem } from '@/components/motion/StaggerItem';
-import { QueryError } from '@/components/feedback';
-import { EmptyState } from '@/components/feedback/EmptyState';
-import { EmptyStateThreshold } from '@/components/feedback/EmptyStateThreshold';
-import { InlineCallout } from '@/components/feedback/InlineCallout';
-import { Skeleton } from '@/components/feedback/Skeleton';
-import { RangePicker, VehicleSelect, PillFilterBar, type PillItem } from '@/components/forms';
-import { SearchInput } from '@/components/forms/SearchInput';
-import { FilterBar } from '@/components/forms/FilterBar';
-import { ActiveFilterChips, type FilterChipDescriptor } from '@/components/forms/ActiveFilterChips';
+import { PageLayout, PageHeaderSticky } from '@/components/layout';
+import { Badge, Button, Caption, GlassPanel, Icon, Pagination, PanelTitle, SectionTitle, Text, compactTableValueSelection, matchesTableValueSelection, tableValueKey } from '@/components/ui';
+import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
+import {
+  DataStateNotice, QueryError, StaleRefreshWarning,
+  EmptyState, EmptyStateGuidanceDetails, InlineCallout, Skeleton,
+} from '@/components/feedback';
+import {
+  FilterBar, ActiveFilterChips, type FilterChipDescriptor, ListExportMenu,
+} from '@/components/forms';
 import { DensityToggle, type Density } from '@/components/forms/DensityToggle';
 import { SortControl, type SortDirection } from '@/components/forms/SortControl';
-import { ListExportMenu } from '@/components/forms/ListExportMenu';
 import {
-  SavedViewMenu, DataFreshnessAuto,
-  KpiOverviewCard, MetricCard, DateGroupedList, type DateGroupedListGroup,
-  BulkActionsToolbar, type BulkAction,
+  SavedViewMenu,
+  DateGroupedList, type DateGroupedListGroup,
+  BulkActionsToolbar, DataProvenanceBadge, OperationalBrief, type BulkAction,
+  EntityPreviewDrawer, type OperationalAttention,
 } from '@/components/data-display';
 import { MetricSwitcherChart, type MetricSwitcherMetric } from '@/components/charts';
 import { useSavedViewUrl } from '@/hooks/useSavedViewUrl';
 import { useUrlBatch, useUrlBoolean, useUrlEnum, useUrlNumber, useUrlString } from '@/hooks/useUrlState';
+import { useRangeState } from '@/hooks/useRangeState';
 import { parseSearchQuery, matchesTokens, compareNumeric, parseDurationToken, matchesYmdPrefix } from '@/lib/searchQuery';
 import { useChargingSessionsPaginated, useChargingOptimizer, useBulkDeleteCharging } from '@/api/hooks/useCharging';
+import { isVehicleStateFieldCurrent, useVehicleState } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
 import { useFormatting } from '@/hooks/useFormatting';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { useDataState } from '@/hooks/useDataState';
+import { useAsOfDate } from '@/hooks/useAsOfDate';
+import { useChartPalette } from '@/hooks/useChartPalette';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
-import { useTimezone } from '@/lib/timezone';
+import { useDateFormat } from '@/hooks/useDateFormat';
 import { NoVehicleSelected } from '@/features/onboarding/components/NoVehicleSelected';
 import { PullToRefresh } from '@/components/mobile';
-import { convertDistanceFromSI } from '@/lib/unitConversion';
-import { formatDayKey, formatDurationMinutes, formatRelativeDays } from '@/lib/dateFormat';
-import { matchPresetId, getDatePreset } from '@/lib/datePresets';
-import { fmtNumber, fmtInt, fmtCompact } from '@/lib/numberFormat';
+import { convertDistanceFromSI, convertEnergyFromSI, convertPowerFromSI } from '@/lib/unitConversion';
+import {formatDateTime, formatDayKey, formatTime} from '@/lib/dateFormat'
+import {formatRelativeDayKey} from '@/lib/dateConvert'
+import {formatDurationMinutes} from '@/lib/dateConvert';
+import { matchPresetId, getDatePreset, isAllTimeRange } from '@/lib/datePresets';
+
+import { buildContextHref } from '@/lib/contextNavigation';
 import type { ChargingSession } from '@/api/types';
+import type { OperationalNarrative } from '@/types/operationalNarrative';
 import { ChargingSessionCard } from '../components/ChargingSessionCard';
+import { ChargingEvidenceTable } from '../components/ChargingEvidenceTable';
+import { CHARGING_VALUE_COLUMNS, chargingColumnValue, parseChargingValueSelections, type ChargingValueColumn } from '../components/chargingGridValues';
+import { ChargingInsights } from '../components/charging-list/ChargingInsights';
+import { ChargingSearchControl } from '../components/charging-list/ChargingSearchControl';
+import { ChargeQueuePlanner } from '../components/ChargeQueuePlanner';
+import { ChargingOverviewStats } from '../components/stat-modernization';
 import {
   computeChargingPeriodStats, priorPeriod, detectChargingAnomalies,
   detectNotableSessions, dailyChargingTrend, getChargerCategory,
-  durationMinutes, avgPowerW, localDayKey,
+  durationMinutes, avgPowerW, sessionAveragePowerW, blendedRecordedCostPerKwh, localDayKey,
   type ChargingTrendMetric, type ChargingPeriodStats, type ChargingAnomaly,
 } from '@/lib/chargingAggregation';
 import {
-  AcDcStatsPanel,
-  BatteryLevelChart,
-  EfficiencyPanel,
-  ChargerSpecsPanel,
-  OptimizerSection,
   computeAcDcBreakdown,
   computeStartLevelDist,
-  computeEfficiencyStats,
+  computeChargeRateStats,
   computeChargerSpecs,
+  OptimizerSection,
 } from '../components/charging-list';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
 
 /* ----------------------------------------------------------------*/
 /*  URL allowlists */
@@ -75,58 +85,98 @@ const SORT_FIELDS = ['date', 'energy', 'cost', 'duration', 'power'] as const;
 type SortField = typeof SORT_FIELDS[number];
 const DENSITY_VALUES = ['compact', 'comfortable'] as const;
 
-/* ----------------------------------------------------------------*/
-/*  Thresholds for conditional sections */
-/* ----------------------------------------------------------------*/
-const THRESHOLD_OPTIMIZER = 10;
-const THRESHOLD_SPECS = 5;
-const THRESHOLD_BATTERY_DIST = 5;
-const THRESHOLD_AC_DC = 1;
-
 export default function ChargingListPage() {
+  const { fmtNumber, fmtInt, fmtCompact } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('charging.list.title', 'Charging Sessions'));
+  const navigate = useNavigate();
+  usePageTitle(t('charging.list.title', 'Charging sessions'));
   const savedView = useSavedViewUrl();
+  const isDesktopEvidence = useMediaQuery('(min-width: 1024px)');
 
   /* ── Data ─────────────────────────────────────────────────────── */
   const { vehicleId } = useSelectedVehicle();
-  const tz = useTimezone('vehicle');
-  const { unitPrefs } = useUnits();
+  const { tz } = useDateFormat();
+  const { unitPrefs, formatEnergy } = useUnits();
   const distanceUnit = unitPrefs.distance;
   const toDistanceDisplay = useCallback(
-    (km: number) => convertDistanceFromSI(km, unitPrefs.distance),
+    (meters: number) => convertDistanceFromSI(meters, unitPrefs.distance),
     [unitPrefs.distance],
   );
   const { formatCurrency, currencySymbol } = useFormatting();
+  const chartPalette = useChartPalette();
+  const { asOf } = useAsOfDate();
 
   /* ── URL state ───────────────────────────────────────────────── */
-  const defaultStartDate = useMemo(() => {
-    const d = new Date(); d.setDate(d.getDate() - 30);
-    return d.toISOString().split('T')[0];
-  }, []);
-  const defaultEndDate = useMemo(() => new Date().toISOString().split('T')[0], []);
-  const [startDate] = useUrlString('from', defaultStartDate);
-  const [endDate] = useUrlString('to', defaultEndDate);
+  const { start: startDate, end: endDate, startInstant, endInstantExclusive, presetId: rangePresetId } = useRangeState({
+    persistKey: 'charging.list.range',
+    timezone: tz,
+  });
   const [search] = useUrlString('q', '');
   const [collection] = useUrlEnum<Collection>('coll', COLLECTIONS, 'all');
   const [trendMetric, setTrendMetric] = useUrlEnum<ChargingTrendMetric>('trend', TREND_METRICS, 'sessions');
   const [sortBy, setSortBy] = useUrlEnum<SortField>('sort', SORT_FIELDS, 'date');
   const [sortDesc, setSortDesc] = useUrlBoolean('sort_desc', true);
-  const [density, setDensity] = useUrlEnum<Density>('density', DENSITY_VALUES, 'comfortable');
-  const [page, setPage] = useUrlNumber('page', 1);
-  const [pageSize] = useUrlNumber('size', 50);
+  const [density, setDensity] = useUrlEnum<Density>('density', DENSITY_VALUES, isDesktopEvidence ? 'compact' : 'comfortable');
+  const [requestedPage, setPage] = useUrlNumber('page', 1);
+  const [requestedPageSize] = useUrlNumber('size', 50);
+  const pageSize = Number.isSafeInteger(requestedPageSize) && requestedPageSize > 0 ? requestedPageSize : 50;
   const setUrlBatch = useUrlBatch();
+  const [gridValues] = useUrlString('grid_values');
+  const valueFilter = useMemo(() => parseChargingValueSelections(gridValues), [gridValues]);
+  const hasValueFilters = valueFilter.invalid || Object.keys(valueFilter.selections).length > 0;
 
   /* ── Source query ────────────────────────────────────────────── */
   const chargingQuery = useChargingSessionsPaginated(vehicleId, {
     limit: 500,                 // Page-side pagination — fetch a wide window so client filters work
     offset: 0,
-    start: startDate,
-    end: endDate,
+    start: startInstant,
+    end: endInstantExclusive,
   });
-  const { data: sessions, isLoading, error, refetch } = chargingQuery;
+  const { data: sessions, isLoading: sourceLoading, refetch } = chargingQuery;
+  /* Retained sessions survive a failed background refresh: only an initial
+   * failure (nothing cached) is allowed to replace the list with an error. */
+  const chargingState = useDataState(chargingQuery, { provenance: 'historical' });
+  const historyAvailable = chargingState.hasData && Array.isArray(sessions);
+  const historyPending = !historyAvailable && chargingState.fatalError == null;
+  const isLoading = sourceLoading || historyPending;
+  const vehicleStateQuery = useVehicleState(vehicleId ?? 0);
+  const vehicleStateDataState = useDataState(vehicleStateQuery, { provenance: asOf ? 'historical' : 'live' });
+  const liveState = vehicleStateQuery.data?.state;
+  const [previewSession, setPreviewSession] = useState<ChargingSession | null>(null);
   const vehicleIdStr = vehicleId != null ? String(vehicleId) : null;
-  const { data: optimizer } = useChargingOptimizer(vehicleIdStr);
+  const optimizerQuery = useChargingOptimizer(vehicleIdStr);
+  const optimizerState = useDataState(optimizerQuery, { provenance: 'historical' });
+  const optimizerContent = (
+    <div className="space-y-4">
+      <StaleRefreshWarning state={optimizerState} label={t('charging.section.optimizer', 'Cost optimizer & heatmap')} />
+      {optimizerState.hasData && optimizerState.data ? (
+        <OptimizerSection optimizer={optimizerState.data} />
+      ) : (
+        <GlassPanel className="p-4 sm:p-6">
+          <PanelTitle>{t('charging.section.optimizer', 'Cost optimizer & heatmap')}</PanelTitle>
+          <Text variant="bodySm" color="secondary" className="my-4">
+            {t('charging.brief.optimizerScope', 'Independent optimizer source; its history bounds are not reported. Recommendations and savings are illustrative, not measured outcomes.')}
+          </Text>
+          {optimizerState.fatalError != null ? (
+            <QueryError error={optimizerState.fatalError} onRetry={optimizerState.retry ?? undefined} />
+          ) : optimizerQuery.isFetching && !optimizerState.isRefreshBlocked ? (
+            <div role="status" aria-busy="true" aria-label={t('charging.section.optimizer', 'Cost optimizer & heatmap')}>
+              <Skeleton className="h-40" />
+            </div>
+          ) : (
+            <DataStateNotice state="unavailable">
+              <Text variant="bodySm" color="secondary">
+                {t('dataState.unavailable.message', 'A required service is unavailable. This section will recover when the dependency returns.')}
+              </Text>
+              <Button variant="ghost" size="sm" onClick={optimizerState.retry ?? undefined}>
+                {t('common.refresh', 'Refresh')}
+              </Button>
+            </DataStateNotice>
+          )}
+        </GlassPanel>
+      )}
+    </div>
+  );
 
   /* ── Date filter (vehicle-tz day buckets) ────────────────────── */
   const dateFilteredSessions = useMemo(() => {
@@ -145,13 +195,19 @@ export default function ChargingListPage() {
     () => computeChargingPeriodStats(dateFilteredSessions, undefined, undefined, tz),
     [dateFilteredSessions, tz],
   );
-  const priorRange = useMemo(() => priorPeriod(startDate, endDate), [startDate, endDate]);
-  const priorStats = useMemo<ChargingPeriodStats | null>(
-    () => priorRange && sessions
-      ? computeChargingPeriodStats(sessions, priorRange.start, priorRange.end, tz)
-      : null,
-    [sessions, priorRange, tz],
+  // All time has no meaningful prior window: mirroring an equal-length
+  // range before "2015-01-01 → today" yields a nonsense pre-history
+  // window (e.g. 2003–2014), so the comparison is skipped instead.
+  const isAllTime = useMemo(
+    () => isAllTimeRange(startDate, endDate, rangePresetId),
+    [startDate, endDate, rangePresetId],
   );
+  const priorRange = useMemo(
+    () => (isAllTime ? null : priorPeriod(startDate, endDate)),
+    [isAllTime, startDate, endDate],
+  );
+  // The capped current-range query does not establish prior-period coverage.
+  const priorStats: ChargingPeriodStats | null = null;
 
   /* ── Collection counts (computed BEFORE filter) ──────────────── */
   const anomalies = useMemo(
@@ -177,7 +233,7 @@ export default function ChargingListPage() {
     [dateFilteredSessions],
   );
   const freeSessions = useMemo(
-    () => dateFilteredSessions.filter((s) => s.cost_decimal == null || s.cost_decimal === 0),
+    () => dateFilteredSessions.filter((s) => s.cost_decimal === 0),
     [dateFilteredSessions],
   );
 
@@ -199,15 +255,20 @@ export default function ChargingListPage() {
   /* ── Search filter (with structured kv tokens) ───────────────── */
   const deferredSearch = useDeferredValue(search);
   const isSearchPending = !Object.is(search, deferredSearch);
-  const searchTokens = useMemo(() => parseSearchQuery(deferredSearch), [deferredSearch]);
-  const filteredSessions = useMemo(() => {
+  const hasListFilters = deferredSearch.trim().length > 0 || collection !== 'all' || hasValueFilters;
+  const searchTokens = useMemo(() => parseSearchQuery(deferredSearch).map((token) =>
+    token.kind === 'text' && token.value === 'free'
+      ? { kind: 'kv' as const, key: 'free', op: '=' as const, value: '' }
+      : token,
+  ), [deferredSearch]);
+  const searchedSessions = useMemo(() => {
     if (searchTokens.length === 0) return collectionFiltered;
     return collectionFiltered.filter((s) =>
       matchesTokens(s, searchTokens, {
         text: (sess) => [
           sess.start_place,
           sess.charger_type,
-          fmtNumber(sess.total_energy_added_wh / 1000),
+          fmtNumber(convertEnergyFromSI(sess.total_energy_added_wh, 'kWh')),
           sess.cost_decimal != null ? fmtNumber(sess.cost_decimal) : null,
         ],
         kv: {
@@ -222,26 +283,30 @@ export default function ChargingListPage() {
           cost: (sess, token) => {
             const target = Number(token.value);
             if (!Number.isFinite(target)) return null;
-            return compareNumeric(sess.cost_decimal ?? 0, token.op, target);
+            if (sess.cost_decimal == null || !Number.isFinite(sess.cost_decimal)) return false;
+            return compareNumeric(sess.cost_decimal, token.op, target);
           },
           // kwh:>20
           kwh: (sess, token) => {
             const target = Number(token.value);
             if (!Number.isFinite(target)) return null;
-            return compareNumeric(sess.total_energy_added_wh / 1000, token.op, target);
+            return compareNumeric(convertEnergyFromSI(sess.total_energy_added_wh, 'kWh'), token.op, target);
           },
           // power:>50 (peak power in kW)
           power: (sess, token) => {
             const target = Number(token.value);
             if (!Number.isFinite(target)) return null;
-            const peak = (sess.peak_power_w ?? 0) / 1000;
+            if (sess.peak_power_w == null || !Number.isFinite(sess.peak_power_w)) return false;
+            const peak = convertPowerFromSI(sess.peak_power_w, 'kW');
             return compareNumeric(peak, token.op, target);
           },
           // dur:>1h | dur:30m | dur:>2d
           dur: (sess, token) => {
             const target = parseDurationToken(token.value);
             if (target == null) return null;
-            return compareNumeric(durationMinutes(sess), token.op, target);
+            const minutes = durationMinutes(sess);
+            if (minutes <= 0) return false;
+            return compareNumeric(minutes, token.op, target);
           },
           // in:2025 | in:2025-04 | in:2025-04-15
           in: (sess, token) => {
@@ -255,11 +320,32 @@ export default function ChargingListPage() {
             return place.includes(want);
           },
           // free (bare keyword treated as kv `free:` with empty value)
-          free: (sess) => sess.cost_decimal == null || sess.cost_decimal === 0,
+          free: (sess) => sess.cost_decimal === 0,
         },
       }),
     );
-  }, [collectionFiltered, searchTokens, tz]);
+  }, [collectionFiltered, searchTokens, tz, fmtNumber]);
+
+  const filteredSessions = useMemo(() => valueFilter.invalid ? [] : searchedSessions.filter((session) =>
+    CHARGING_VALUE_COLUMNS.every((column) =>
+      valueFilter.selections[column] == null
+        || matchesTableValueSelection(chargingColumnValue(session, column), valueFilter.selections[column])),
+  ), [searchedSessions, valueFilter]);
+  const changeValueSelection = useCallback((column: ChargingValueColumn, values: string[] | null) => {
+    const next = { ...valueFilter.selections };
+    if (values == null) delete next[column];
+    else {
+      const available = Array.from(new Set(dateFilteredSessions.map((session) =>
+        tableValueKey(chargingColumnValue(session, column)))));
+      next[column] = compactTableValueSelection(values, available);
+    }
+    setUrlBatch({ grid_values: Object.keys(next).length ? JSON.stringify(next) : null, page: null });
+  }, [valueFilter.selections, dateFilteredSessions, setUrlBatch]);
+  const clearValueFilter = useCallback((column: ChargingValueColumn) => {
+    const next = { ...valueFilter.selections };
+    delete next[column];
+    setUrlBatch({ grid_values: Object.keys(next).length ? JSON.stringify(next) : null, page: null });
+  }, [valueFilter.selections, setUrlBatch]);
 
   /* ── Sort ────────────────────────────────────────────────────── */
   const sortedSessions = useMemo(() => {
@@ -280,6 +366,22 @@ export default function ChargingListPage() {
   }, [filteredSessions, sortBy, sortDesc]);
 
   /* ── Pagination ──────────────────────────────────────────────── */
+  const paginationScope = JSON.stringify([vehicleId, startDate, endDate, tz, deferredSearch, collection, gridValues, pageSize]);
+  const previousPaginationScope = useRef(paginationScope);
+  const scopeChanged = previousPaginationScope.current !== paginationScope;
+  const normalizedPage = Number.isFinite(requestedPage) ? Math.max(1, Math.floor(requestedPage)) : 1;
+  const totalPages = Math.max(1, Math.ceil(sortedSessions.length / pageSize));
+  const canClampPage = historyAvailable && !isLoading && !isSearchPending;
+  const page = scopeChanged ? 1 : canClampPage ? Math.min(normalizedPage, totalPages) : normalizedPage;
+  useEffect(() => {
+    previousPaginationScope.current = paginationScope;
+    if (requestedPage !== page || requestedPageSize !== pageSize) {
+      setUrlBatch({
+        page: page === 1 ? null : String(page),
+        size: pageSize === 50 ? null : String(pageSize),
+      });
+    }
+  }, [paginationScope, requestedPage, requestedPageSize, page, pageSize, setUrlBatch]);
   const paginatedSessions = useMemo(() => {
     const start = (page - 1) * pageSize;
     return sortedSessions.slice(start, start + pageSize);
@@ -298,19 +400,22 @@ export default function ChargingListPage() {
     return Array.from(buckets.entries())
       .sort(([a], [b]) => (sortDesc ? b.localeCompare(a) : a.localeCompare(b)))
       .map(([dateKey, items]) => {
-        const totalEnergy = items.reduce((acc, s) => acc + s.total_energy_added_wh, 0) / 1000;
+        const totalEnergy = convertEnergyFromSI(
+          items.reduce((acc, s) => acc + s.total_energy_added_wh, 0),
+          'kWh',
+        );
         const noun = items.length === 1
           ? t('bulk.noun.session_one', 'session')
           : t('bulk.noun.session_other', 'sessions');
         return {
           dateKey,
           dateLabel: formatDayKey(dateKey, { style: 'long' }),
-          relativeLabel: formatRelativeDays(`${dateKey}T12:00:00Z`, { tz: 'UTC' }),
+          relativeLabel: formatRelativeDayKey(dateKey, { tz }),
           summary: `${items.length} ${noun} · ${fmtNumber(totalEnergy)} kWh`,
           items,
         };
       });
-  }, [paginatedSessions, t, tz, sortDesc]);
+  }, [paginatedSessions, t, tz, sortDesc, fmtNumber]);
 
   /* ── Trend chart series ──────────────────────────────────────── */
   const trendSeries = useMemo(() => ({
@@ -321,15 +426,15 @@ export default function ChargingListPage() {
   } satisfies Record<ChargingTrendMetric, ReturnType<typeof dailyChargingTrend>>), [dateFilteredSessions, tz]);
 
   const trendMetricsConfig: MetricSwitcherMetric<{ date: string; value: number }>[] = useMemo(() => [
-    { key: 'sessions', label: t('charging.metric.sessions', 'Sessions'), chart: 'bar', color: '#10b981', accent: 'green',
+    { key: 'sessions', label: t('charging.metric.sessions', 'Sessions'), chart: 'bar', color: chartPalette[0], accent: 'cyan',
       formatValue: (v) => fmtInt(v), formatTick: (v) => fmtInt(v) },
-    { key: 'energy', label: t('charging.metric.energy', 'Energy'), chart: 'bar', color: '#06b6d4', accent: 'cyan',
+    { key: 'energy', label: t('charging.metric.energy', 'Energy'), chart: 'bar', color: chartPalette[1], accent: 'cyan',
       formatValue: (v) => `${fmtNumber(v)} kWh`, formatTick: (v) => fmtNumber(v) },
-    { key: 'cost', label: t('charging.metric.cost', 'Cost'), chart: 'bar', color: '#ef4444', accent: 'red',
-      formatValue: (v) => formatCurrency(v), formatTick: (v) => formatCurrency(v, 0) },
-    { key: 'power', label: t('charging.metric.power', 'Avg power'), chart: 'line', color: '#a855f7', accent: 'purple',
-      formatValue: (v) => `${fmtNumber(v)} kW`, formatTick: (v) => fmtNumber(v, 0) },
-  ], [t, formatCurrency]);
+    { key: 'cost', label: t('charging.metric.cost', 'Cost'), chart: 'bar', color: chartPalette[2], accent: 'cyan',
+      formatValue: (v) => formatCurrency(v), formatTick: (v) => formatCurrency(v) },
+    { key: 'power', label: t('charging.metric.power', 'Avg power'), chart: 'line', color: chartPalette[4], accent: 'cyan',
+      formatValue: (v) => `${fmtNumber(v)} kW`, formatTick: (v) => fmtNumber(v) },
+  ], [t, chartPalette, formatCurrency, fmtInt, fmtNumber]);
 
   const formatChartXTick = useCallback(
     (key: string) => formatDayKey(key, { style: 'short' }),
@@ -355,6 +460,10 @@ export default function ChargingListPage() {
     });
   }, []);
   const clearBulk = useCallback(() => setBulkSelected(new Set()), []);
+  useEffect(() => {
+    setPreviewSession(null);
+    clearBulk();
+  }, [vehicleId, clearBulk]);
   const bulkDeleteMut = useBulkDeleteCharging();
   const bulkActions = useMemo<BulkAction[]>(() => [
     {
@@ -373,11 +482,16 @@ export default function ChargingListPage() {
         confirmLabel: t('common.delete', 'Delete'),
       },
       onClick: async (ids) => {
-        await bulkDeleteMut.mutateAsync(ids.map(Number));
-        clearBulk();
+        const submitted = ids.map(Number);
+        const result = await bulkDeleteMut.mutateAsync(submitted);
+        const failed = new Set((result.failed ?? []).map(({ id }) => id));
+        const successful = result.deleted === submitted.length - failed.size;
+        setBulkSelected((previous) => new Set(
+          Array.from(previous).filter((id) => !submitted.includes(id) || failed.has(id) || !successful),
+        ));
       },
     },
-  ], [t, bulkSelected.size, bulkDeleteMut, clearBulk]);
+  ], [t, bulkSelected.size, bulkDeleteMut]);
 
   /* ── Export ──────────────────────────────────────────────────── */
   const exportRows = useCallback((scope: 'visible' | 'selected'): ChargingSession[] => {
@@ -400,16 +514,18 @@ export default function ChargingListPage() {
     const header = ['id', 'started_at', 'ended_at', 'charger_type', 'kwh', 'cost', 'duration_min', 'avg_kw', 'peak_kw', 'start_place'];
     const lines = [header.join(',')];
     for (const s of rows) {
+      const minutes = durationMinutes(s);
+      const power = sessionAveragePowerW(s);
       const fields: (string | number)[] = [
         s.id,
         s.started_at,
         s.ended_at ?? '',
         s.charger_type ?? '',
-        (s.total_energy_added_wh / 1000).toFixed(3),
+        convertEnergyFromSI(s.total_energy_added_wh, 'kWh').toFixed(3),
         s.cost_decimal ?? '',
-        durationMinutes(s).toFixed(1),
-        (avgPowerW(s) / 1000).toFixed(2),
-        ((s.peak_power_w ?? 0) / 1000).toFixed(2),
+        minutes > 0 ? minutes.toFixed(1) : '',
+        power != null ? convertPowerFromSI(power, 'kW').toFixed(2) : '',
+        s.peak_power_w != null ? convertPowerFromSI(s.peak_power_w, 'kW').toFixed(2) : '',
         (s.start_place ?? '').replace(/"/g, '""'),
       ];
       lines.push(fields.map((v) => {
@@ -430,17 +546,14 @@ export default function ChargingListPage() {
   const datePresetLabel = datePreset ? t(datePreset.i18nKey, datePreset.fallback) : null;
   const formattedRange = `${formatDayKey(startDate, { style: 'long' })} – ${formatDayKey(endDate, { style: 'long' })}`;
   const periodLabel = datePresetLabel ? `${datePresetLabel} · ${formattedRange}` : formattedRange;
-  const priorHasData = priorStats != null && priorStats.count > 0;
-  const priorLabel: string | undefined = priorHasData && priorRange
-    ? t('charging.priorPeriod', 'prior period: {{start}} – {{end}}', {
+  const priorHasData = false;
+  const priorLabel: string | undefined = isAllTime
+    ? t('charging.priorUnavailableAllTime', 'Prior-period comparison skipped for All time: the range already covers your full history.')
+    : priorRange
+      ? t('charging.priorUnavailable', 'Prior-period comparison unavailable: {{start}} – {{end}}', {
         start: formatDayKey(priorRange.start, { style: 'long' }),
         end: formatDayKey(priorRange.end, { style: 'long' }),
       })
-    : priorRange
-      ? t('charging.noPriorData', 'No charging in prior period: {{start}} – {{end}}', {
-          start: formatDayKey(priorRange.start, { style: 'long' }),
-          end: formatDayKey(priorRange.end, { style: 'long' }),
-        })
       : undefined;
 
   /* ── Anomaly callout ─────────────────────────────────────────── */
@@ -479,9 +592,9 @@ export default function ChargingListPage() {
           <span className="opacity-50">·</span>
           <span>
             {t('charging.batteryScore', 'Battery score')}{' '}
-            <span style={{ color: currentStats.batteryFriendlyGrade.color }} className="font-semibold">
+            <Text as="span" weight="semibold" color="secondary">
               {currentStats.batteryFriendlyGrade.label}
-            </span>
+            </Text>
           </span>
         </>
       )}
@@ -490,7 +603,7 @@ export default function ChargingListPage() {
           <span className="opacity-50">·</span>
           <span>
             {t('charging.mostCommon', 'Most common start: {{hour}}', {
-              hour: formatHour(currentStats.mostCommonStartHour),
+              hour: formatHour(currentStats.mostCommonStartHour, unitPrefs.locale),
             })}
           </span>
         </>
@@ -498,39 +611,37 @@ export default function ChargingListPage() {
     </span>
   ) : null;
 
-  /* ── Collection pills ────────────────────────────────────────── */
-  const collectionPills: PillItem[] = useMemo(() => [
-    { key: 'all',          label: t('charging.coll.all', 'All'),                count: dateFilteredSessions.length, accent: 'cyan',   icon: <ListIcon className="h-3 w-3" /> },
-    { key: 'home',         label: t('charging.coll.home', 'Home'),              count: homeSessions.length,         accent: 'green',  icon: <Home className="h-3 w-3" /> },
-    { key: 'supercharger', label: t('charging.coll.supercharger', 'Supercharger'), count: scSessions.length,        accent: 'red',    icon: <Bolt className="h-3 w-3" /> },
-    { key: 'dc',           label: t('charging.coll.dc', 'DC Fast'),             count: dcSessions.length,           accent: 'amber',  icon: <Zap className="h-3 w-3" /> },
-    { key: 'free',         label: t('charging.coll.free', 'Free'),              count: freeSessions.length,         accent: 'green',  icon: <Sun className="h-3 w-3" /> },
-    { key: 'anomalies',    label: t('charging.coll.anomalies', 'Anomalies'),    count: anomalies.length,            accent: 'red',    icon: <AlertTriangle className="h-3 w-3" /> },
-    { key: 'notable',      label: t('charging.coll.notable', 'Notable'),        count: notable.length,              accent: 'purple', icon: <Star className="h-3 w-3" /> },
-    { key: 'tagged',       label: t('charging.coll.tagged', 'Tagged'),          count: 0,                           accent: 'blue',   icon: <Tag className="h-3 w-3" />, disabled: true },
-  ], [t, dateFilteredSessions.length, homeSessions.length, scSessions.length, dcSessions.length, freeSessions.length, anomalies.length, notable.length]);
-
-  const collectionLabel = collectionPills.find((p) => p.key === collection)?.label ?? 'All';
+  const collectionLabels: Record<Collection, string> = {
+    all: t('charging.coll.all', 'All'),
+    home: t('charging.coll.home', 'Home'),
+    supercharger: t('charging.coll.supercharger', 'Supercharger'),
+    dc: t('charging.coll.dc', 'DC fast'),
+    free: t('charging.coll.free', 'Free'),
+    anomalies: t('charging.coll.anomalies', 'Anomalies'),
+    notable: t('charging.coll.notable', 'Notable'),
+    tagged: t('charging.coll.tagged', 'Tagged'),
+  };
+  const collectionLabel = collectionLabels[collection];
 
   /* ── Sticky summary ──────────────────────────────────────────── */
   const stickySummary = (
     <>
-      <span className="text-[var(--text-secondary)] truncate">
-        {t('charging.list.title', 'Charging Sessions')}
-      </span>
+      <Text as="span" color="secondary" className="truncate">
+        {t('charging.list.title', 'Charging sessions')}
+      </Text>
       <span className="opacity-50">·</span>
       <span className="truncate">{periodLabel}</span>
       <span className="opacity-50">·</span>
-      <span className="text-[var(--text-primary)] font-medium">{collectionLabel}</span>
+      <Text as="span" color="primary" weight="medium">{collectionLabel}</Text>
       <span className="opacity-50">·</span>
       <span>{fmtCompact(filteredSessions.length)} {t('charging.results', 'results')}</span>
       {currentStats.batteryFriendlyGrade.label !== '—' && (
         <>
           <span className="opacity-50">·</span>
           <span>{t('charging.avgScore', 'avg')}{' '}
-            <span style={{ color: currentStats.batteryFriendlyGrade.color }} className="font-semibold">
+            <Text as="span" weight="semibold" color="secondary">
               {currentStats.batteryFriendlyGrade.label}
-            </span>
+            </Text>
           </span>
         </>
       )}
@@ -549,37 +660,267 @@ export default function ChargingListPage() {
   /* ── Conditional sections ─ pre-computed inputs ──────────────── */
   const acDcBreakdown = useMemo(() => sessions ? computeAcDcBreakdown(sessions) : null, [sessions]);
   const startLevelDist = useMemo(() => sessions ? computeStartLevelDist(sessions) : [], [sessions]);
-  const efficiencyStats = useMemo(() => sessions ? computeEfficiencyStats(sessions) : null, [sessions]);
+  const chargeRateStats = useMemo(() => sessions ? computeChargeRateStats(sessions) : null, [sessions]);
   const chargerSpecs = useMemo(() => sessions ? computeChargerSpecs(sessions) : null, [sessions]);
+  const interruptionAnomalies = anomalies.filter(
+    (anomaly) => anomaly.kind === 'telemetry_gap' || anomaly.kind === 'bad_power',
+  );
+  const reliabilityAnomalies = anomalies.filter(
+    (anomaly) =>
+      anomaly.kind === 'telemetry_gap'
+      || anomaly.kind === 'bad_power'
+      || anomaly.kind === 'trickle',
+  );
+  const reliabilityIssueSessions = new Set(
+    reliabilityAnomalies.map((anomaly) => anomaly.session.id),
+  ).size;
+  const reliabilityPct = currentStats.count > 0
+    ? Math.max(0, Math.round(
+        ((currentStats.count - reliabilityIssueSessions) / currentStats.count) * 100,
+      ))
+    : null;
+  const blendedCostPerKwh = blendedRecordedCostPerKwh(dateFilteredSessions);
+  const hasRecordedCosts = dateFilteredSessions.some(
+    (session) => session.cost_decimal != null && Number.isFinite(session.cost_decimal),
+  );
+  const postureCurrent = !asOf && isVehicleStateFieldCurrent(vehicleStateQuery.data, 'is_charging');
+  const batteryCurrent = !asOf && isVehicleStateFieldCurrent(vehicleStateQuery.data, 'battery_level');
+  const isChargingNow = postureCurrent && liveState?.is_charging === true;
+  const hasChargingPosture = typeof liveState?.is_charging === 'boolean';
+  const departureBatteryPct = liveState?.battery_level;
+  const numericBriefMetrics = useOperationalMetrics([
+    { metricId: 'percent', occurrenceId: 'departure', rawValue: departureBatteryPct,
+      display: { formatter: raw => ({ value: fmtInt(raw), unit: '%' }) } },
+    { metricId: 'currency', occurrenceId: 'cost', rawValue: hasRecordedCosts ? currentStats.totalCost : null,
+      display: { formatter: raw => ({ value: formatCurrency(raw), unit: '' }) } },
+    { metricId: 'count', occurrenceId: 'interruptions',
+      rawValue: chargingState.hasData ? interruptionAnomalies.length : null,
+      display: { formatter: raw => ({ value: String(raw), unit: '' }) } },
+    { metricId: 'percent', occurrenceId: 'reliability', rawValue: historyAvailable ? reliabilityPct : null,
+      display: { formatter: raw => ({ value: t('operations.charging.reliabilityValue',
+        '{{value}}% clear', { value: fmtInt(raw) }), unit: '' }) } },
+  ]);
+  const timeToTarget = isChargingNow && isVehicleStateFieldCurrent(vehicleStateQuery.data, 'time_to_full_charge')
+    && (liveState?.time_to_full_charge ?? 0) > 0
+    ? formatDurationMinutes((liveState?.time_to_full_charge ?? 0) * 60)
+    : null;
+  const chargingAttention: OperationalAttention[] = [
+    ...(postureCurrent && batteryCurrent && liveState?.is_charging === false && liveState.battery_level != null && liveState.battery_level < 20
+      ? [{
+          key: 'departure-readiness',
+          title: t(
+            'operations.charging.departureAttentionTitle',
+            'Departure charge is below 20%',
+          ),
+          description: t(
+            'operations.charging.departureAttentionDescription',
+            'Charge before the next departure or confirm that the planned route is within the available range.',
+          ),
+          tone: 'danger' as const,
+        }]
+      : []),
+    ...anomalies.slice(0, 4).map((anomaly): OperationalAttention => ({
+        key: `charging-${anomaly.session.id}-${anomaly.kind}`,
+        title: anomaly.message,
+        description: t(
+          'operations.charging.anomalyDescription',
+          'Review the session evidence and charger conditions before the pattern repeats.',
+        ),
+        tone: anomaly.kind === 'telemetry_gap' || anomaly.kind === 'bad_power'
+          ? 'danger'
+          : 'warning',
+      })),
+    ...(historyAvailable && currentStats.count === 0
+      ? [{
+          key: 'charging-empty',
+          title: t('operations.charging.noDataTitle', 'No charging activity in this window'),
+          description: t(
+            'operations.charging.noDataDescription',
+            'Choose a wider analysis window or complete a charging session.',
+          ),
+          tone: 'info' as const,
+        }]
+      : []),
+  ];
+  const narrativeEvidence: OperationalNarrative['evidence'] = (
+    anomalies.length > 0 ? anomalies.map((anomaly) => anomaly.session) : dateFilteredSessions
+  )
+    .slice(0, 5)
+    .map((session) => {
+      const anomaly = anomalyById.get(session.id);
+      return {
+        id: `charging-session-${session.id}`,
+        summary:
+          anomaly?.message
+          ?? t(
+            'operations.charging.narrative.sessionSummary',
+            '{{date}}: {{energy}} added at {{place}}.',
+            {
+              date: session.started_at,
+              energy: formatEnergy(session.total_energy_added_wh ?? 0),
+              place:
+                session.start_place
+                ?? t('operations.charging.narrative.unknownPlace', 'an unrecorded location'),
+            },
+          ),
+        observedAt: session.started_at,
+        provenance: {
+          source: t('operations.charging.sessionsSource', 'Charging sessions'),
+          recordId: String(session.id),
+          method: anomaly
+            ? t(
+                'operations.charging.narrative.anomalyMethod',
+                'Session matched a deterministic telemetry, power, duration, or cost exception rule.',
+              )
+            : t(
+                'operations.charging.narrative.sessionMethod',
+                'Direct charging-session energy, time, and location record.',
+              ),
+        },
+      };
+    });
+  const narrative: OperationalNarrative = {
+    whatChanged: !historyAvailable
+      ? historyPending ? t('common.loading', 'Loading...') : t('common.unavailable', 'Unavailable')
+      : t(
+      'operations.charging.narrative.whatChanged',
+      '{{sessions}} sessions delivered {{energy}} in the selected window; {{exceptions}} require review.',
+      {
+        sessions: currentStats.count,
+        energy: formatEnergy(currentStats.totalEnergyWh),
+        exceptions: anomalies.length,
+      },
+    ),
+    whyItMatters: t(
+      'operations.charging.narrative.impact',
+      'Current charge posture and repeated session exceptions affect departure readiness, cost visibility, and charger confidence.',
+    ),
+    confidence: {
+      label:
+        currentStats.count > 0 && chargingState.status === 'ok' && postureCurrent && batteryCurrent && !vehicleStateQuery.isError
+          ? 'high'
+          : currentStats.count > 0 || liveState != null
+            ? 'medium'
+            : 'low',
+      score: null,
+      basis: [
+        historyAvailable ? t(
+          'operations.charging.narrative.sessionBasis',
+          '{{count}} sessions were evaluated in the active period.',
+          { count: currentStats.count },
+        ) : historyPending ? t('common.loading', 'Loading...') : t('common.unavailable', 'Unavailable'),
+        vehicleStateDataState.refreshError != null
+          ? t(
+              'operations.charging.narrative.liveRetainedBasis',
+              'Charging and battery state is retained from the last successful vehicle-state read; its refresh has not recovered.',
+            )
+          : vehicleStateDataState.fatalError != null || !postureCurrent || !batteryCurrent
+          ? t(
+              'operations.charging.narrative.liveLimitedBasis',
+              'Live charging and battery state could not be resolved.',
+            )
+          : t(
+              'operations.charging.narrative.liveBasis',
+              'Current charging and battery state comes from the live vehicle-state record.',
+            ),
+      ],
+    },
+    likelyCause: null,
+    recommendedResponse:
+      chargingAttention[0]?.description
+      ?? t(
+        'operations.charging.narrative.monitorResponse',
+        'No immediate response is indicated; continue monitoring departure readiness and session exceptions.',
+      ),
+    limitations: [
+      t(
+        'operations.charging.efficiencyNotMeasuredDetail',
+        'Independent wall-input and battery-retained energy are not present in the session contract; delivery rate is shown below instead.',
+      ),
+      t(
+        'operations.charging.narrative.reliabilityLimitation',
+        'The clear-session ratio is an exception heuristic, not a charger-uptime service level.',
+      ),
+      ...(vehicleStateDataState.refreshError != null
+        ? [
+            t(
+              'operations.charging.narrative.liveRetainedLimitation',
+              'Departure readiness uses retained battery state until the live vehicle-state refresh recovers.',
+            ),
+          ]
+        : vehicleStateDataState.fatalError != null || !postureCurrent || !batteryCurrent
+        ? [
+            t(
+              'operations.charging.narrative.liveLimitation',
+              'Departure readiness is incomplete while live vehicle state is unavailable.',
+            ),
+          ]
+        : []),
+      t(
+        'operations.charging.narrative.causeLimitation',
+        'Session patterns do not establish whether the vehicle, charger, site, or network caused an exception.',
+      ),
+    ],
+    evidence: narrativeEvidence,
+    provenance: [
+      {
+        source: t('operations.charging.liveStateSource', 'Live vehicle state'),
+        method: t(
+          'operations.charging.narrative.liveMethod',
+          'Provides current battery level, charging state, and estimated time to target.',
+        ),
+      },
+      {
+        source: t('operations.charging.sessionsSource', 'Charging sessions'),
+        method: t(
+          'operations.charging.narrative.historyMethod',
+          'Evaluates recorded sessions for energy, cost, duration, power, and telemetry exceptions.',
+        ),
+      },
+    ],
+  };
 
   /* ── Defensive: no vehicle ──────────────────────────────────── */
   if (vehicleId == null) {
-    return <NoVehicleSelected pageTitle={t('charging.list.title', 'Charging Sessions')} />;
+    return <NoVehicleSelected pageTitle={t('charging.list.title', 'Charging sessions')} />;
   }
 
+  const previewFrom = localDayKey(previewSession?.started_at, tz);
+  const previewTo = localDayKey(
+    previewSession?.ended_at ?? previewSession?.started_at,
+    tz,
+  ) ?? previewFrom;
+  const renderSession = (session: ChargingSession) => (
+    <StaggerItem key={session.id}>
+      <ChargingSessionCard
+        session={session}
+        toDistanceDisplay={toDistanceDisplay}
+        distanceUnit={distanceUnit}
+        selected={bulkSelected.has(session.id)}
+        onToggleSelect={toggleSessionSelected}
+        anomaly={anomalyById.get(session.id)}
+        density={density === 'compact' ? 'compact' : 'comfortable'}
+        onPreview={setPreviewSession}
+      />
+    </StaggerItem>
+  );
+
   return (
-    <PageContainer
-      title={t('charging.list.title', 'Charging Sessions')}
-      subtitle={t('charging.list.subtitle', 'Cost, charger type, energy patterns, and battery-friendly scoring')}
+    <PageLayout
+      compactHeader
+      title={t('charging.list.title', 'Charging sessions')}
+      subtitle={t(
+        'charging.list.subtitle',
+        'Live readiness, cost exposure, charger behavior, and charging history',
+      )}
       copyLink
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start: startDate, end: endDate }}
-            onChange={(r) => {
-              setUrlBatch({ from: r.start, to: r.end, page: null });
-            }}
-            align="end"
-            triggerTestId="charging-list-range"
-          />
-          <DataFreshnessAuto query={chargingQuery} />
-          <SavedViewMenu
-            route="/charging"
-            currentQuery={savedView.currentQuery}
-            onApply={savedView.apply}
-          />
-        </div>
+      query={[chargingQuery, vehicleStateQuery]}
+      overflowActions={
+        <SavedViewMenu
+          route="/charging"
+          currentQuery={savedView.currentQuery}
+          onApply={savedView.apply}
+        />
       }
     >
       <PullToRefresh onRefresh={async () => { await refetch(); }}>
@@ -591,29 +932,44 @@ export default function ChargingListPage() {
           {stickySummary}
         </PageHeaderSticky>
 
-        <QueryError error={error as Error} onRetry={refetch} />
+        {chargingState.status === 'initialFailure' ? (
+          <QueryError error={chargingState.fatalError} onRetry={refetch} />
+        ) : (
+          <StaleRefreshWarning
+            state={chargingState}
+            label={t('charging.list.title', 'Charging sessions')}
+          />
+        )}
+        <StaleRefreshWarning
+          state={vehicleStateDataState}
+          label={t('operations.charging.liveStateSource', 'Live vehicle state')}
+        />
+        {vehicleStateDataState.fatalError != null && (
+          <DataStateNotice
+            state="partial"
+            title={t(
+              'operations.charging.liveStateUnavailableTitle',
+              'Live charging and departure state are unavailable',
+            )}
+          >
+            {t(
+              'operations.charging.liveStateUnavailableDescription',
+              'Charging history and cost analysis remain available, but current battery and charging posture could not be resolved.',
+            )}
+          </DataStateNotice>
+        )}
+
 
         {/* Search + active filter chips */}
         <FadeIn>
-          <FilterBar>
-            <div className="relative w-full sm:w-[28rem]">
-              <SearchInput
-                value={search}
-                onChange={(v) => { setUrlBatch({ q: v || null, page: null }); }}
-                placeholder={t('charging.searchPlaceholder', 'Search charging — try "charger:home", "cost:>5", "kwh:>20", "Costco"')}
-                className="w-full"
-                historyScope="charging"
-              />
-              {isSearchPending && (
-                <span
-                  role="status"
-                  aria-live="polite"
-                  aria-label={t('filter.pending', 'Filtering…')}
-                  className="pointer-events-none absolute right-9 top-1/2 -translate-y-1/2 inline-block h-3 w-3 rounded-full border-2 border-cyan-400/40 border-t-cyan-400 animate-spin"
-                />
-              )}
-            </div>
-          </FilterBar>
+          <section aria-label={t('charging.section.filters', 'Search and filters')}>
+          {!isDesktopEvidence && <FilterBar>
+            <ChargingSearchControl
+              value={search}
+              onChange={(value) => setUrlBatch({ q: value || null, page: null })}
+              pending={isSearchPending}
+            />
+          </FilterBar>}
           <ActiveFilterChips
             className="mt-3"
             filters={
@@ -630,249 +986,136 @@ export default function ChargingListPage() {
                   value: collectionLabel,
                   onRemove: () => { setUrlBatch({ coll: null, page: null }); },
                 } satisfies FilterChipDescriptor : null,
+                hasValueFilters ? {
+                  key: 'grid_values',
+                  label: t('table.filter.values', 'Available values'),
+                  value: fmtInt(Object.keys(valueFilter.selections).length),
+                  onRemove: () => { setUrlBatch({ grid_values: null, page: null }); },
+                } satisfies FilterChipDescriptor : null,
               ].filter(Boolean) as FilterChipDescriptor[]) as readonly FilterChipDescriptor[]
             }
             onClearAll={() => {
-              setUrlBatch({ q: null, coll: null, page: null });
+              setUrlBatch({ q: null, coll: null, grid_values: null, page: null });
             }}
           />
+          </section>
         </FadeIn>
 
         {/* Overview KPI card */}
+        <div className="grid min-w-0 grid-cols-1 gap-4">
         <FadeIn>
-          {currentStats.count > 0 ? (
-            <KpiOverviewCard
-              id="charging-overview"
-              testId="charging-overview"
-              header={{
-                title: t('charging.overview', 'Overview'),
-                currentLabel: periodLabel,
-                comparisonLabel: priorLabel,
-              }}
-              kpis={
-                <>
-                  <MetricCard
-                    label={t('charging.totalSessions', 'Sessions')}
-                    value={fmtCompact(currentStats.count)}
-                    color="cyan"
-                    delta={priorHasData ? {
-                      metric: 'trip_count',
-                      previous: priorStats!.count,
-                      current: currentStats.count,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                  <MetricCard
-                    label={t('charging.totalEnergy', 'Energy (kWh)')}
-                    value={fmtCompact(currentStats.totalEnergyWh / 1000, 10000)}
-                    color="green"
-                    delta={priorHasData ? {
-                      metric: 'energy_consumed',
-                      previous: priorStats!.totalEnergyWh / 1000,
-                      current: currentStats.totalEnergyWh / 1000,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                  <MetricCard
-                    label={t('charging.totalCost', 'Cost')}
-                    value={formatCurrency(currentStats.totalCost)}
-                    color="red"
-                    delta={priorHasData ? {
-                      metric: 'cost',
-                      previous: priorStats!.totalCost,
-                      current: currentStats.totalCost,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                  <MetricCard
-                    label={t('charging.avgRate', 'Avg rate (kW)')}
-                    value={currentStats.avgRateKw != null ? fmtNumber(currentStats.avgRateKw) : '—'}
-                    color="purple"
-                    delta={priorHasData && currentStats.avgRateKw != null && priorStats!.avgRateKw != null ? {
-                      metric: { direction: 'neutral' },
-                      previous: priorStats!.avgRateKw,
-                      current: currentStats.avgRateKw,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                  <MetricCard
-                    label={t('charging.avgDuration', 'Avg duration')}
-                    value={currentStats.avgDurationMin != null ? formatDurationMinutes(currentStats.avgDurationMin) : '—'}
-                    color="blue"
-                    delta={priorHasData && currentStats.avgDurationMin != null && priorStats!.avgDurationMin != null ? {
-                      metric: { direction: 'neutral' },
-                      previous: priorStats!.avgDurationMin,
-                      current: currentStats.avgDurationMin,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                  <MetricCard
-                    label={t('charging.avgPower', 'Avg power (kW)')}
-                    value={currentStats.avgPowerW != null ? fmtNumber(currentStats.avgPowerW / 1000) : '—'}
-                    color="amber"
-                    delta={priorHasData && currentStats.avgPowerW != null && priorStats!.avgPowerW != null ? {
-                      metric: { direction: 'neutral' },
-                      previous: priorStats!.avgPowerW / 1000,
-                      current: currentStats.avgPowerW / 1000,
-                      display: 'percent',
-                    } : undefined}
-                  />
-                </>
-              }
-              secondary={secondaryLine}
-              footer={anomalyFooter}
-            />
-          ) : (
-            <GlassPanel className="p-6">
-              <EmptyState
-                /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                message={t('charging.noStatsRange', 'No charging sessions in this range')}
-              />
-            </GlassPanel>
-          )}
+          <section aria-label={t('charging.section.overview', 'Overview')}>
+          <ChargingOverviewStats
+            stats={currentStats}
+            priorStats={priorStats}
+            priorHasData={priorHasData}
+            hasRecordedCosts={hasRecordedCosts}
+            period={{
+              kind: 'analysis', label: periodLabel, start: startInstant,
+              endExclusive: endInstantExclusive, timezone: tz, completeness: 'unknown',
+              provenance: t('charging.grid.loadedWindow', 'Search, collections, and exports cover up to {{count}} loaded sessions in this range.', { count: 500 }),
+            }}
+            priorLabel={priorLabel}
+            loading={isLoading}
+            retained={chargingState.status === 'stale' || chargingState.isRefreshing}
+            error={chargingState.fatalError}
+            onRetry={refetch}
+            secondary={secondaryLine}
+            footer={anomalyFooter}
+          />
+          </section>
         </FadeIn>
 
         {/* Trend chart */}
-        {currentStats.count > 0 && (
           <FadeIn>
-            <MetricSwitcherChart
+            <section aria-label={t('charging.section.trend', 'Charging over time')}>
+            <Caption>{t('charging.grid.loadedWindow', 'Search, collections, and exports cover up to {{count}} loaded sessions in this range.', { count: 500 })}</Caption>
+            {isLoading ? (
+              <GlassPanel className="p-4">
+                <SectionTitle>{t('charging.overTime', 'Charging over time')}</SectionTitle>
+                <Skeleton className="mt-3 h-52" />
+              </GlassPanel>
+            ) : chargingState.fatalError != null ? (
+              <GlassPanel className="p-4">
+                <SectionTitle>{t('charging.overTime', 'Charging over time')}</SectionTitle>
+                <QueryError error={chargingState.fatalError} onRetry={refetch} />
+              </GlassPanel>
+            ) : <MetricSwitcherChart
               title={t('charging.overTime', 'Charging over time')}
-              ariaLabel={t('charging.overTime.aria', 'Charging over time chart with metric switcher')}
+              ariaLabel={t('charging.overTimeAria', 'Charging over time chart with metric switcher')}
               series={trendSeries}
               metrics={trendMetricsConfig}
               activeMetric={trendMetric}
               onMetricChange={(k) => setTrendMetric(k as ChargingTrendMetric)}
               formatXTick={formatChartXTick}
-              emptyMessage={t('charging.overTime.empty', 'No data for this metric in the selected range')}
+              emptyMessage={t('charging.overTimeEmpty', 'No data for this metric in the selected range')}
               testId="charging-trend-chart"
-            />
+            />}
+            </section>
           </FadeIn>
+        </div>
+
+        {/* Session list — full-width detail band */}
+        {(valueFilter.invalid || (!isDesktopEvidence && hasValueFilters)) && (
+          <InlineCallout
+            variant={valueFilter.invalid ? 'warning' : 'info'}
+            action={{ label: t('table.filter.clear', 'Clear'), onClick: () => setUrlBatch({ grid_values: null, page: null }) }}
+          >
+            {valueFilter.invalid
+              ? t('table.filter.invalidValues', 'This saved value filter is invalid. Clear it to reset.')
+              : t('table.filter.mobileValues', 'Column value filters are active. Open the desktop grid to edit them, or clear them here.')}
+          </InlineCallout>
         )}
-
-        {/* Collections */}
-        <FadeIn>
-          <PillFilterBar
-            items={collectionPills}
-            activeKey={collection}
-            onChange={(k) => setUrlBatch({ coll: k === 'all' ? null : k, page: null })}
-            ariaLabel={t('charging.collections.aria', 'Filter charging sessions by collection')}
-            testId="charging-collections"
-          />
-        </FadeIn>
-
-        {/* Conditional analytical sections, each gated by a threshold */}
-        {sessions && (
-          <>
-            {/* AC vs DC overview — even small datasets benefit */}
-            {acDcBreakdown && (acDcBreakdown.ac.count + acDcBreakdown.dc.count >= THRESHOLD_AC_DC) ? (
-              <FadeIn delay={0.05}><AcDcStatsPanel breakdown={acDcBreakdown} /></FadeIn>
-            ) : null}
-
-            {/* Battery start-level distribution — needs ≥ 5 sessions to be meaningful */}
-            {startLevelDist.length > 0 && sessions.length >= THRESHOLD_BATTERY_DIST ? (
-              <FadeIn delay={0.07}><BatteryLevelChart data={startLevelDist} /></FadeIn>
-            ) : sessions.length > 0 && sessions.length < THRESHOLD_BATTERY_DIST ? (
-              <FadeIn delay={0.07}>
-                <EmptyStateThreshold
-                  currentCount={sessions.length}
-                  threshold={THRESHOLD_BATTERY_DIST}
-                  itemNoun={t('charging.itemNoun', 'sessions')}
-                  sectionLabel={t('charging.section.batteryDist', 'Battery start-level distribution')}
-                  description={t('charging.section.batteryDistDesc', 'See where you typically start charging.')}
-                />
-              </FadeIn>
-            ) : null}
-
-            {/* Efficiency panel — always renders when present (lifetime stats) */}
-            {efficiencyStats && (
-              <FadeIn delay={0.09}><EfficiencyPanel stats={efficiencyStats} /></FadeIn>
+        <FadeIn delay={0.2}>
+          <section
+            aria-label={t('charging.section.sessions', 'All charging sessions')}
+            className="space-y-3"
+            data-tour="charging-list"
+          >
+            {!isDesktopEvidence && sortedSessions.length > 0 && (
+              <div className="flex flex-col items-start justify-between gap-2 sm:flex-row sm:items-center">
+                <SectionTitle className="flex items-center gap-2">
+                  <Icon icon={Plug} size="md" className="text-[var(--text-secondary)]" />
+                  {t('charging.allSessions', 'All sessions')}
+                  <Text as="span" size="xs" weight="regular" color="muted">
+                    ({fmtCompact(sortedSessions.length)})
+                  </Text>
+                </SectionTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <SortControl<SortField>
+                    field={sortBy}
+                    direction={sortDesc ? 'desc' : 'asc'}
+                    options={sortOptions}
+                    onFieldChange={setSortBy}
+                    onDirectionChange={(d: SortDirection) => setSortDesc(d === 'desc')}
+                    testId="charging-sort"
+                  />
+                  <span className="mx-1 h-4 w-px bg-[var(--surface-2)]" aria-hidden="true" />
+                  <DensityToggle
+                    value={density}
+                    onChange={setDensity}
+                    options={['compact', 'comfortable']}
+                    testId="charging-density"
+                  />
+                  <span className="mx-1 h-4 w-px bg-[var(--surface-2)]" aria-hidden="true" />
+                  <ListExportMenu
+                    onExportCsv={handleExportCsv}
+                    onExportJson={handleExportJson}
+                    selectedCount={bulkSelected.size}
+                    visibleCount={sortedSessions.length}
+                    testId="charging-export"
+                  />
+                </div>
+              </div>
+            )}
+            {!isDesktopEvidence && (
+              <Caption>{t('charging.grid.loadedWindow', 'Search, collections, and exports cover up to {{count}} loaded sessions in this range.', { count: 500 })}</Caption>
             )}
 
-            {/* Charger specs — needs ≥ 5 to compare */}
-            {chargerSpecs && sessions.length >= THRESHOLD_SPECS ? (
-              <FadeIn delay={0.11}><ChargerSpecsPanel specs={chargerSpecs} /></FadeIn>
-            ) : sessions.length > 0 && sessions.length < THRESHOLD_SPECS ? (
-              <FadeIn delay={0.11}>
-                <EmptyStateThreshold
-                  currentCount={sessions.length}
-                  threshold={THRESHOLD_SPECS}
-                  itemNoun={t('charging.itemNoun', 'sessions')}
-                  sectionLabel={t('charging.section.specs', 'Charger specs breakdown')}
-                />
-              </FadeIn>
-            ) : null}
-
-            {/* Optimizer + heatmap — needs ≥ 10 sessions for patterns */}
-            {optimizer && sessions.length >= THRESHOLD_OPTIMIZER ? (
-              <OptimizerSection optimizer={optimizer} />
-            ) : sessions.length > 0 && sessions.length < THRESHOLD_OPTIMIZER ? (
-              <FadeIn delay={0.13}>
-                <EmptyStateThreshold
-                  currentCount={sessions.length}
-                  threshold={THRESHOLD_OPTIMIZER}
-                  itemNoun={t('charging.itemNoun', 'sessions')}
-                  sectionLabel={t('charging.section.optimizer', 'Cost optimizer & heatmap')}
-                  description={t('charging.section.optimizerDesc', 'Smart scheduling recommendations require pattern recognition.')}
-                />
-              </FadeIn>
-            ) : null}
-          </>
-        )}
-
-        {/* List controls bar */}
-        {sortedSessions.length > 0 ? (
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 mb-3" data-tour="charging-list">
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <Plug className="h-4 w-4 text-emerald-400" />
-              {t('charging.allSessions', 'All sessions')}
-              <span className="text-xs font-normal text-[var(--text-muted)]">
-                ({fmtCompact(sortedSessions.length)})
-              </span>
-            </h3>
-            <div className="flex items-center gap-2 flex-wrap">
-              <SortControl<SortField>
-                field={sortBy}
-                direction={sortDesc ? 'desc' : 'asc'}
-                options={sortOptions}
-                onFieldChange={setSortBy}
-                onDirectionChange={(d: SortDirection) => setSortDesc(d === 'desc')}
-                testId="charging-sort"
-              />
-              <span className="mx-1 h-4 w-px bg-[var(--surface-2)]" />
-              <DensityToggle
-                value={density}
-                onChange={setDensity}
-                options={['compact', 'comfortable']}
-                testId="charging-density"
-              />
-              <span className="mx-1 h-4 w-px bg-[var(--surface-2)]" />
-              <ListExportMenu
-                onExportCsv={handleExportCsv}
-                onExportJson={handleExportJson}
-                selectedCount={bulkSelected.size}
-                visibleCount={sortedSessions.length}
-                testId="charging-export"
-              />
-            </div>
-          </div>
-        ) : !isLoading && (
-          <EmptyState /* no-action: transient empty state — no specific recovery available */
-            icon={<Activity className="h-8 w-8 opacity-20" />}
-            message={t('common.noData', 'No data available')}
-            className="py-8"
-          />
-        )}
-
-        {/* Session list */}
-        {isLoading ? (
-          <div className="space-y-3">
-            {[1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-20" />)}
-          </div>
-        ) : paginatedSessions.length > 0 ? (
-          <>
             <BulkActionsToolbar
               selectedIds={Array.from(bulkSelected)}
               total={filteredSessions.length}
+              selectionScope="filtered"
               onClear={clearBulk}
               actions={bulkActions}
               itemNoun={{
@@ -880,63 +1123,482 @@ export default function ChargingListPage() {
                 other: t('bulk.noun.session_other', 'sessions'),
               }}
             />
-            <StaggerContainer>
-              <DateGroupedList
-                groups={groupedSessions}
-                itemKey={(s) => s.id}
-                renderItem={(s) => (
-                  <StaggerItem>
-                    <ChargingSessionCard
-                      session={s}
-                      toDistanceDisplay={toDistanceDisplay}
-                      distanceUnit={distanceUnit}
-                      selected={bulkSelected.has(s.id)}
-                      onToggleSelect={toggleSessionSelected}
-                      anomaly={anomalyById.get(s.id)}
-                      density={density === 'compact' ? 'compact' : 'comfortable'}
-                    />
-                  </StaggerItem>
-                )}
+            {isDesktopEvidence && !isLoading && historyAvailable && (
+              <ChargingEvidenceTable
+                sessions={paginatedSessions}
+                availableSessions={dateFilteredSessions}
+                valueSelections={valueFilter.selections}
+                invalidValueSelection={valueFilter.invalid}
+                onValueSelectionChange={changeValueSelection}
+                onValueFilterClear={clearValueFilter}
+                timezone={tz}
+                selectedIds={bulkSelected}
+                onSelectionChange={setBulkSelected}
+                onPreview={setPreviewSession}
+                anomalies={anomalyById}
+                sortBy={sortBy}
+                sortDir={sortDesc ? 'desc' : 'asc'}
+                onSort={(key) => {
+                  if (key === sortBy) setSortDesc(!sortDesc);
+                  else setUrlBatch({ sort: key, sort_desc: 'true', page: null });
+                }}
+                density={density === 'compact' ? 'compact' : 'comfortable'}
+                paginationControls={{
+                  page,
+                  pageSize,
+                  total: sortedSessions.length,
+                  onPageChange: setPage,
+                  onPageSizeChange: (size) => setUrlBatch({ size: String(size), page: null }),
+                }}
+                toolbarHeading={
+                  <div>
+                    <SectionTitle>{t('charging.allSessions', 'All sessions')} ({fmtCompact(sortedSessions.length)})</SectionTitle>
+                    <Caption>{t('charging.grid.loadedWindow', 'Search, collections, and exports cover up to {{count}} loaded sessions in this range.', { count: 500 })}</Caption>
+                  </div>
+                }
+                controls={{
+                  search: {
+                    value: search,
+                    onChange: (value) => setUrlBatch({ q: value || null, page: null }),
+                    pending: isSearchPending,
+                    placeholder: t('charging.searchPlaceholder', 'Search charging — try "charger:home", "cost:>5", "kwh:>20", "Costco"'),
+                    historyScope: 'charging',
+                  },
+                  density: { value: density, onChange: setDensity, options: ['compact', 'comfortable'], testId: 'charging-density' },
+                  exports: {
+                    onExportCsv: handleExportCsv,
+                    onExportJson: handleExportJson,
+                    selectedCount: bulkSelected.size,
+                    visibleCount: sortedSessions.length,
+                    testId: 'charging-export',
+                  },
+                }}
               />
-            </StaggerContainer>
-            <Pagination
-              page={page}
-              pageSize={pageSize}
-              total={sortedSessions.length}
-              onPageChange={setPage}
-              onPageSizeChange={(s) => { setUrlBatch({ size: String(s), page: null }); }}
-            />
-          </>
-        ) : !isLoading && (
-          <EmptyState
-            icon={<Battery className="h-8 w-8" />}
-            title={
-              collection !== 'all'
-                ? t('charging.emptyForCollection', 'No charging sessions in this view')
-                : t('charging.emptyTitle', 'No charging sessions yet')
-            }
-            message={
-              collection !== 'all'
-                ? t('charging.emptyForCollection.msg', 'Try switching to a different collection or clearing your filters.')
-                : t('charging.emptyMessage', 'Charging data will appear here once your vehicle records sessions.')
-            }
-            action={{
-              label: t('charging.empty.cta', 'Reset filters'),
-              onClick: () => {
-                setUrlBatch({ q: null, from: null, to: null, coll: null, sort: null, page: null });
-              },
-            }}
-          />
-        )}
+            )}
+            {isLoading ? (
+              <div className="space-y-3">
+                {[1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-20" />)}
+              </div>
+            ) : paginatedSessions.length > 0 ? (
+              <>
+                {!isDesktopEvidence && <StaggerContainer>
+                  {sortBy === 'date' ? <DateGroupedList
+                    groups={groupedSessions}
+                    itemKey={(s) => s.id}
+                    renderItem={renderSession}
+                  /> : <div className="space-y-3">{paginatedSessions.map(renderSession)}</div>}
+                </StaggerContainer>}
+                {!isDesktopEvidence && <Pagination
+                  page={page}
+                  pageSize={pageSize}
+                  total={sortedSessions.length}
+                  onPageChange={setPage}
+                  onPageSizeChange={(s) => { setUrlBatch({ size: String(s), page: null }); }}
+                />}
+              </>
+            ) : chargingState.fatalError != null ? (
+              <QueryError error={chargingState.fatalError} onRetry={refetch} />
+            ) : historyPending ? (
+              <Text color="secondary">{t('common.loading', 'Loading...')}</Text>
+            ) : (
+              <>
+                <EmptyState
+                  icon={<Battery className="h-8 w-8" />}
+                  title={
+                    hasListFilters
+                      ? t('charging.emptyForCollection', 'No charging sessions in this view')
+                      : t('charging.emptyTitle', 'No charging sessions yet')
+                  }
+                  message={
+                    hasListFilters
+                      ? t('charging.emptyForCollectionMessage', 'Try switching to a different collection or clearing your filters.')
+                      : t('charging.emptyMessage', 'Charging data will appear here once your vehicle records sessions.')
+                  }
+                  action={{
+                    label: t('charging.empty.cta', 'Reset filters'),
+                    onClick: () => {
+                      setUrlBatch({ q: null, from: null, to: null, coll: null, grid_values: null, sort: null, page: null });
+                    },
+                  }}
+                />
+                {/* HELP-02 — governed prerequisite + likely cause. Only for
+                    the unfiltered view; the filtered branch above already
+                    tells the user to clear filters. */}
+                {!hasListFilters && (
+                  <EmptyStateGuidanceDetails guidanceId="charging.list" className="mx-auto" />
+                )}
+              </>
+            )}
+          </section>
+        </FadeIn>
 
+        <OperationalBrief
+          compact
+          testId="charging-operational-brief"
+          eyebrow={t('operations.charging.eyebrow', 'Charging posture')}
+          title={t('operations.charging.title', 'Cost, reliability, and battery-friendly behavior')}
+          description={t(
+            'operations.charging.description',
+            'Current charging state, departure readiness, cost exposure, and charger behavior are paired with the selected session history.',
+          )}
+          statusLabel={
+            isChargingNow
+              ? t('operations.charging.statusCharging', 'Charging now')
+              : !historyAvailable || currentStats.count === 0
+              ? t('operations.status.awaitingData', 'Awaiting data')
+              : anomalies.length > 0 || vehicleStateQuery.isError || chargingState.status !== 'ok' || !postureCurrent || !batteryCurrent
+                ? t('operations.status.review', 'Review recommended')
+                : t('charging.brief.available', 'Source measurements available')
+          }
+          statusTone={
+            isChargingNow
+              ? 'info'
+              : !historyAvailable || currentStats.count === 0
+              ? 'neutral'
+              : anomalies.length > 0 || vehicleStateQuery.isError || chargingState.status !== 'ok' || !postureCurrent || !batteryCurrent
+                ? 'warning'
+                : 'success'
+          }
+          narrative={narrative}
+          scope={<Badge variant="neutral" size="sm">{periodLabel}</Badge>}
+          freshness={
+            <div className="flex flex-wrap items-center gap-2">
+              <DataProvenanceBadge
+                provenance={vehicleStateDataState.provenance}
+                status={vehicleStateDataState.status}
+                updatedAt={vehicleStateDataState.updatedAt}
+              />
+              <DataProvenanceBadge
+                provenance={chargingState.provenance}
+                status={chargingState.status}
+                updatedAt={chargingState.updatedAt}
+              />
+            </div>
+          }
+          metricColumns={3}
+          metrics={[
+            {
+              key: 'posture',
+              label: t('operations.charging.currentPosture', 'Current posture'),
+              value: vehicleStateQuery.isLoading
+                ? t('operations.charging.checkingLiveState', 'Checking')
+                : vehicleStateDataState.fatalError != null || !liveState || !hasChargingPosture
+                  ? t('common.unavailable', 'Unavailable')
+                  : liveState.is_charging === true
+                    ? t('operations.charging.chargingNow', 'Charging')
+                    : t('operations.charging.notCharging', 'Not charging'),
+              detail: vehicleStateDataState.fatalError != null || !hasChargingPosture || !postureCurrent
+                ? t(
+                    'operations.charging.currentPostureUnavailable',
+                    'Live state could not be resolved; session history remains available.',
+                  )
+                : departureBatteryPct == null
+                  ? t(
+                      'operations.charging.departureUnavailable',
+                      'Current battery state is required to assess near-term departure readiness.',
+                    )
+                : isChargingNow
+                  ? t(
+                      'operations.charging.currentPostureCharging',
+                      'Battery is at {{battery}}%{{eta}}.',
+                      {
+                        battery: fmtInt(departureBatteryPct),
+                        eta: timeToTarget
+                          ? t(
+                              'operations.charging.currentPostureEta',
+                              ' with {{duration}} to target',
+                              { duration: timeToTarget },
+                            )
+                          : '',
+                      },
+                    )
+                  : liveState
+                    ? t(
+                        'operations.charging.currentPostureIdle',
+                        'Latest battery state is {{battery}}%; the vehicle is not drawing charge.',
+                        { battery: fmtInt(departureBatteryPct) },
+                      )
+                    : t(
+                        'operations.charging.currentPostureMissing',
+                        'Live state has not arrived; session history remains available.',
+                      ),
+              tone: vehicleStateQuery.isLoading || vehicleStateDataState.fatalError != null || !liveState || !hasChargingPosture || !postureCurrent
+                ? 'neutral'
+                : isChargingNow
+                  ? 'info'
+                  : 'success',
+            },
+            {
+              ...numericBriefMetrics[0],
+              key: 'departure',
+              label: t('operations.charging.departureReadiness', 'Departure readiness'),
+              value: numericBriefMetrics[0].value,
+              detail: departureBatteryPct == null || !batteryCurrent
+                ? t(
+                    'operations.charging.departureUnavailable',
+                    'Current battery state is required to assess near-term departure readiness.',
+                  )
+                : timeToTarget
+                  ? t(
+                      'operations.charging.departureEta',
+                      'Estimated {{duration}} to the configured charge target.',
+                      { duration: timeToTarget },
+                    )
+                  : departureBatteryPct >= 40
+                    ? t(
+                        'operations.charging.departureReady',
+                        'Battery state supports near-term departure; confirm route range before leaving.',
+                      )
+                    : t(
+                        'operations.charging.departureLow',
+                        'Additional charging is recommended before the next departure.',
+                      ),
+              tone: departureBatteryPct == null || !batteryCurrent
+                ? 'neutral'
+                : departureBatteryPct < 20
+                  ? 'danger'
+                  : departureBatteryPct < 40
+                    ? 'warning'
+                    : 'success',
+            },
+            {
+              ...numericBriefMetrics[1],
+              key: 'cost',
+              loading: historyPending,
+              label: t('operations.charging.costExposure', 'Cost exposure'),
+              value: numericBriefMetrics[1].value,
+              detail: blendedCostPerKwh != null
+                ? t(
+                    'operations.charging.costExposureDetail',
+                    '{{rate}}/kWh blended across recorded charging energy.',
+                    { rate: formatCurrency(blendedCostPerKwh) },
+                  )
+                : t(
+                    'operations.charging.costExposureUnavailable',
+                    'A blended rate requires both recorded energy and cost.',
+                  ),
+              tone: 'neutral',
+            },
+            {
+              key: 'efficiency',
+              label: t('operations.charging.efficiency', 'Charging efficiency'),
+              value: t('operations.charging.efficiencyNotMeasured', 'Not measured'),
+              detail: t(
+                'operations.charging.efficiencyNotMeasuredDetail',
+                'Independent wall-input and battery-retained energy are not present in the session contract; delivery rate is shown below instead.',
+              ),
+              tone: 'neutral',
+            },
+            {
+              ...numericBriefMetrics[2],
+              key: 'interruptions',
+              loading: historyPending,
+              label: t('operations.charging.interruptions', 'Potential interruptions'),
+              value: numericBriefMetrics[2].value,
+              detail: t(
+                'operations.charging.interruptionsDetail',
+                'Sessions with a telemetry gap or sustained unexpectedly low DC power.',
+              ),
+              tone: !historyAvailable ? 'neutral' : interruptionAnomalies.length > 0 ? 'danger' : 'success',
+            },
+            {
+              ...numericBriefMetrics[3],
+              key: 'reliability',
+              loading: historyPending,
+              label: t('operations.charging.reliability', 'Charger reliability'),
+              value: numericBriefMetrics[3].value,
+              detail: t(
+                'operations.charging.reliabilityDetail',
+                'Share of sessions without telemetry gaps, sustained low power, or prolonged trickle behavior; not a charger-uptime SLA.',
+              ),
+              tone: reliabilityPct == null
+                ? 'neutral'
+                : reliabilityPct >= 95
+                  ? 'success'
+                  : reliabilityPct >= 80
+                    ? 'warning'
+                    : 'danger',
+            },
+          ]}
+          attention={chargingAttention}
+          provenance={t(
+            'operations.charging.provenance',
+            'Derived from live vehicle state, charging-session telemetry, configured cost data, and vehicle-local day boundaries.',
+          )}
+        />
+
+
+        <FadeIn>
+          <ChargeQueuePlanner />
+        </FadeIn>
+
+        <FadeIn delay={0.15}>
+          {chargingState.fatalError != null ? (
+            <section aria-label={t('charging.section.insights', 'Charging insights')} className="space-y-4">
+              <SectionTitle>{t('charging.insights.title', 'Charging insights')}</SectionTitle>
+              <QueryError error={chargingState.fatalError} onRetry={refetch} />
+              <section aria-label={t('charging.section.optimizer', 'Cost optimizer & heatmap')}>
+                {optimizerContent}
+              </section>
+            </section>
+          ) : <ChargingInsights
+            sessions={sessions}
+            loading={isLoading || historyPending}
+            optimizer={optimizerState.data}
+            optimizerContent={optimizerContent}
+            acDcBreakdown={acDcBreakdown}
+            startLevelDist={startLevelDist}
+            chargeRateStats={chargeRateStats}
+            chargerSpecs={chargerSpecs}
+          />}
+        </FadeIn>
+
+        <EntityPreviewDrawer
+          open={previewSession !== null}
+          onClose={() => setPreviewSession(null)}
+          eyebrow={t('charging.preview.eyebrow', 'Charging session')}
+          title={
+            previewSession?.start_place
+            ?? t('charging.preview.title', 'Session #{{id}}', {
+              id: previewSession?.id ?? '',
+            })
+          }
+          description={
+            previewSession
+              ? t('charging.preview.description', 'Started {{time}}', {
+                  time: formatDateTime(previewSession.started_at, { tz }),
+                })
+              : undefined
+          }
+          statusLabel={
+            previewSession?.live
+              ? t('charging.preview.active', 'Active')
+              : previewSession?.ended_at
+                ? t('charging.preview.completed', 'Completed')
+                : t('common.unknown', 'Unknown')
+          }
+          statusTone={previewSession?.live ? 'info' : previewSession?.ended_at ? 'success' : 'neutral'}
+          fields={
+            previewSession
+              ? [
+                  {
+                    key: 'duration',
+                    label: t('charging.duration', 'Duration'),
+                    value: durationMinutes(previewSession) > 0
+                      ? formatDurationMinutes(durationMinutes(previewSession))
+                      : '—',
+                  },
+                  {
+                    key: 'energy',
+                    label: t('operations.charging.deliveredEnergy', 'Delivered energy'),
+                    value: `${fmtNumber(convertEnergyFromSI(previewSession.total_energy_added_wh, 'kWh'))} kWh`,
+                  },
+                  {
+                    key: 'battery',
+                    label: t('charging.batteryChange', 'Battery change'),
+                    value: `${fmtNumber(previewSession.start_soc_pct)}% → ${
+                      previewSession.end_soc_pct != null
+                        ? `${fmtNumber(previewSession.end_soc_pct)}%`
+                        : '—'
+                    }`,
+                  },
+                  {
+                    key: 'cost',
+                    label: t('charging.totalCost', 'Cost'),
+                    value: previewSession.cost_decimal != null
+                      ? formatCurrency(previewSession.cost_decimal)
+                      : '—',
+                  },
+                  {
+                    key: 'peak-power',
+                    label: t('charging.preview.peakPower', 'Peak power'),
+                    value: previewSession.peak_power_w != null
+                      ? `${fmtNumber(convertPowerFromSI(previewSession.peak_power_w, 'kW'))} kW`
+                      : '—',
+                  },
+                  {
+                    key: 'charger',
+                    label: t('charging.preview.charger', 'Charger'),
+                    value: previewSession.charger_type
+                      ?? t('charging.chargerTypes.unknown', 'Unknown'),
+                  },
+                ]
+              : []
+          }
+          primaryAction={
+            previewSession
+              ? {
+                  label: t('charging.preview.openDetails', 'Open session details'),
+                  onClick: () => navigate(`/charging/${previewSession.id}`),
+                }
+              : undefined
+          }
+          relatedActions={
+            previewSession
+              ? [
+                  {
+                    key: 'vehicle',
+                    label: t('entityContext.vehicle', 'Vehicle'),
+                    to: `/vehicles/${previewSession.vehicle_id}`,
+                    icon: <Car className="h-4 w-4" aria-hidden="true" />,
+                  },
+                  {
+                    key: 'drives',
+                    label: t('entityContext.drives', 'Drive history'),
+                    to: buildContextHref('/drives', {
+                      from: previewFrom,
+                      to: previewTo,
+                    }),
+                    icon: <Route className="h-4 w-4" aria-hidden="true" />,
+                  },
+                  ...(previewSession.start_place
+                    ? [{
+                        key: 'location',
+                        label: t('entityContext.location', 'Charge location'),
+                        to: buildContextHref('/locations', {
+                          q: previewSession.start_place,
+                          from: previewFrom,
+                          to: previewTo,
+                        }),
+                        icon: <MapPin className="h-4 w-4" aria-hidden="true" />,
+                      }]
+                    : []),
+                  {
+                    key: 'alerts',
+                    label: t('entityContext.alerts', 'Alerts'),
+                    to: buildContextHref('/notifications/inbox', {
+                      from: previewFrom,
+                      to: previewTo,
+                    }),
+                    icon: <Bell className="h-4 w-4" aria-hidden="true" />,
+                  },
+                  {
+                    key: 'service',
+                    label: t('entityContext.service', 'Service history'),
+                    to: '/maintenance',
+                    icon: <Wrench className="h-4 w-4" aria-hidden="true" />,
+                  },
+                  {
+                    key: 'telemetry',
+                    label: t('entityContext.telemetry', 'Telemetry evidence'),
+                    to: buildContextHref('/signals', {
+                      from: previewFrom,
+                      to: previewTo,
+                      signals: ['ACChargingPower', 'DCChargingPower', 'BatteryLevel'],
+                    }),
+                    icon: <Activity className="h-4 w-4" aria-hidden="true" />,
+                  },
+                ]
+              : []
+          }
+        />
       </PullToRefresh>
-    </PageContainer>
+    </PageLayout>
   );
 }
 
-function formatHour(h: number): string {
-  if (h === 0) return '12 AM';
-  if (h === 12) return '12 PM';
-  if (h < 12) return `${h} AM`;
-  return `${h - 12} PM`;
+export function formatHour(h: number, locale = 'en-US'): string {
+  if (!Number.isInteger(h) || h < 0 || h > 23) return '—';
+  // This is an already-local hour bucket, not an instant to shift into another zone.
+  return formatTime(new Date(Date.UTC(2000, 0, 1, h)), { locale, tz: 'UTC' });
 }

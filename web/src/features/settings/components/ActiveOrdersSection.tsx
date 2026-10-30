@@ -1,7 +1,8 @@
+import { IconButton } from '@/components/ui/IconButton';
 import { useTranslation } from 'react-i18next'
 import { useTeslaUserOrders, useRefreshTeslaOrders } from '@/api/hooks/useUser'
-import { GlassPanel, Button, IconBox, Badge } from '@/components/ui'
-import { EmptyState } from '@/components/feedback'
+import { GlassPanel, IconBox, Badge } from '@/components/ui'
+import { EmptyState, ListSkeleton, QueryError } from '@/components/feedback'
 import { FadeIn } from '@/components/motion'
 import { useToast } from '@/components/feedback/Toast'
 import { cn } from '@/lib/cn'
@@ -24,15 +25,17 @@ function formatOrderStatus(status: string | undefined | null): string {
   return status
     .replace(/_/g, ' ')
     .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .replace(/^\w/, (c) => c.toUpperCase())
 }
 
 export function ActiveOrdersSection() {
   const { t } = useTranslation('settings')
   const toast = useToast()
   const { formatDate: formatDeliveryDate } = useDateFormat()
-  const { data: ordersData } = useTeslaUserOrders()
+  const { data: ordersData, isLoading, isError, error, refetch } = useTeslaUserOrders()
   const ordersRefresh = useRefreshTeslaOrders()
+
+  const orders = ordersData?.orders ?? []
 
   return (
     <FadeIn delay={0.045}>
@@ -43,38 +46,42 @@ export function ActiveOrdersSection() {
               <ShoppingCart className="h-5 w-5" />
             </IconBox>
             <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">{t('orders.title', 'Active Orders')}</h2>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">{t('orders.title', 'Active orders')}</h2>
               <p className="text-xs text-[var(--text-muted)]">{t('orders.subtitle', 'Vehicle orders and delivery tracking from Tesla')}</p>
             </div>
           </div>
           <div className="flex items-center gap-3">
             {ordersData?.fetched_at && (
-              <span className="text-[11px] text-[var(--text-muted)]">
+              <span className="text-xs text-[var(--text-muted)]">
                 {t('orders.lastSynced', 'Synced')} {formatDateTime(ordersData.fetched_at)}
               </span>
             )}
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<RefreshCw className={cn('h-3.5 w-3.5', ordersRefresh.isPending && 'animate-spin')} />}
-              onClick={() => ordersRefresh.mutate(undefined, {
+            <IconButton icon={<RefreshCw className={cn('h-3.5 w-3.5', ordersRefresh.isPending && 'animate-spin')} />} label={t('orders.refresh', 'Refresh')} onClick={() => ordersRefresh.mutate(undefined, {
                 onSuccess: () => toast.success(t('toast.ordersRefreshed', 'Orders refreshed')),
                 onError: (err: Error) => toast.error(t('toast.ordersFailed', 'Failed to refresh orders'), err.message),
-              })}
-              disabled={ordersRefresh.isPending}
-            >
-              {t('orders.refresh', 'Refresh')}
-            </Button>
+              })} disabled={ordersRefresh.isPending} />
           </div>
         </div>
 
-        {(ordersData?.orders ?? []).length > 0 ? (
+        {isLoading ? (
+          <ListSkeleton
+            rows={2}
+            label={t('orders.loading', 'Loading orders…')}
+            testId="active-orders-loading"
+          />
+        ) : isError && orders.length === 0 ? (
+          <QueryError
+            error={error}
+            onRetry={() => { void refetch() }}
+            resourceName={t('orders.resourceName', 'Orders')}
+          />
+        ) : orders.length > 0 ? (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {(ordersData?.orders ?? []).map((order) => (
-              <div key={order.order_id} className="rounded-lg bg-white/[0.02] border border-[var(--border-subtle)] p-4 space-y-3">
+            {orders.map((order) => (
+              <div key={order.id ?? order.order_id} className="rounded-lg bg-white/[0.02] border border-[var(--border-subtle)] p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Package className="h-4 w-4 text-[var(--text-muted)]" />
+                    <Package className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
                     <span className="text-sm font-semibold text-[var(--text-primary)]">{order.model || '—'}</span>
                   </div>
                   <Badge variant={orderStatusVariant(order.status)}>
@@ -94,9 +101,9 @@ export function ActiveOrdersSection() {
                   )}
                   {order.delivery_date && (
                     <div className="flex justify-between">
-                      <span className="text-[var(--text-muted)]">{t('orders.deliveryDate', 'Delivery Date')}</span>
+                      <span className="text-[var(--text-muted)]">{t('orders.deliveryDate', 'Delivery date')}</span>
                       <span className="flex items-center gap-1 text-[var(--text-primary)]">
-                        <Calendar className="h-3 w-3" />
+                        <Calendar className="h-3 w-3" aria-hidden="true" />
                         {formatDeliveryDate(order.delivery_date)}
                       </span>
                     </div>

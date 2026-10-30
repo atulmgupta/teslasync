@@ -14,12 +14,13 @@ export const StatusPill = forwardRef<HTMLSpanElement, StatusPillProps>(
       ref={ref}
       className={cn(
         'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium',
-        'bg-[var(--surface-2)] text-gray-200 dark:text-gray-200',
+        'bg-[var(--surface-2)] text-[var(--text-primary)]',
         className,
       )}
       {...props}
     >
       <span
+        aria-hidden="true"
         className={cn(
           'h-1.5 w-1.5 rounded-full shrink-0',
           color,

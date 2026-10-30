@@ -1,33 +1,35 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Sun } from 'lucide-react';
-import {
-  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer,
-  chartGrid, chartMargin, axisTick, axisTickSm, chartAnimation, fmt,
-} from '@/components/charts';
+import { BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, chartGrid, chartMargin, chartAnimation, axisTick, axisTickSm, ChartTooltip, EmbeddedChart, useMeasuredAxisWidth, type ChartDataRow } from '@/components/charts';
 import { useTeslaEnergyHistory, useTeslaEnergySites } from '@/api/hooks/useEnergy';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { WidgetChartSummary, type ChartSummaryStat } from './shared';
+import { averageKnown, knownNumber } from '@/api/dataState';
+import { Skeleton } from '@/components/feedback';
+import { useDataState } from '@/hooks/useDataState';
+import { useUnits } from '@/hooks/useUnits';
+import { convertEnergyFromSI } from '@/lib/unitConversion';
+
+import { chartTokens } from '@/lib/tokens';
+import { WidgetChartSummary, WidgetBigNumber } from './shared';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { civilDateInTimeZone } from '@/lib/dateRange';
 
-interface ChartDatum {
+interface ChartDatum extends ChartDataRow {
   date: string;
-  solar_kwh: number;
-}
-
-function shortDate(iso: string): string {
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return iso;
-  return `${d.getMonth() + 1}/${d.getDate()}`;
-}
-
-function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
+  solar_kwh: number | null;
+  date_key: string;
 }
 
 export default function SolarProductionWidget({ size }: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
+  const { unitPrefs } = useUnits();
+  const dateFormat = useDateFormat();
+  const { tz } = dateFormat;
+  const formatDayKey = dateFormat.formatDayKey ?? ((value: string | null | undefined) => String(value ?? ''));
 
   const {
     data: sites,
@@ -64,48 +66,91 @@ export default function SolarProductionWidget({ size }: WidgetProps) {
   const isFetching = sitesFetching || historyFetching;
   const isStale = sitesStale || historyStale;
   const isError = sitesIsError || historyIsError;
-  const updatedAt = Math.max(sitesUpdatedAt ?? 0, historyUpdatedAt ?? 0);
+  const updatedAt = siteId ? historyUpdatedAt : sitesUpdatedAt;
 
   const hasSites = (sites ?? []).length > 0;
 
   const chartData = useMemo<ChartDatum[]>(() => {
-    const items = history ?? [];
-    return items.map((entry) => ({
-      date: shortDate(entry.timestamp ?? ''),
-      solar_kwh: (entry.solar_energy_wh ?? 0) / 1000,
-    }));
-  }, [history]);
+    // The backend contract promises an array, but a malformed payload must
+    // degrade cleanly instead of throwing at `.map` and blanking the widget.
+    const items = Array.isArray(history) ? history : [];
+    return items.filter((entry) => entry?.timestamp).map((entry) => {
+      const energy = knownNumber(entry.solar_energy_wh);
+      const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(entry.timestamp)
+        ? entry.timestamp
+        : civilDateInTimeZone(new Date(entry.timestamp), tz);
+      return {
+        date: formatDayKey(dateKey, { style: 'short' }),
+        solar_kwh: energy == null ? null : convertEnergyFromSI(energy, unitPrefs.energy),
+        date_key: dateKey,
+      };
+    });
+  }, [history, unitPrefs.energy, tz]);
 
   const todayKwh = useMemo(() => {
-    const key = todayKey();
-    const todayEntry = (history ?? []).find(
-      (e) => (e.timestamp ?? '').slice(0, 10) === key,
+    const key = civilDateInTimeZone(new Date(), tz);
+    const items = Array.isArray(history) ? history : [];
+    const todayEntry = items.find(
+      (e) => {
+        const timestamp = e?.timestamp ?? '';
+        if (!timestamp) return false;
+        const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(timestamp)
+          ? timestamp
+          : civilDateInTimeZone(new Date(timestamp), tz);
+        return dateKey === key;
+      },
     );
-    return (todayEntry?.solar_energy_wh ?? 0) / 1000;
-  }, [history]);
+    const energy = knownNumber(todayEntry?.solar_energy_wh);
+    return energy == null ? null : convertEnergyFromSI(energy, unitPrefs.energy);
+  }, [history, unitPrefs.energy, tz]);
 
-  const totalKwh = useMemo(
-    () => chartData.reduce((sum, d) => sum + d.solar_kwh, 0),
-    [chartData],
-  );
-
-  const avgKwh = chartData.length > 0 ? totalKwh / chartData.length : 0;
+  const avgKwh = averageKnown(chartData.map((d) => d.solar_kwh));
 
   const isCompact = size.cols <= 1;
+  const hasData = chartData.length > 0;
   const isWide = size.cols >= 3;
-  const hasData = chartData.length > 0 && chartData.some((d) => d.solar_kwh > 0);
+  const axisLabels = useMemo(
+    () => [0, ...chartData.map((entry) => entry.solar_kwh)]
+      .filter((value): value is number => value != null && Number.isFinite(value))
+      .map((value) => fmtNumber(value)),
+    [chartData, fmtNumber],
+  );
+  const axisWidth = useMeasuredAxisWidth({
+    labels: axisLabels,
+    fontSize: isWide ? 11 : 10,
+    minWidth: 40,
+    padding: 20,
+    enabled: !isCompact,
+  });
 
-  const handleRefresh = () => {
+  const handleRefresh = useCallback(() => {
     refetchSites();
     if (siteId) refetchHistory();
+  }, [refetchSites, refetchHistory, siteId]);
+  const dataState = useDataState({
+    data: siteId ? history ?? (isLoading || isError || error ? undefined : null)
+      : isLoading || isError || error ? undefined : sites ?? null,
+    error,
+    isError,
+    isFetching,
+    dataUpdatedAt: siteId ? historyUpdatedAt : sitesUpdatedAt,
+    refetch: handleRefresh,
+  }, { provenance: 'historical', partial: chartData.some((d) => d.solar_kwh == null) });
+  const shellProps = {
+    title: t('widget.solarProduction.title', 'Solar production'),
+    icon: <Sun className="h-3.5 w-3.5 text-yellow-400" />,
   };
 
   // ── No energy sites linked ──
-  if (!hasSites && !isLoading) {
+  // Guard on `!sitesError` so a *failed* sites fetch surfaces the shared error
+  // panel (in the branches below) rather than the misleading "no site linked"
+  // empty state — a fetch failure must be distinguishable from an unlinked site.
+  if (!hasSites && !isLoading && !sitesError) {
     return (
       <WidgetShell
+        {...shellProps}
         loading={false}
-        error={null}
+        dataState={dataState}
         updatedAt={sitesUpdatedAt}
         isFetching={sitesFetching}
         isStale={sitesStale}
@@ -115,7 +160,7 @@ export default function SolarProductionWidget({ size }: WidgetProps) {
         <WidgetChartSummary
           compact={isCompact}
           isEmpty
-          emptyMessage={t('widget.solarProduction.noSite', 'No Tesla Energy site linked')}
+          emptyMessage={t('widget.solarProduction.noSite', 'No Tesla energy site linked')}
           emptyIcon={<Sun className="h-5 w-5" />}
           stats={[]}
           chart={null}
@@ -128,125 +173,114 @@ export default function SolarProductionWidget({ size }: WidgetProps) {
   if (isCompact) {
     return (
       <WidgetShell
+        {...shellProps}
         loading={isLoading}
-        error={error ? String(error) : null}
+        dataState={dataState}
+        loadingContent={<Skeleton className="h-full min-h-16 rounded-shape-sm" />}
         updatedAt={updatedAt}
         isFetching={isFetching}
         isStale={isStale}
         isError={isError}
         onRefresh={handleRefresh}
       >
-        <WidgetChartSummary
-          compact
-          isEmpty={!hasData}
-          emptyMessage={t('widget.solarProduction.noData', 'No solar data')}
-          emptyIcon={<Sun className="h-5 w-5" />}
-          stats={hasData ? [
-            {
-              label: t('widget.solarProduction.today', 'Today'),
-              value: fmtNumber(todayKwh, 1),
-              unit: 'kWh',
-            },
-            {
-              label: t('widget.solarProduction.avg', 'Daily Avg'),
-              value: fmtNumber(avgKwh, 1),
-              unit: 'kWh',
-            },
-          ] : []}
-          chart={null}
-        />
+        {hasData ? (
+          <WidgetBigNumber
+            value={todayKwh == null ? null : fmtNumber(todayKwh, 1)}
+            unit={unitPrefs.energy}
+            label={t('widget.solarProduction.today', 'Today')}
+            subtitle={avgKwh == null ? undefined : `${t('widget.solarProduction.avg', 'Daily avg')} ${fmtNumber(avgKwh, 1)} ${unitPrefs.energy}`}
+            animated={false}
+          />
+        ) : (
+          <WidgetChartSummary
+            compact
+            isEmpty
+            emptyMessage={t('widget.solarProduction.noData', 'No solar data')}
+            emptyIcon={<Sun className="h-5 w-5" />}
+            stats={[]}
+            chart={null}
+          />
+        )}
       </WidgetShell>
     );
   }
 
-  // ── Standard (2×4+): stat header + area chart ──
-  const stats: ChartSummaryStat[] = hasData
-    ? [
-        {
-          label: t('widget.solarProduction.today', 'Today'),
-          value: fmtNumber(todayKwh, 1),
-          unit: 'kWh',
-        },
-        {
-          label: t('widget.solarProduction.total30d', '30-Day Total'),
-          value: fmtInt(totalKwh),
-          unit: 'kWh',
-        },
-        {
-          label: t('widget.solarProduction.avg', 'Daily Avg'),
-          value: fmtNumber(avgKwh, 1),
-          unit: 'kWh',
-        },
-      ]
-    : [];
-
-  const tick = isWide ? axisTick : axisTickSm;
-
   return (
     <WidgetShell
-      title={t('widget.solarProduction.title', 'Solar Production')}
-      icon={<Sun className="h-3.5 w-3.5 text-yellow-400" />}
+      {...shellProps}
       loading={isLoading}
-      error={error ? String(error) : null}
+      dataState={dataState}
+      loadingContent={<Skeleton className="h-full min-h-24 rounded-shape-sm" />}
       updatedAt={updatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
       onRefresh={handleRefresh}
     >
-      <WidgetChartSummary
-        isEmpty={!hasData}
-        emptyMessage={t('widget.solarProduction.noData', 'No solar data')}
-        emptyIcon={<Sun className="h-5 w-5" />}
-        stats={stats}
-        chart={
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={chartData} margin={chartMargin} {...chartAnimation}>
-              {chartGrid}
-              <XAxis
-                dataKey="date"
-                tick={tick}
-                tickLine={false}
-                axisLine={false}
-              />
-              <YAxis
-                tick={tick}
-                tickLine={false}
-                axisLine={false}
-                width={40}
-                tickFormatter={(v: number) => fmt(v, 0)}
-              />
-              <Tooltip
-                contentStyle={{
-                  background: 'rgba(0,0,0,0.85)',
-                  border: '1px solid rgba(255,255,255,0.1)',
-                  borderRadius: 8,
-                  fontSize: 12,
-                }}
-                formatter={(value: number) => [
-                  `${fmtNumber(value, 1)} kWh`,
-                  t('widget.solarProduction.solar', 'Solar'),
-                ]}
-                cursor={{ fill: 'rgba(255,255,255,0.04)' }}
-              />
-              <defs>
-                <linearGradient id="solarGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#facc15" stopOpacity={0.4} />
-                  <stop offset="95%" stopColor="#facc15" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <Area
-                type="monotone"
-                dataKey="solar_kwh"
-                stroke="#facc15"
-                strokeWidth={2}
-                fill="url(#solarGrad)"
-                name={t('widget.solarProduction.solar', 'Solar')}
-              />
-            </AreaChart>
-          </ResponsiveContainer>
-        }
-      />
+      {hasData ? (
+        <div className="flex h-full min-h-0 flex-col">
+          <div className="shrink-0">
+          <WidgetBigNumber
+            value={todayKwh == null ? null : fmtNumber(todayKwh, 1)}
+            unit={unitPrefs.energy}
+            label={t('widget.solarProduction.today', 'Today')}
+            subtitle={avgKwh == null ? undefined : `${t('widget.solarProduction.avg', 'Daily avg')} ${fmtNumber(avgKwh, 1)} ${unitPrefs.energy}`}
+            animated={false}
+          />
+          </div>
+          <div className="mt-2 min-h-0 flex-1">
+            <EmbeddedChart
+              className="h-full min-h-0"
+              viewportClassName="min-h-0 sm:min-h-0"
+              title={t('widget.solarProduction.title', 'Solar production')}
+              ariaLabel={t('widget.solarProduction.chartLabel', 'Daily solar production over the last 30 days')}
+              data={chartData}
+              dataColumns={[
+                { key: 'date', label: t('widget.solarProduction.date', 'Date') },
+                { key: 'solar_kwh', label: `${t('widget.solarProduction.solar', 'Solar')} (${unitPrefs.energy})` },
+              ]}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={chartData} margin={{ ...chartMargin, left: 4 }} {...chartAnimation}>
+                  {chartGrid}
+                  <XAxis dataKey="date" tick={isWide ? axisTick : axisTickSm} tickLine={false} axisLine={false} />
+                  <YAxis
+                    tick={isWide ? axisTick : axisTickSm}
+                    tickLine={false}
+                    axisLine={false}
+                    width={axisWidth}
+                    tickFormatter={(value: number) => fmtNumber(value)}
+                  />
+                  <Tooltip
+                    content={<ChartTooltip />}
+                    formatter={(value: number) => [
+                      `${fmtNumber(value, 1)} ${unitPrefs.energy}`,
+                      t('widget.solarProduction.solar', 'Solar'),
+                    ]}
+                    cursor={{ fill: chartTokens.gridStroke }}
+                  />
+                  <Bar dataKey="solar_kwh" name={t('widget.solarProduction.solar', 'Solar')} radius={[3, 3, 0, 0]} maxBarSize={32}>
+                    {chartData.map((entry, index) => (
+                      <Cell
+                        key={`${entry.date}-${index}`}
+                        fill={entry.date_key === civilDateInTimeZone(new Date(), tz) ? chartTokens.series[3] : chartTokens.axisStroke}
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </EmbeddedChart>
+          </div>
+        </div>
+      ) : (
+        <WidgetChartSummary
+          isEmpty
+          emptyMessage={t('widget.solarProduction.noData', 'No solar data')}
+          emptyIcon={<Sun className="h-5 w-5" />}
+          stats={[]}
+          chart={null}
+        />
+      )}
     </WidgetShell>
   );
 }

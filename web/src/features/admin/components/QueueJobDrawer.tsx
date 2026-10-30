@@ -17,10 +17,11 @@ import { AlertTriangle } from 'lucide-react'
 
 import { Drawer } from '@/components/ui'
 import { Text, Caption } from '@/components/ui/Typography'
-import { Spinner } from '@/components/feedback'
-import { formatDateTime, formatDurationMsLong } from '@/lib/dateFormat'
+import { ListSkeleton } from '@/components/feedback'
+import { formatDateTime } from '@/lib/dateFormat'
 import { useQueueJobs } from '@/api/hooks/useSystemQueues'
 import type { QueueJobView } from '@/api/types'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 const STATUS_TONE: Record<string, string> = {
   // notification
@@ -46,22 +47,42 @@ function statusToneClass(status: string): string {
   return STATUS_TONE[status] ?? 'text-[var(--text-primary)]'
 }
 
+/**
+ * Resolve a job's runtime in milliseconds.
+ *
+ * Prefers the server-provided `duration_ms`, falling back to the
+ * finished/started delta. Returns `null` when neither yields a positive,
+ * finite value — a non-positive or `NaN` `duration_ms`, a missing
+ * `finished_at`, or an unparseable timestamp — so the row can omit the
+ * duration segment entirely instead of rendering a meaningless
+ * "Took —" placeholder.
+ */
+function computeDurationMs(job: QueueJobView): number | null {
+  const explicit = job.duration_ms
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0) {
+    return explicit
+  }
+  if (job.finished_at) {
+    const finished = new Date(job.finished_at).getTime()
+    const started = new Date(job.started_at).getTime()
+    if (Number.isFinite(finished) && Number.isFinite(started) && finished > started) {
+      return finished - started
+    }
+  }
+  return null
+}
+
 interface QueueJobRowProps {
   job: QueueJobView
 }
 
 function QueueJobRow({ job }: QueueJobRowProps) {
+  const { formatDurationMsLong } = useNumberFormatting();
   const { t } = useTranslation()
 
+  const durationMs = computeDurationMs(job)
   const durationLabel =
-    typeof job.duration_ms === 'number'
-      ? formatDurationMsLong(job.duration_ms)
-      : job.finished_at
-        ? formatDurationMsLong(
-            new Date(job.finished_at).getTime() -
-              new Date(job.started_at).getTime(),
-          )
-        : null
+    durationMs != null ? formatDurationMsLong(durationMs) : null
 
   return (
     <li
@@ -70,7 +91,7 @@ function QueueJobRow({ job }: QueueJobRowProps) {
     >
       <div className="flex items-start justify-between gap-3">
         <Text variant="bodySm" className="font-medium truncate">
-          {job.title || job.id}
+          {job.title || job.id || '—'}
         </Text>
         <Text
           variant="caption"
@@ -96,7 +117,7 @@ function QueueJobRow({ job }: QueueJobRowProps) {
           data-testid={`queue-job-error-${job.id}`}
         >
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300" aria-hidden />
-          <Caption className="text-rose-200 break-words">{job.error}</Caption>
+          <Text variant="error" className="break-words">{job.error}</Text>
         </div>
       ) : null}
     </li>
@@ -143,22 +164,18 @@ export function QueueJobDrawer({
     <Drawer open={open} onClose={onClose} title={title}>
       <div data-testid="queue-job-drawer-body">
         {isLoading ? (
-          <div
-            className="flex items-center gap-3 py-6 text-[var(--text-secondary)]"
-            data-testid="queue-job-drawer-loading"
-          >
-            <Spinner size="sm" />
-            <Text variant="bodySm">
-              {t('queueStatus.drawer.loading', 'Loading recent jobs…')}
-            </Text>
-          </div>
+          <ListSkeleton
+            rows={4}
+            label={t('queueStatus.drawer.loading', 'Loading recent jobs…')}
+            testId="queue-job-drawer-loading"
+          />
         ) : error ? (
           <div
             className="flex items-start gap-3 rounded-md border border-rose-500/30 bg-rose-500/5 p-3"
             data-testid="queue-job-drawer-error"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" aria-hidden />
-            <Text variant="bodySm" className="text-rose-200">
+            <Text variant="error">
               {t(
                 'queueStatus.drawer.error',
                 'Could not load recent jobs. Check API logs and try again.',

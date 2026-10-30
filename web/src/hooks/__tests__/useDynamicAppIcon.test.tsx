@@ -1,18 +1,24 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { renderHook, act } from '@testing-library/react'
+import { renderHook, act, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import React from 'react'
 
+vi.mock('@/lib/appIcon', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/appIcon')>()
+  return { ...actual, renderSvgToPngDataUrl: vi.fn() }
+})
+
 // ── Theme mock ────────────────────────────────────────────────────────────
 // We control the theme from the test so we can assert that toggling
-// primary/accent re-renders the favicon and the meta theme-color tag.
-let mockTheme = { primary: '#00f0ff', accent: '#10b981' }
+// primary/accent re-renders the favicon while mode controls browser chrome.
+let mockTheme = { primary: '#3b82f6', accent: '#06b6d4' }
+let mockMode = { bg: '#0b0d12' }
 vi.mock('@/components/ui/ThemeProvider', () => ({
-  useTheme: () => ({ theme: mockTheme }),
+  useTheme: () => ({ theme: mockTheme, mode: mockMode }),
 }))
 
 import { useDynamicAppIcon } from '../useDynamicAppIcon'
-import { buildAppIconSvg, svgToDataUrl } from '@/lib/appIcon'
+import { buildAppIconSvg, renderSvgToPngDataUrl, svgToDataUrl } from '@/lib/appIcon'
 
 function wrapper({ children }: { children: ReactNode }) {
   return React.createElement(React.Fragment, null, children)
@@ -42,8 +48,10 @@ function setupHead() {
 
 describe('useDynamicAppIcon', () => {
   beforeEach(() => {
-    mockTheme = { primary: '#00f0ff', accent: '#10b981' }
+    mockTheme = { primary: '#3b82f6', accent: '#06b6d4' }
+    mockMode = { bg: '#0b0d12' }
     setupHead()
+    vi.mocked(renderSvgToPngDataUrl).mockResolvedValue(null)
     // Stub URL.createObjectURL / revokeObjectURL — jsdom ships only a
     // partial implementation that throws on Blob inputs in some versions.
     let counter = 0
@@ -61,20 +69,21 @@ describe('useDynamicAppIcon', () => {
 
   afterEach(() => {
     document.head.innerHTML = ''
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
   })
 
-  it('paints the favicon with the active theme gradient as an SVG data URL', () => {
+  it('paints the favicon with the active bolt mark as an SVG data URL', () => {
     renderHook(() => useDynamicAppIcon(), { wrapper })
 
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')!
     expect(link.href.startsWith('data:image/svg+xml;base64,')).toBe(true)
     expect(link.getAttribute('data-dynamic-app-icon')).toBe('true')
 
-    // Verify the encoded SVG actually contains the active theme stops.
+    // Verify the encoded SVG contains the active theme accents.
     const expectedSvg = buildAppIconSvg({
-      primary: '#00f0ff',
-      accent: '#10b981',
+      primary: '#3b82f6',
+      accent: '#06b6d4',
       mode: 'standard',
     })
     expect(link.href).toBe(svgToDataUrl(expectedSvg))
@@ -86,15 +95,34 @@ describe('useDynamicAppIcon', () => {
     expect(link.dataset.baseHref).toBe(link.href)
   })
 
-  it('updates <meta name="theme-color"> to the theme primary', () => {
+  it('updates <meta name="theme-color"> to the active surface mode', () => {
     renderHook(() => useDynamicAppIcon(), { wrapper })
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!
     expect(meta).not.toBeNull()
-    expect(meta.getAttribute('content')).toBe('#00f0ff')
+    expect(meta.getAttribute('content')).toBe('#0b0d12')
     expect(meta.getAttribute('data-dynamic-app-icon')).toBe('true')
   })
 
-  it('repaints favicon and theme-color when the theme changes', () => {
+  it('re-tints every theme-color meta so the app theme owns the chrome on all OS schemes', () => {
+    for (const scheme of ['light', 'dark']) {
+      const meta = document.createElement('meta')
+      meta.setAttribute('name', 'theme-color')
+      meta.setAttribute('media', `(prefers-color-scheme: ${scheme})`)
+      meta.setAttribute('content', scheme === 'light' ? '#f8fafc' : '#0b0d12')
+      document.head.appendChild(meta)
+    }
+    renderHook(() => useDynamicAppIcon(), { wrapper })
+    const metas = Array.from(
+      document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
+    )
+    expect(metas).toHaveLength(2)
+    for (const meta of metas) {
+      expect(meta.getAttribute('content')).toBe('#0b0d12')
+      expect(meta.getAttribute('data-dynamic-app-icon')).toBe('true')
+    }
+  })
+
+  it('repaints the favicon without saturating browser chrome when the theme changes', () => {
     const { rerender } = renderHook(() => useDynamicAppIcon(), { wrapper })
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')!
     const firstHref = link.href
@@ -113,7 +141,19 @@ describe('useDynamicAppIcon', () => {
     expect(link.href).toBe(svgToDataUrl(expectedSvg))
 
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!
-    expect(meta.getAttribute('content')).toBe('#e31937')
+    expect(meta.getAttribute('content')).toBe('#0b0d12')
+  })
+
+  it('updates browser chrome when the surface mode changes', () => {
+    const { rerender } = renderHook(() => useDynamicAppIcon(), { wrapper })
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!
+
+    act(() => {
+      mockMode = { bg: '#f8fafc' }
+    })
+    rerender()
+
+    expect(meta.getAttribute('content')).toBe('#f8fafc')
   })
 
   it('skips work when the theme has not changed', () => {
@@ -138,7 +178,7 @@ describe('useDynamicAppIcon', () => {
 
     expect(
       document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.getAttribute('content'),
-    ).toBe('#00f0ff')
+    ).toBe('#0b0d12')
   })
 
   it('falls back to safe default colours when the theme contains a malformed hex', () => {
@@ -146,7 +186,7 @@ describe('useDynamicAppIcon', () => {
     renderHook(() => useDynamicAppIcon(), { wrapper })
 
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')!
-    // The malformed primary should be replaced with the fallback (#00f0ff)
+    // The malformed primary should be replaced with the fallback (#3b82f6)
     // by buildAppIconSvg's safeHex guard. The accent (a valid hex) flows
     // through unchanged.
     const expectedSvg = buildAppIconSvg({
@@ -159,7 +199,7 @@ describe('useDynamicAppIcon', () => {
     // SVG payload.
     const decoded = atob(link.href.replace('data:image/svg+xml;base64,', ''))
     expect(decoded).not.toContain('not-a-colour')
-    expect(decoded).toContain('#00f0ff')
+    expect(decoded).toContain('#3b82f6')
   })
 
   it('is a no-op when no <link rel="icon"> exists', () => {
@@ -167,5 +207,20 @@ describe('useDynamicAppIcon', () => {
     expect(() =>
       renderHook(() => useDynamicAppIcon(), { wrapper }),
     ).not.toThrow()
+  })
+
+  it('keeps the HTTP manifest and icons installable after theme changes', async () => {
+    vi.mocked(renderSvgToPngDataUrl).mockResolvedValue('data:image/png;base64,AAAA')
+    const manifest = document.querySelector<HTMLLinkElement>('link[rel="manifest"]')!
+
+    const { rerender } = renderHook(() => useDynamicAppIcon(), { wrapper })
+    await waitFor(() => expect(document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]')?.href).toBe('data:image/png;base64,AAAA'))
+    act(() => {
+      mockTheme = { primary: '#e31937', accent: '#ff4060' }
+    })
+    rerender()
+    expect(manifest.href).toBe('http://localhost/manifest.webmanifest')
+    expect(manifest).not.toHaveAttribute('data-dynamic-app-icon')
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
   })
 })

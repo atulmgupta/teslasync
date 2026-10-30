@@ -1,36 +1,52 @@
 import { useMemo, useRef, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ScrollText, Pause, Play } from 'lucide-react';
-import { Badge, Button } from '@/components/ui';
+import { IconButton } from '@/components/ui';
 import { useSignalObservations, useMQTTStatus } from '@/api/hooks/useTelemetry';
 import { useVehicles } from '@/api/hooks/useVehicles';
+import { isFiniteNumber } from '@/lib/numberFormat';
+import { deriveDataState, knownNumber } from '@/api/dataState';
 import { WidgetShell } from './WidgetShell';
-import { WidgetEventFeed, WidgetBigNumber } from './shared';
+import { WidgetBigNumber } from './shared';
 import type { EventFeedItem } from './shared';
 import type { WidgetProps } from './types';
 import type { SignalObservation } from '@/types/signals';
+import type { VehicleTelemetry } from '@/types/telemetry';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { EmptyState } from '@/components/feedback';
 
-// ── Source → visual mapping ──────────────────────────────────────────
-
-const SOURCE_COLORS: Record<string, string> = {
-  fleet_telemetry: '#22c55e',
-  fleet_api: '#06b6d4',
-  manual: '#f59e0b',
-  backfill: '#6b7280',
-};
-
-const SOURCE_LABELS: Record<string, string> = {
-  fleet_telemetry: 'MQTT',
-  fleet_api: 'API',
-  manual: 'Manual',
-  backfill: 'Cache',
-};
-
-function formatSignalValue(obs: SignalObservation): string {
-  if (obs.value_numeric != null) return String(obs.value_numeric);
-  if (obs.value_text != null) return obs.value_text;
+/**
+ * Render a single observation's value for the feed subtitle.
+ *
+ * Guards the numeric branch with `isFiniteNumber` so a `NaN` / `Infinity`
+ * value_numeric (which the `number` type still permits) can never leak
+ * "NaN" / "Infinity" into the UI — such rows fall through to the text /
+ * bool branches and ultimately the "—" placeholder.
+ */
+export function formatSignalValue(obs: SignalObservation): string {
+  if (isFiniteNumber(obs.value_numeric)) return String(obs.value_numeric);
+  if (obs.value_text != null && obs.value_text !== '') return obs.value_text;
   if (obs.value_bool != null) return obs.value_bool ? 'true' : 'false';
   return '—';
+}
+
+/**
+ * Sum the per-vehicle signal ingest rate across the fleet for the compact
+ * "signals/sec" hero. Prefers the camelCase field, falls back to the
+ * snake_case alias. A missing rate on any vehicle makes the aggregate unknown
+ * rather than presenting a partial sample as a complete fleet total.
+ */
+export function deriveSignalRate(
+  vehicles: VehicleTelemetry[] | null | undefined,
+): number | null {
+  if (vehicles == null) return null;
+  let total = 0;
+  for (const vehicle of vehicles) {
+    const rate = knownNumber(vehicle.signalsPerSecond ?? vehicle.signals_per_second);
+    if (rate == null) return null;
+    total += rate;
+  }
+  return total;
 }
 
 // ── Compact layout (1×2): big number for signals/sec ─────────────────
@@ -39,13 +55,14 @@ function CompactView({
   rate,
   t,
 }: {
-  rate: number;
+  rate: number | null;
   t: (key: string, fallback: string) => string;
 }) {
   return (
     <WidgetBigNumber
-      value={Math.round(rate)}
-      label={t('widget.signalLog.signalsPerSec', 'signals/sec')}
+      value={rate == null ? null : Math.round(rate)}
+      animated={false}
+      label={t('widget.signalLog.signalsPerSec', "signals/sec")}
     />
   );
 }
@@ -54,47 +71,46 @@ function CompactView({
 
 export default function SignalLogWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
+  const { formatTime } = useDateFormat();
   const { data: vehicles } = useVehicles();
   const vid = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
   const [paused, setPaused] = useState(false);
   const pausedDataRef = useRef<EventFeedItem[]>([]);
 
+  const observationsQuery = useSignalObservations(vid, { limit: 20 });
   const {
     data: observations,
     isLoading,
-    isFetching,
-    isStale,
-    isError,
-    dataUpdatedAt,
-    refetch,
-  } = useSignalObservations(vid, { limit: 20 });
+  } = observationsQuery;
 
-  const { data: mqttData } = useMQTTStatus();
+  const mqttQuery = useMQTTStatus();
+  const { data: mqttData } = mqttQuery;
 
   const isCompact = size.cols <= 1;
+  const query = isCompact ? mqttQuery : observationsQuery;
+  const state = deriveDataState({
+    data: query.data ?? (query.isLoading || query.isError || query.error ? undefined : null),
+    error: query.error,
+    isError: query.isError,
+    isFetching: query.isFetching,
+    dataUpdatedAt: query.dataUpdatedAt,
+    refetch: query.refetch,
+  });
 
   // Map observations → EventFeedItem[]
   const feedItems = useMemo<EventFeedItem[]>(() => {
     const list = observations ?? [];
     return list.map((obs, i) => {
-      const source = obs.source ?? 'backfill';
-      const sourceLabel = SOURCE_LABELS[source] ?? source;
       return {
         id: `${obs.ts}-${obs.signal_name}-${i}`,
-        icon: (
-          <Badge
-            variant={source === 'fleet_telemetry' ? 'success' : 'neutral'}
-            size="sm"
-          >
-            {sourceLabel}
-          </Badge>
-        ),
+        icon: null,
         title: obs.signal_name ?? '—',
         subtitle: formatSignalValue(obs),
-        timestamp: obs.ts ?? new Date(0).toISOString(),
-        color: SOURCE_COLORS[source] ?? '#6b7280',
+        timestamp: obs.ts ?? '',
+        color: 'var(--text-muted)',
         severity: 'info' as const,
+        wrap: true,
       };
     });
   }, [observations]);
@@ -116,57 +132,59 @@ export default function SignalLogWidget({ vehicleId, size }: WidgetProps) {
   }, [paused, feedItems]);
 
   // Aggregate signals/sec from MQTT status for compact view
-  const rate = useMemo(() => {
-    const vList = mqttData?.vehicles ?? [];
-    return vList.reduce(
-      (sum, v) => sum + (v.signalsPerSecond ?? v.signals_per_second ?? 0),
-      0,
-    );
-  }, [mqttData]);
+  const rate = useMemo(() => deriveSignalRate(mqttData?.vehicles), [mqttData]);
 
   const pauseAction = (
-    <Button
-      variant="ghost"
-      size="sm"
+    <IconButton
+      icon={paused ? <Play className="h-4 w-4" aria-hidden="true" /> : <Pause className="h-4 w-4" aria-hidden="true" />}
+      label={paused ? t('widget.signalLog.resume', 'Resume') : t('widget.signalLog.pause', 'Pause')}
+      aria-label={paused ? t('widget.signalLog.resume', 'Resume') : t('widget.signalLog.pause', 'Pause')}
       onClick={handleTogglePause}
-      className="min-h-[44px] min-w-[44px]"
-      aria-label={
-        paused
-          ? t('widget.signalLog.resume', 'Resume')
-          : t('widget.signalLog.pause', 'Pause')
-      }
-    >
-      {paused ? (
-        <Play className="h-3.5 w-3.5" />
-      ) : (
-        <Pause className="h-3.5 w-3.5" />
-      )}
-    </Button>
+    />
   );
 
   return (
     <WidgetShell
-      title={t('widget.signalLog.title', 'Signal Log')}
-      icon={<ScrollText className="h-3.5 w-3.5 text-neon-cyan" />}
+      title={t('widget.signalLog.title', 'Signal log')}
+      icon={<ScrollText className="h-3.5 w-3.5" />}
       loading={isLoading}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
+      dataState={state}
+      query={query}
+      onRefresh={() => { void observationsQuery.refetch(); void mqttQuery.refetch(); }}
       actions={!isCompact ? pauseAction : undefined}
     >
       {isCompact ? (
         <CompactView rate={rate} t={t} />
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
-          <WidgetEventFeed
-            items={displayItems}
-            maxItems={20}
-            compact={false}
-            emptyMessage={t('widget.signalLog.noSignals', 'No signal updates yet')}
-            emptyIcon={<ScrollText className="h-5 w-5" />}
-          />
+          {displayItems.length === 0 ? (
+            <EmptyState
+              variant="informational"
+              message={t('widget.signalLog.noSignals', 'No signal updates yet')}
+              className="py-4"
+            />
+          ) : (
+            <ul aria-label={t('widget.eventFeed.label', 'Event feed')} className="divide-y divide-[var(--border-subtle)] font-mono">
+              {[...displayItems]
+                .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+                .slice(0, 20)
+                .map((item) => {
+                  const parsed = new Date(item.timestamp);
+                  const timeLabel = Number.isNaN(parsed.getTime())
+                    ? '—'
+                    : formatTime(parsed);
+                  return (
+                    <li key={item.id} className="grid min-h-9 grid-cols-[72px_minmax(0,1fr)_auto] items-center gap-2 py-1.5 text-xs">
+                      <span className="tabular-nums text-[var(--text-muted)]">{timeLabel}</span>
+                      <span className="truncate text-[var(--text-primary)]" title={item.title}>{item.title}</span>
+                      <span className="max-w-24 truncate text-end font-semibold tabular-nums text-[var(--text-primary)]" title={item.subtitle}>
+                        {item.subtitle ?? '—'}
+                      </span>
+                    </li>
+                  );
+                })}
+            </ul>
+          )}
         </div>
       )}
     </WidgetShell>

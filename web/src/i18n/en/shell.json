@@ -1,0 +1,2392 @@
+{
+  "a11y": {
+    "skipToContent": "Skip to main content",
+    "primaryNav": "Primary",
+    "primaryHeader": "Site header",
+    "footerStatus": "Status bar",
+    "breadcrumb": "Breadcrumb",
+    "breadcrumbHome": "Dashboard",
+    "pagination": "Pagination",
+    "closeDialog": "Close dialog",
+    "dismissNotification": "Dismiss notification",
+    "loading": "Loading",
+    "toggleDensity": "Toggle density",
+    "toggleSidebar": "Toggle sidebar",
+    "openCommandPalette": "Open command palette",
+    "openSettings": "Open settings",
+    "dataFreshness": "Data freshness: {{state}}",
+    "chartFigure": "Chart: {{title}}",
+    "helpFor": "Help for {{field}}",
+    "scrollToTop": "{{region}} — scroll to top",
+    "summary": {
+      "route": {
+        "fromTo": "Route map from {{start}} to {{end}}",
+        "distance": "Distance {{distance}}",
+        "duration": "Duration {{duration}}",
+        "empty": "Route map. No location data recorded.",
+        "generic": "Route map",
+        "points": "{{count}} recorded points"
+      },
+      "gauge": {
+        "value": "{{label}}: {{value}}",
+        "range": "Scale {{min}} to {{max}}"
+      },
+      "state": {
+        "current": "{{label}}: {{state}}",
+        "since": "For {{duration}}",
+        "previous": "Previously {{state}}",
+        "next": "Can move to {{states}}"
+      },
+      "timeline": {
+        "empty": "{{label}}: no entries",
+        "count": "{{label}}: {{count}} entries",
+        "span": "From {{start}} to {{end}}"
+      }
+    },
+    "status": {
+      "loaded": "{{label}} loaded",
+      "loadedCount": "{{label}} loaded, {{count}} items",
+      "loadedCount_one": "{{label}} loaded, {{count}} item",
+      "loadedCount_other": "{{label}} loaded, {{count}} items",
+      "empty": "No {{label}} to show",
+      "refreshError": "Could not refresh {{label}}",
+      "saveError": "Could not save {{label}}",
+      "bulkPartial": "{{action}}: {{succeeded}} succeeded, {{failed}} failed",
+      "bulkDone": "{{action}}: {{succeeded}} items",
+      "selectionCount": "{{selectedCount}} of {{totalCount}} rows selected",
+      "streamConnected": "{{scope}} connected",
+      "streamReconnecting": "{{scope}} reconnecting",
+      "streamDisconnected": "{{scope}} disconnected",
+      "streamUpdated": "{{scope}} updated",
+      "saved": "{{label}} saved",
+      "selectionCleared": "Selection cleared",
+      "sortAsc": "Sorted by {{column}}, ascending",
+      "sortDesc": "Sorted by {{column}}, descending",
+      "streamScope": "Live data"
+    }
+  },
+  "accessGuidance": {
+    "featureDisabled": {
+      "explanation": "The capability exists in this build but is disabled by configuration, so the server will keep declining it until that changes.",
+      "grantedBy": "An administrator, via feature configuration.",
+      "title": "This feature is switched off for this deployment"
+    },
+    "forbidden": {
+      "explanation": "You are signed in, and the server understood the request — it declined it because your account lacks the required role for this resource. The data is not missing.",
+      "grantedBy": "An administrator of this TeslaSync install, or the owner of the vehicle whose data you need.",
+      "title": "Your account is not entitled to this"
+    },
+    "grantedByLabel": "Who can grant this",
+    "openMode": {
+      "explanation": "The deployment runs without an identity provider, so there is no per-user identity to attach this feature to. This is a deployment choice, not a fault.",
+      "grantedBy": "Whoever operates this deployment.",
+      "title": "This install has no user accounts"
+    },
+    "readOnly": {
+      "explanation": "The app is in a read-only state — historical browsing or maintenance. Reading works normally; writes are refused so nothing is applied to the wrong point in time.",
+      "grantedBy": "Resolves on its own, or via the operator running maintenance.",
+      "title": "Changes are temporarily disabled"
+    },
+    "stepsLabel": "How to request access",
+    "unauthenticated": {
+      "explanation": "The server did not recognise a signed-in identity for this request. Sessions expire, and signing in again restores exactly the access you had before.",
+      "grantedBy": "You — no administrator involvement is needed.",
+      "title": "Your session is no longer valid"
+    }
+  },
+  "alerts": {
+    "tabFlash": "(!) Alert — ",
+    "toast": {
+      "title": "Alert",
+      "view": "View"
+    }
+  },
+  "annotation": {
+    "add": "Add annotation",
+    "addTitle": "Add annotation",
+    "cat": {
+      "custom": "Custom",
+      "issue": "Issue",
+      "maintenance": "Maintenance",
+      "milestone": "Milestone",
+      "trip": "Trip",
+      "upgrade": "Upgrade"
+    },
+    "category": "Category",
+    "contextChanged": "This form belongs to {{target}}. Return to that context to save, or cancel and open a new form.",
+    "date": "Date",
+    "descPlaceholder": "Optional description...",
+    "description": "Description",
+    "label": "Label",
+    "labelPlaceholder": "e.g., battery replaced",
+    "listTitle": "Annotations",
+    "removeNamed": "Remove annotation: {{label}}",
+    "savedStale": "Annotation saved for {{target}}. The chart context changed. This form is retained for reference; close it before adding another annotation.",
+    "targetFleet": "{{chart}} — fleet-wide — scope {{scope}}",
+    "targetVehicle": "{{chart}} — vehicle {{vehicleId}} — scope {{scope}}"
+  },
+  "annotations": {
+    "add": "Add annotation",
+    "hide": "Hide annotations",
+    "show": "Show annotations",
+    "markerRow": "Annotations on this chart"
+  },
+  "app": {
+    "newVersion": {
+      "later": "Later",
+      "message": "A new version of TeslaSync is available.",
+      "reload": "Reload"
+    }
+  },
+  "browserNotifications": {
+    "toast": {
+      "alertTitle": "TeslaSync Alert",
+      "exportFailedBody": "Data export failed. Check the exports page for details.",
+      "exportFailedTitle": "Export Failed",
+      "exportReadyBody": "{{filename}} is ready for download",
+      "exportReadyBodyGeneric": "Your data export is ready for download",
+      "exportReadyTitle": "Export Ready"
+    }
+  },
+  "carAnimation": {
+    "tesla": "Tesla vehicle illustration",
+    "charging": "Charging",
+    "loading": "Loading",
+    "battery": "Battery at {{level}} percent"
+  },
+  "changelog": {
+    "title": "Changelog",
+    "subtitle": "History of features, improvements, and fixes",
+    "openModal": "What's new",
+    "unseenHint": "{{count}} new release(s)",
+    "unseenAria": "unseen changelog",
+    "modal": {
+      "title": "What's new in TeslaSync",
+      "subtitleFirstVisit": "Welcome! Here's a quick tour of what TeslaSync ships with right now.",
+      "subtitleSinceLastVisit": "{{count}} new release(s) since your last visit.",
+      "subtitleCaughtUp": "You're all caught up — here's the full release history.",
+      "empty": "No release notes are available yet.",
+      "viewFull": "View full changelog",
+      "gotIt": "Got it"
+    },
+    "badges": {
+      "latest": "Latest",
+      "stable": "Stable",
+      "beta": "Beta"
+    },
+    "sections": {
+      "added": "Added",
+      "changed": "Changed",
+      "fixed": "Fixed",
+      "removed": "Removed",
+      "deprecated": "Deprecated",
+      "security": "Security"
+    },
+    "releaseNotes": {
+      "heading": "What's new",
+      "empty": "No release notes available yet."
+    }
+  },
+  "chart": {
+    "a11y": {
+      "fallbackTableLabel": "{{title}} — data table",
+      "summary": "Chart: {{title}}"
+    },
+    "export": {
+      "copy": "Copy image to clipboard",
+      "copyFailed": "Failed to copy chart image",
+      "copyFallback": "Clipboard not available — image downloaded instead",
+      "copySuccess": "Chart image copied to clipboard",
+      "csv": "Download data as CSV",
+      "disabledTooltip": "Chart not ready to export",
+      "failed": "Could not prepare the {{format}} export.",
+      "menuLabel": "Export chart",
+      "png": "Save as PNG",
+      "preparing": "Preparing chart export…",
+      "svg": "Save as SVG"
+    },
+    "loading": "Loading chart…",
+    "noData": "No data available",
+    "noDataDescription": "No chartable observations are available for the current selection yet.",
+    "sampling": {
+      "a11yDisclosure": "Visual series is sampled: {{rendered}} of {{source}} observations are rendered.",
+      "disclosure": "Showing {{rendered}} of {{source}} observations for display."
+    }
+  },
+  "combobox": {
+    "clearAria": "Clear selection",
+    "closeListAria": "Hide options",
+    "loading": "Loading",
+    "moreHidden": "{{count}} more — refine search",
+    "noResults": "No results",
+    "openListAria": "Show options",
+    "resultsCount": "{{count}} results",
+    "resultsCountOne": "1 result"
+  },
+  "common": {
+    "clearSearch": "Clear search",
+    "invalidNumber": "Enter a valid number",
+    "unitListHint": "Separate values with semicolons",
+    "preferredUnitInputHint": "Enter {{unit}}. Saved thresholds remain canonical SI values.",
+    "name": "Name",
+    "type": "Type",
+    "description": "Description",
+    "emptyResultsForTitle": "No {{title}} found.",
+    "loading": "Loading...",
+    "noData": "No data available",
+    "noReading": "No reading",
+    "noDataForPeriod": "No data available for this period",
+    "noChargingRecords": "No charging records match the current selection.",
+    "noChargingRecordsDescription": "Adjust the vehicle or date filters, or return after more charging history is recorded.",
+    "noAnalyticsRecords": "No analytics records match the current selection.",
+    "noAnalyticsRecordsDescription": "Adjust the current filters or return after more fleet activity is recorded.",
+    "save": "Save",
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "edit": "Edit",
+    "quickView": "Quick view",
+    "create": "Create",
+    "search": "Search",
+    "clear": "Clear",
+    "export": "Export",
+    "refresh": "Refresh",
+    "fullscreen": {
+      "enter": "Enter fullscreen",
+      "exit": "Exit fullscreen"
+    },
+    "copyLink": {
+      "action": "Copy link",
+      "label": "Copy link to this view",
+      "copied": "Copied",
+      "success": "Link copied to clipboard",
+      "error": "Could not copy link"
+    },
+    "copyButton": {
+      "copy": "Copy",
+      "copied": "Copied",
+      "successToast": "Copied to clipboard",
+      "errorToast": "Failed to copy"
+    },
+    "codeBlock": {
+      "aria": "{{language}} code snippet"
+    },
+    "online": "Online",
+    "offline": "Offline",
+    "connected": "Connected",
+    "disconnected": "Disconnected",
+    "noVehicleSelected": {
+      "title": "No vehicle selected",
+      "desc": "Add a vehicle to your fleet to see data on this page.",
+      "action": "Set up TeslaSync"
+    },
+    "close": "Close",
+    "true": "True",
+    "false": "False",
+    "yes": "Yes",
+    "no": "No",
+    "on": "On",
+    "off": "Off",
+    "back": "Back",
+    "status": "Status",
+    "locked": "Locked",
+    "unlocked": "Unlocked",
+    "sentry": "Sentry",
+    "sentryOn": "Sentry ON",
+    "sentryOff": "Sentry OFF",
+    "sentryUnknown": "Sentry unknown",
+    "active": "Active",
+    "min": "min",
+    "free": "Free",
+    "confirm": "Confirm",
+    "send": "Send",
+    "learnMore": "Learn more",
+    "recentDrives": "Recent drives",
+    "viewAll": "View all",
+    "noDrives": "No drives recorded yet",
+    "recentCharges": "Recent charges",
+    "noCharges": "No charging sessions recorded yet",
+    "climate": "Climate",
+    "insideTemp": "Cabin",
+    "outsideTemp": "Outside",
+    "unknown": "Unknown",
+    "liveTelemetry": "Live telemetry",
+    "powertrain": "Powertrain",
+    "security": "Security",
+    "inactive": "Inactive",
+    "closed": "Closed",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "battery": "Battery",
+    "speed": "Speed",
+    "inside": "Inside",
+    "odometer": "Odometer",
+    "charger": "Charger",
+    "tirePressure": "Tire pressure",
+    "current": "Current",
+    "remaining": "Remaining",
+    "range": "Range",
+    "distance": "Distance",
+    "duration": "Duration",
+    "charging": "Charging",
+    "notCharging": "Not charging",
+    "level": "Level",
+    "driving": "Driving",
+    "parked": "Parked",
+    "power": "Power",
+    "state": "State",
+    "date": "Date",
+    "energy": "Energy",
+    "cost": "Cost",
+    "normal": "Normal",
+    "low": "Low",
+    "critical": "Critical",
+    "wakeUp": "Wake up",
+    "location": "Location",
+    "vehicleConfig": "Vehicle configuration",
+    "carPreferences": "Car display preferences",
+    "speedHistory": "Speed history",
+    "positionDataWillAppear": "Position data will appear here",
+    "climateOn": "Climate ON",
+    "climateOff": "Climate OFF",
+    "batteryLevel": "Battery level",
+    "estimatedRange": "Estimated range",
+    "chargeRate": "Charge rate",
+    "vehicle": "Vehicle",
+    "open": "Open",
+    "minShort": "min",
+    "saving": "Saving…",
+    "update": "Update",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "undo": "Undo",
+    "dismiss": "Dismiss",
+    "printButton": {
+      "print": "Print"
+    },
+    "previous": "Previous",
+    "next": "Next",
+    "retry": "Retry",
+    "outside": "Outside",
+    "remove": "Remove",
+    "high": "High",
+    "actions": "Actions",
+    "keep": "Keep reservation",
+    "category": "Category",
+    "percentage": "%",
+    "timestamp": "Timestamp",
+    "unavailable": "Unavailable",
+    "noDataAvailable": "No data available",
+    "dash": "—",
+    "opensInNewTab": "(opens in a new tab)",
+    "error": "Error",
+    "allTime": "All time",
+    "units": {
+      "meterShort": "m"
+    },
+    "clearFilters": "Clear filters",
+    "notAvailable": "N/A",
+    "panel": "Panel",
+    "unknownError": "unknown error",
+    "notProvided": "Not provided",
+    "time": "Time",
+    "vehicles": "Vehicles",
+    "none": "None",
+    "notApplicable": "Not applicable",
+    "dataSources": {
+      "status": {
+        "paused": "Refresh paused"
+      }
+    },
+    "freshness": {
+      "lastUpdated": "Last updated: {{time}}",
+      "updating": "Updating…"
+    },
+    "dataState": {
+      "stale": {
+        "message": "The latest values are temporarily unavailable. Previously loaded data remains visible."
+      }
+    },
+    "idealRange": "Ideal Range",
+    "ratedRange": "Rated Range",
+    "reviewDetails": "Review details"
+  },
+  "compat": {
+    "banner": {
+      "title": "Your browser is missing required features",
+      "body": "TeslaSync needs {{features}} to work correctly. {{recommendation}}",
+      "recommendation": "Use Chrome ≥ 110, Edge ≥ 110, Firefox ≥ 109, or Safari ≥ 16.",
+      "dismiss": "Dismiss"
+    }
+  },
+  "confirm": {
+    "silence": {
+      "checkbox": "Don't ask again for this action"
+    }
+  },
+  "consent": {
+    "banner": {
+      "accept": "Accept all",
+      "body": "TeslaSync uses strictly necessary storage to keep you signed in and to remember your preferences. With your consent, we also collect anonymous performance and error reports to improve the app. You can change your mind any time in Settings → Privacy.",
+      "decline": "Decline non-essential",
+      "hideDetails": "Hide details",
+      "manage": "Manage preferences",
+      "title": "Cookies & analytics"
+    },
+    "category": {
+      "alwaysOn": "Always on",
+      "analytics": {
+        "body": "Anonymous Core Web Vitals (page-load timings) and uncaught error reports sent to this TeslaSync instance to help operators diagnose issues. No third parties involved.",
+        "title": "Performance & error reporting"
+      },
+      "essential": {
+        "body": "Authentication, session, theme, and saved drafts. Required for the app to work and exempt from consent under the ePrivacy directive.",
+        "title": "Strictly necessary"
+      }
+    }
+  },
+  "contextMenu": {
+    "menuLabel": "Context menu"
+  },
+  "dataSources": {
+    "partialMessage": "Available sections remain visible. Source status is tracked independently below.",
+    "staleMessage": "Previously loaded data remains visible while affected sources recover.",
+    "unavailableMessage": "No requested source has returned usable data yet.",
+    "retry": "Retry unavailable sources",
+    "labels": {
+      "applicationSettings": "Application settings",
+      "alertHistory": "Alert history",
+      "backupConfigurations": "Backup configurations",
+      "backupRuns": "Backup runs",
+      "captureStatistics": "Capture statistics",
+      "chargingHistory": "Charging history",
+      "climateHistory": "Climate history",
+      "connectionPool": "Connection pool",
+      "dailyMileage": "Daily mileage",
+      "databaseStatistics": "Database statistics",
+      "driveHistory": "Drive history",
+      "efficiencySummary": "Efficiency summary",
+      "energyStatusHistory": "Energy status history",
+      "fleetAnalytics": "Fleet analytics",
+      "latestClimateState": "Latest climate state",
+      "latestSecurityState": "Latest security state",
+      "liveVehicleState": "Live vehicle state",
+      "liveEnergyStatus": "Live energy status",
+      "liveTirePressure": "Latest tire pressure",
+      "maintenanceItems": "Maintenance items",
+      "migrationStatus": "Migration status",
+      "mileageSummary": "Mileage summary",
+      "monthlyMileage": "Monthly mileage",
+      "notificationChannels": "Notification channels",
+      "notificationStats": "Delivery statistics",
+      "pollingConfiguration": "Polling configuration",
+      "rateLimits": "Rate-limit budgets",
+      "runtimeVersion": "Runtime version",
+      "selectedSignalHistory": "Selected signal history",
+      "securityHistory": "Security history",
+      "serviceRecords": "Service records",
+      "shareInvitations": "Share invitations",
+      "signalAHistory": "Signal A history",
+      "signalBHistory": "Signal B history",
+      "signalCatalog": "Signal catalog",
+      "softwareUpdates": "Software updates",
+      "tirePressureHistory": "Tire pressure history",
+      "vampireDrainEvents": "Parked-drain events",
+      "vampireDrainStats": "Vampire-drain statistics",
+      "vehicleDrivers": "Vehicle drivers",
+      "vehicleEnergyFlow": "Vehicle energy flow",
+      "vehicleEnergySummary": "Vehicle energy summary",
+      "vehicleRegistry": "Vehicle registry",
+      "workerQueues": "Worker queues",
+      "fsdInsights": "Supervised driving"
+    },
+    "status": {
+      "ready": "Ready",
+      "loading": "Loading",
+      "refreshing": "Refreshing",
+      "paused": "Refresh paused",
+      "pausedOffline": "Paused offline",
+      "failed": "Failed",
+      "refreshFailed": "Cached · refresh failed",
+      "pending": "Pending"
+    }
+  },
+  "dataState": {
+    "partial": {
+      "message": "Some sources did not respond. Available results remain visible and are not treated as complete.",
+      "title": "Partial data"
+    },
+    "stale": {
+      "message": "The latest values are temporarily unavailable. Previously loaded data remains visible.",
+      "title": "Data may be stale"
+    },
+    "staleNamed": {
+      "title": "{{label}} may be out of date"
+    },
+    "unavailable": {
+      "message": "A required service is unavailable. This section will recover when the dependency returns.",
+      "title": "Service unavailable"
+    },
+    "unsupported": {
+      "message": "This feature is not enabled by the current deployment configuration.",
+      "title": "Feature not supported"
+    }
+  },
+  "dataUnavailable": {
+    "filterScope": {
+      "body": "The query succeeded and returned zero rows for the selected vehicle, date range and filters.",
+      "title": "No records match the current filters",
+      "whatToDo": "Widen the date range or clear filters before concluding that the data is missing."
+    },
+    "ingestionLag": {
+      "body": "The newest stored row is older than expected, so recent activity has not been written yet.",
+      "title": "Ingestion is behind",
+      "whatToDo": "Wait for the pipeline to catch up. If the gap keeps growing, check pipeline health."
+    },
+    "permission": {
+      "body": "The server refused the request for this scope. This is an access decision, not a failure — the data may well exist.",
+      "title": "Your account cannot read this data",
+      "whatToDo": "Request access from an administrator. Retrying or reloading will return the same result."
+    },
+    "retention": {
+      "body": "Rows older than the configured retention horizon are deleted permanently, so no query can return them.",
+      "title": "Part of this range is older than the retention window",
+      "whatToDo": "Shorten the range to stay inside retention, or ask an administrator to extend the retention policy."
+    },
+    "serviceOutage": {
+      "body": "A dependency this view needs is unreachable or erroring, so the request could not be answered.",
+      "title": "A required service did not respond",
+      "whatToDo": "Check system status for a known incident. The view recovers automatically once the dependency returns."
+    },
+    "vehicleAsleep": {
+      "body": "Tesla stops reporting while a vehicle sleeps. The values shown are the last ones received before it slept.",
+      "title": "The vehicle is asleep",
+      "whatToDo": "Nothing — this is normal and preserves range. Data resumes automatically when the vehicle wakes."
+    },
+    "vehicleOffline": {
+      "body": "The vehicle is not reachable — usually no cellular coverage, or the car is in a garage or transport mode.",
+      "title": "The vehicle is offline",
+      "whatToDo": "Wait for connectivity to return. Repeated wake attempts will not help and consume range."
+    },
+    "whatToDo": "What to do"
+  },
+  "date": {
+    "preset": {
+      "last7": "Last 7 days"
+    }
+  },
+  "demoData": {
+    "title": "Sample data present",
+    "detail": "DRILL vehicles and their drive and charging history are synthetic, not live activity.",
+    "mobileSummary": "Not live",
+    "showDetails": "Details",
+    "hideDetails": "Less"
+  },
+  "demoMode": {
+    "label": "DEMO DATA — synthetic sample, not your vehicle"
+  },
+  "density": {
+    "table": "Table",
+    "compact": "Compact",
+    "comfortable": "Comfortable",
+    "spacious": "Spacious",
+    "groupLabel": "List density"
+  },
+  "developerReference": {
+    "layout": {
+      "about": {
+        "title": "About this analysis"
+      },
+      "card": {
+        "descriptionHelp": "Read full description for {{title}}"
+      },
+      "locked": {
+        "unknownProgress": "Unlock progress is unknown; no threshold has been inferred."
+      },
+      "source": {
+        "loading": "Loading {{label}}"
+      }
+    },
+    "mobileGrid": {
+      "actions": {
+        "clear": "Clear",
+        "retry": "Retry"
+      },
+      "desktop": {
+        "details": "Open reference details and actions"
+      },
+      "footer": {
+        "loadMore": "Load {{count}} more",
+        "showing": "Showing {{count}} of {{total}}"
+      },
+      "gaps": {
+        "mapping": "Invalid mobile mapping: provide at most three unique metadata fields and unique detail fields."
+      },
+      "selection": {
+        "enter": "Select",
+        "row": "Select {{title}}"
+      },
+      "states": {
+        "loading": "Loading reference rows",
+        "noMatch": "Nothing matches “{{query}}”"
+      }
+    }
+  },
+  "draft": {
+    "recovery": {
+      "close": "Close",
+      "discard": "Discard",
+      "dismiss": "Dismiss",
+      "empty": "No drafts to restore.",
+      "fallbackLabel": "Unsaved draft",
+      "modalBody": "These drafts were saved in your browser before this session. Resume to continue editing or discard to clear them.",
+      "modalTitle": "Restore unsaved drafts",
+      "promptBody": "You have {{count}} unsaved drafts from a previous session.",
+      "promptBody_one": "You have {{count}} unsaved draft from a previous session.",
+      "promptBody_other": "You have {{count}} unsaved drafts from a previous session.",
+      "promptTitle": "Unsaved drafts restored",
+      "resume": "Resume",
+      "review": "Review",
+      "savedAt": "Saved {{when}}"
+    }
+  },
+  "editableText": {
+    "saving": "Saving…",
+    "error": {
+      "empty": "Value cannot be empty",
+      "saveFailed": "Save failed"
+    },
+    "announce": {
+      "saved": "{{label}} saved"
+    },
+    "rename": {
+      "geofence": "Rename geofence {{name}}",
+      "alertRule": "Rename alert rule {{name}}"
+    }
+  },
+  "error": {
+    "forbidden": {
+      "message": "Your account does not have permission to view or change this resource.",
+      "title": "Permission denied"
+    },
+    "network": {
+      "message": "Check your internet connection and try again.",
+      "offlineDetail": "We'll retry automatically when your connection returns.",
+      "offlineTitle": "You're offline",
+      "retryWhenOnline": "Retry when online",
+      "title": "Can't reach server"
+    },
+    "notFound": {
+      "cta": "Back to list",
+      "message": "It may have been deleted or the link is wrong.",
+      "thingDefault": "Resource",
+      "title": "{{thing}} not found"
+    },
+    "request": {
+      "message": "Review the request and try again. No changes were applied.",
+      "title": "Request could not be completed"
+    },
+    "retry": "Retry",
+    "serverError": {
+      "message": "Something went wrong on our end. Please try again.",
+      "title": "Server error"
+    },
+    "timeout": {
+      "message": "The service did not respond in time. Existing data has not been changed.",
+      "title": "Request timed out"
+    },
+    "unauthorized": {
+      "cta": "Sign in",
+      "message": "Your session has expired. Please sign in again.",
+      "title": "Sign in required"
+    },
+    "unavailable": {
+      "message": "A required service is temporarily unavailable. Try again after it recovers.",
+      "title": "Service unavailable"
+    },
+    "unsupported": {
+      "message": "This feature is not available with the current server or deployment configuration.",
+      "title": "Feature not supported"
+    },
+    "waiting": {
+      "message": "We're pausing requests briefly. Data will refresh automatically.",
+      "retryMessage": "Requests are paused briefly. Wait before retrying.",
+      "title": "Waiting for upstream"
+    }
+  },
+  "errorBoundary": {},
+  "errorHelp": {
+    "title": "Where to look next"
+  },
+  "errors": {
+    "section": {
+      "title": "This section failed to load",
+      "subtitle": "Other parts of the page should still work.",
+      "chartTitle": "This chart failed to load",
+      "tableTitle": "This table failed to render",
+      "widgetTitle": "Widget failed to load"
+    }
+  },
+  "filter": {
+    "pending": "Filtering…"
+  },
+  "form": {
+    "required": "required",
+    "validation": {
+      "summaryTitleOne": "Fix 1 problem before continuing",
+      "summaryTitleMany": "Fix {{count}} problems before continuing"
+    }
+  },
+  "forms": {
+    "discard": "Discard changes",
+    "keepEditing": "Keep editing",
+    "unsavedTitle": "Unsaved changes",
+    "unsavedWarning": "You have unsaved changes. Discard them?"
+  },
+  "freshness": {
+    "ariaLabel": "{{status}} · {{age}}",
+    "days": "{{d}}d ago",
+    "error": "error",
+    "fresh": "Up to date",
+    "hours": "{{h}}h ago",
+    "justNow": "just now",
+    "lastUpdated": "Last updated: {{time}}",
+    "minutes": "{{m}}m ago",
+    "neverUpdated": "Never updated",
+    "refreshState": "Refresh data · {{state}}",
+    "source": "Source: {{source}}",
+    "stale": "Stale",
+    "updating": "updating…",
+    "updatingTooltip": "Updating…",
+    "weeks": "{{w}}w ago"
+  },
+  "fsm": {
+    "rangeOption": {
+      "all": "All time",
+      "d30": "Last 30 days",
+      "d7": "Last 7 days",
+      "d90": "Last 90 days",
+      "h1": "Last 1 hour",
+      "h24": "Last 24 hours",
+      "h6": "Last 6 hours"
+    },
+    "typeOption": {
+      "all": "All FSMs",
+      "telemetryConnection": "Telemetry connection",
+      "vehicle": "Vehicle"
+    }
+  },
+  "gas": {},
+  "global": {
+    "loading": "Loading"
+  },
+  "glossary": {
+    "degradation": {
+      "howMeasured": "Derived from many observed charges over weeks. A single reading is noise: temperature, recent fast charging and a resting pack all shift the estimate by more than a year of real loss.",
+      "term": "Degradation"
+    },
+    "efficiency": {
+      "howMeasured": "Computed from completed drives that report both distance and energy. Charging losses are not included, so a wall-meter figure will always look worse than this one.",
+      "term": "Efficiency"
+    },
+    "phantomDrain": {
+      "howMeasured": "Measured only across parked, non-charging windows. Sentry mode, cabin overheat protection, preconditioning and frequent polling all raise it, and each is a setting rather than a fault.",
+      "term": "Phantom drain (vampire drain)"
+    },
+    "ratedRange": {
+      "definition": "A rating, not a prediction: the current state of charge multiplied by a fixed EPA-derived distance per percent. It ignores weather, speed, terrain and load.",
+      "howMeasured": "Reported by the vehicle. Because the multiplier is fixed, rated range moves only when state of charge or the pack’s estimated capacity moves — real trips almost always use more.",
+      "term": "Rated range"
+    },
+    "signalFreshness": {
+      "howMeasured": "Freshness is the age of the last received value, not a health check. A sleeping vehicle produces stale signals by design; that is normal and costs no range.",
+      "term": "Signal freshness"
+    },
+    "soc": {
+      "definition": "The percentage of usable energy currently left in the battery, where 100% is a full charge of the pack as it exists today — not as it was when new.",
+      "howMeasured": "Reported directly by the vehicle. The displayed value already excludes the buffer the car reserves below 0%, so a car at 0% is not an empty pack.",
+      "term": "State of charge (SOC)"
+    },
+    "stateOfHealth": {
+      "howMeasured": "Estimated from observed full-charge capacity over time. It is an estimate with a real error bar, which is why the trend matters more than any single value.",
+      "term": "State of health (SoH)"
+    },
+    "tooltipLabel": "What is {{term}}?"
+  },
+  "help": {
+    "battery": {
+      "degradationRate": "Annualised rate of capacity loss based on observed SoH trend. Combines calendar fade (time at temperature/SoC) and cycle fade (kWh throughput).",
+      "soh": "State of health — current usable capacity divided by the original rated capacity, expressed as a percentage. Higher is better; new packs start at 100%."
+    },
+    "feedback": "Open feedback / bug report form",
+    "feedbackLabel": "Report a problem",
+    "lifetime": {
+      "avgEfficiency": "Average energy used per unit distance across the whole driving history (Wh/km). Lower is better — temperature, speed, and terrain are the main drivers."
+    },
+    "shortcuts": "Open keyboard shortcuts",
+    "shortcutsLabel": "Keyboard shortcuts",
+    "signal": {
+      "stale": "A signal is marked stale when its last-seen value in Redis is older than 2 minutes — treat with caution; the vehicle may be offline or the pipeline may be backed up."
+    },
+    "tooltip": {
+      "iconLabel": "More info"
+    },
+    "tour": "Open tour launcher",
+    "tourLabel": "Take a tour",
+    "vampireDrain": {
+      "body": "Battery percentage lost per day while the vehicle is parked and not charging, derived from observed parked windows."
+    }
+  },
+  "honesty": {
+    "aria": "Telemetry honesty meter",
+    "guessed": "Guessed",
+    "live": "Live",
+    "missing": "Missing",
+    "stale": "Stale",
+    "subtitle": "Live, stale, guessed, or missing — the same words FSD uses when it refuses to invent km.",
+    "title": "Telemetry honesty",
+    "tooltip": "Live {{live}} · Stale {{stale}} · Guessed {{guessed}} · Missing {{missing}} · Stream {{stream}}"
+  },
+  "impersonation": {
+    "banner": {
+      "body": "You are viewing TeslaSync as another subject. End impersonation to restore your session.",
+      "end": "End impersonation",
+      "ending": "Ending…",
+      "endsIn": "Expires in {{time}}",
+      "expired": "Session expired",
+      "title": "Impersonating {{target}}"
+    }
+  },
+  "installPrompt": {
+    "dismiss": "Dismiss install prompt",
+    "failed": "The install dialog could not open. In Chrome, open the menu and choose install app.",
+    "install": "Install",
+    "ios": {
+      "intro": "iOS installs web apps from the Safari share menu — there is no automatic install button.",
+      "step1": "Tap the Share button in Safari.",
+      "step2": "Choose Add to Home Screen.",
+      "step3": "Confirm with Add."
+    },
+    "subtitle": "Add to home screen for native experience",
+    "title": "Install TeslaSync"
+  },
+  "lightbox": {
+    "counter": "{{current}} / {{total}}",
+    "close": "Close image viewer",
+    "previous": "Previous image",
+    "next": "Next image",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "zoomReset": "Reset zoom",
+    "zoomPercent": "{{value}}%"
+  },
+  "listExport": {
+    "button": "Export",
+    "csv": "Download as CSV",
+    "disabledTooltip": "No data to export",
+    "exporting": "Preparing {{format}} export…",
+    "failed": "Could not prepare the {{format}} export.",
+    "json": "Download as JSON",
+    "menuLabel": "Export list",
+    "scopeLegend": "Export scope",
+    "selectedWithCount": "Selected ({{count}})",
+    "visible": "Visible",
+    "visibleWithCount": "Visible ({{count}})"
+  },
+  "mask": {
+    "reveal": "Reveal value",
+    "hide": "Hide value",
+    "copy": "Copy value"
+  },
+  "modal": {
+    "close": "Close"
+  },
+  "nav": {
+    "today": "today",
+    "drivesToday_one": "{{count}} drive today",
+    "drivesToday_other": "{{count}} drives today",
+    "currentDriveScore": "Drive score {{score}}",
+    "deck": {
+      "groups": "Sections and shortcuts",
+      "suggested": "Suggested",
+      "saved": "Saved",
+      "allPages": "All pages",
+      "suggestedCount_one": "{{count}} suggestion",
+      "suggestedCount_other": "{{count}} suggestions",
+      "favoritesCount_one": "{{count}} pinned page",
+      "favoritesCount_other": "{{count}} pinned pages",
+      "pageCount_one": "{{count}} page",
+      "pageCount_other": "{{count}} pages",
+      "alerts": "Alerts",
+      "alertCount_one": "{{count}} unread alert",
+      "alertCount_other": "{{count}} unread alerts",
+      "vehicles": "Cars",
+      "vehicleCount_one": "{{count}} vehicle",
+      "vehicleCount_other": "{{count}} vehicles",
+      "display": "Display",
+      "expand": "Expand sidebar",
+      "collapse": "Collapse sidebar",
+      "collapseShort": "Collapse",
+      "backToRail": "Back to sections",
+      "close": "Close panel",
+      "collapsePanel": "Collapse secondary navigation",
+      "expandPanel": "Expand secondary navigation",
+      "filterSection": "Filter {{section}} tools…",
+      "filterSectionLabel": "Filter {{section}} tools",
+      "clearFilter": "Clear filter",
+      "noFilterResults": "No tools match \"{{query}}\".",
+      "quickAccessPins": "Quick access pins",
+      "quickAccessLink": "Quick access: {{page}}",
+      "removeQuickPin": "Remove {{page}} from quick access",
+      "pinHint": "Pin pages to save",
+      "pinOfflineHint": "Saved here until navigation pins can sync",
+      "noQuickPins": "Pin a page below to keep it close.",
+      "expandAllGroups": "Expand all groups",
+      "collapseAllGroups": "Collapse all groups",
+      "allCaughtUp": "All caught up — nothing needs you right now.",
+      "now": "Now",
+      "upNext": "Up next",
+      "noFavorites": "Pin pages from any row and they will live here.",
+      "expandQuickPins": "Show quick access pins",
+      "collapseQuickPins": "Hide quick access pins",
+      "expandRecent": "Show recently used",
+      "collapseRecent": "Hide recently used"
+    },
+    "collections": {
+      "toggle": "{{group}}, {{count}} views",
+      "timeline": "Vehicle history",
+      "vehicles": "Fleet",
+      "digital_twin": "Live vehicle",
+      "locations": "Places",
+      "drives": "Drive records",
+      "trips": "Trip records",
+      "journeys": "Journey planning",
+      "drive_score": "Driving insights",
+      "driving_dynamics": "Driving performance",
+      "charging": "Charging activity",
+      "smart_charge": "Charge planning",
+      "charger_health": "Charging reliability",
+      "battery": "Battery insights",
+      "projected_range": "Range & Standby",
+      "energy": "Energy insights",
+      "maintenance": "Service & maintenance",
+      "tire_pressure": "Vehicle health",
+      "software_updates": "Firmware",
+      "climate_control": "Cabin climate",
+      "commands": "Command center",
+      "automations": "Alerts & automation",
+      "notifications_inbox": "Notification center",
+      "security_access": "Safety & security",
+      "tesla_account": "Tesla account & services",
+      "chatbot": "Helix tools",
+      "data_export": "Data management",
+      "ownership_tariff_lab": "Ownership costs",
+      "ownership_driver_attribution": "Driver insights",
+      "admin_flags": "Administration",
+      "dev_tools": "Developer workspace"
+    },
+    "diagnosticGroups": {
+      "systemHealth": "System health",
+      "dataHealth": "Database & data health",
+      "telemetry": "Telemetry troubleshooting",
+      "signalAnalysis": "Signal analysis",
+      "vehicle": "Vehicle diagnostics",
+      "vehicleCost": "Vehicle costs",
+      "sections": "{{group}} sections"
+    },
+    "reportGroups": {
+      "fleetInsights": "Fleet insights",
+      "drivingEfficiency": "Driving efficiency",
+      "costs": "Costs",
+      "sections": "{{group}} sections"
+    },
+    "workspaceContext": "Fleet operations",
+    "workspaceHeader": "Workspace command bar",
+    "quickAccess": "Quick access",
+    "workspacePages": "Workspace",
+    "dashboard": "Dashboard",
+    "liveMap": "Live map",
+    "vehicles": "Fleet",
+    "drives": "Drives",
+    "charging": "Charging",
+    "energy": "Energy",
+    "battery": "Battery health",
+    "analytics": "Analytics",
+    "analyticsPeriodCompare": "Period comparison",
+    "analyticsPeriodCompareSub": "This week vs last week",
+    "analyticsFleetCompare": "Fleet comparison",
+    "analyticsFleetCompareSub": "Vehicle vs vehicle",
+    "efficiency": "Efficiency",
+    "mileage": "Mileage",
+    "timeline": "Timeline",
+    "locations": "Locations",
+    "trips": "Trips",
+    "tirePressure": "Tire pressure",
+    "vampireDrain": "Vampire drain",
+    "softwareUpdates": "Software updates",
+    "projectedRange": "Projected range",
+    "statistics": "Statistics",
+    "alerts": "Alerts",
+    "commands": "Commands",
+    "geofences": "Geofences",
+    "notifications": "Notifications",
+    "notificationsInbox": "Inbox",
+    "notificationsArchived": "Archived",
+    "notificationsAlerts": "Alerts",
+    "notificationsChannels": "Channels",
+    "notificationsWebhooks": "Webhooks",
+    "notificationsBrowser": "Browser",
+    "notificationsQuietHours": "Quiet hours",
+    "notificationsRules": "Rules",
+    "notificationsStudio": "Studio",
+    "notificationsUnread": "{{count}} unread notifications",
+    "settings": "Settings",
+    "myActivity": "My activity",
+    "gpsFixQuality": "GPS fix quality",
+    "gpsState": {
+      "locked": "Locked",
+      "unlocked": "No fix",
+      "unknown": "Unknown"
+    },
+    "heading": "Heading",
+    "headingValue": "{{cardinal}} ({{degrees}}°)",
+    "unknown": "Unknown",
+    "quickNav": "Quick navigation",
+    "mobileHome": "Home",
+    "mobileDrives": "Drives",
+    "mobileCharging": "Charging",
+    "mobileBattery": "Battery",
+    "mobileMap": "Map",
+    "mobileMore": "More",
+    "currentPage": "Current page",
+    "closeSidebar": "Close sidebar",
+    "currentSection": "Current",
+    "unpinCurrent": "Remove current page from pinned",
+    "pinCurrent": "Pin current page",
+    "pinnedAction": "Pinned",
+    "pinAction": "Pin",
+    "pinned": "Pinned",
+    "recentlyUsed": "Recently used",
+    "sections": "Sections",
+    "expandAll": "Expand all sections",
+    "collapseAll": "Collapse all sections",
+    "compactOverview": "Overview",
+    "compactVehicles": "Vehicles",
+    "compactDrives": "Drives",
+    "compactCharging": "Charging",
+    "compactEnergy": "Energy",
+    "compactInsights": "Insights",
+    "compactOperations": "Operations",
+    "compactAdvancedIntelligence": "Advanced intelligence",
+    "compactAdministration": "Administration",
+    "compactDeveloper": "Developer",
+    "compactFleet": "Fleet",
+    "compactDriving": "Driving",
+    "compactChargingEnergy": "Charging & energy",
+    "compactBattery": "Battery",
+    "compactReportsAnalytics": "Reports & analytics",
+    "compactAutomationAlerts": "Automation & alerts",
+    "compactSystemDeveloper": "System & developer",
+    "compactSettingsAccount": "Settings & account",
+    "browseAllFeatures": "Browse all features",
+    "openSidebar": "Open sidebar",
+    "minDelay": "min delay",
+    "pageTitle": "Navigation & route",
+    "col": {
+      "time": "Time",
+      "destination": "Destination",
+      "distance": "Distance",
+      "eta": "ETA",
+      "lat": "Lat",
+      "lon": "Lon",
+      "home": "Home",
+      "work": "Work",
+      "latitude": "Lat",
+      "longitude": "Lon"
+    },
+    "wp": {
+      "name": "Name",
+      "type": "Type",
+      "distance": "Distance",
+      "kind": {
+        "supercharger": "Supercharger",
+        "destination": "Destination",
+        "waypoint": "Waypoint"
+      }
+    },
+    "subtitle": "Live location tracking and navigation status",
+    "refresh": "Refresh",
+    "status": "Navigation status",
+    "active": "Active",
+    "inactive": "Inactive",
+    "routeLastUpdated": "Route last updated",
+    "destination": "Destination",
+    "eta": "ETA",
+    "minutes": "min",
+    "distanceRemaining": "Distance remaining",
+    "trafficDelay": "Traffic delay",
+    "noGps": "GPS coordinates not available. Location data requires Fleet Telemetry HTTP streaming.",
+    "currentLocation": "Current location",
+    "locationUnavailable": "Location unavailable",
+    "homeStatus": "Home status",
+    "atHome": "At home",
+    "homelinkNearby": "HomeLink nearby",
+    "awayFromHome": "Away",
+    "workStatus": "Work status",
+    "atWork": "At work",
+    "notAtWork": "Away",
+    "metric": {
+      "distance": "Distance",
+      "eta": "ETA",
+      "trafficDelay": "Traffic delay",
+      "avgSpeed": "Avg speed",
+      "energyAtArrival": "Energy at arrival"
+    },
+    "speedProfile": "Speed profile",
+    "chartSpeed": "Speed (mph)",
+    "chartDistance": "Miles to arrival",
+    "legendSpeed": "Speed (mph)",
+    "legendMilesToArrival": "Miles to arrival",
+    "chartSpeedV2": "Speed ({{unit}})",
+    "chartDistanceV2": "Distance to arrival ({{unit}})",
+    "legendSpeedV2": "Speed ({{unit}})",
+    "legendDistanceToArrivalV2": "Distance to arrival ({{unit}})",
+    "waypoints": "Route waypoints",
+    "noWaypoints": "The active route does not include waypoint details.",
+    "noWaypointsDescription": "Stops appear here when vehicle navigation supplies waypoint metadata for the active route.",
+    "min": "min",
+    "recentDestinations": "Recent destinations",
+    "noDestinations": "No destination history available.",
+    "presenceChart": "Home / work presence",
+    "noPresence": "No presence history available.",
+    "locationHistory": "Location history",
+    "climate": "Climate",
+    "unpinPage": "Unpin {{page}}",
+    "vehicleComparison": "Fleet comparison",
+    "noActiveNav": "No active navigation. Start a route in your vehicle to see details here.",
+    "noHistory": "No location history available for this vehicle.",
+    "noSnapshots": "No location snapshots recorded yet.",
+    "noVehicle": "Select a vehicle to view navigation and route data.",
+    "manageVehicles": "Manage vehicles",
+    "trafficDelayTitle": "Route traffic delay",
+    "delay": "delay",
+    "resource": "Navigation",
+    "resourceHistory": "Location history",
+    "metricsAria": "Route metrics",
+    "statusAria": "Navigation status",
+    "presenceAria": "Location status",
+    "chartsAria": "Route charts",
+    "routeDetailAria": "Route details",
+    "historyAria": "Location history",
+    "speedHistoryAria": "Speed and distance-to-arrival area chart over time",
+    "speedHistoryTitle": "Speed & distance history",
+    "items": {
+      "account_2fa": "Two-factor auth",
+      "account_privacy": "Privacy",
+      "account_sessions": "Active sessions",
+      "action-center": "Action center",
+      "activity": "Activity timeline",
+      "admin_audit-log": "Audit log",
+      "admin_data-quality": "Data quality",
+      "admin_disk-forecast": "Disk forecast",
+      "admin_dlq": "DLQ inspector",
+      "admin_flags": "Platform feature flags",
+      "admin_gdpr-exports": "GDPR exports",
+      "admin_ingest-xray": "Ingest X-Ray",
+      "admin_live-signals": "Live signal inspector",
+      "admin_schema-drift": "Schema drift",
+      "admin_secret-rotation": "Secret rotation",
+      "admin_slow-queries": "Slow queries",
+      "admin_telemetry_coverage": "Telemetry coverage",
+      "admin_vehicle-cost": "Vehicle cost",
+      "alert-fatigue": "Alert fatigue",
+      "analytics": "Analytics",
+      "analytics_carbon": "Carbon intelligence",
+      "anomaly-detection": "Anomaly detection",
+      "api-keys": "API keys",
+      "api-logs": "API logs",
+      "api-playground": "API playground",
+      "arrival-reliability": "Arrival reliability",
+      "automations": "Automations",
+      "automation-history": "Automation history",
+      "backup": "Backup & restore",
+      "battery": "Battery health",
+      "battery-care": "Battery care",
+      "battery-cells": "Battery cells",
+      "battery-degradation": "Battery degradation",
+      "battery-passport": "Battery passport",
+      "benchmarks_privacy": "Private benchmarks",
+      "cabin-thermal": "Cabin thermal Model",
+      "charge-advisor": "Charge advisor",
+      "charge-departure-alignment": "Charge alignment",
+      "charge-interruption": "Charge interruption",
+      "charger-health": "Charger health",
+      "charger-resilience": "Charger resilience",
+      "charging": "Charging overview",
+      "charging-curve": "Charging curve",
+      "charging-heatmap": "Charging patterns",
+      "charging-thermal-tax": "Charging thermal tax",
+      "chatbot": "Helix chat",
+      "climate-control": "Climate control",
+      "cold-start": "Cold start cost",
+      "comfort-consistency": "Comfort consistency",
+      "command-history": "Command history",
+      "command-reliability": "Command reliability",
+      "commands": "Send commands",
+      "cost-analysis": "Cost analysis",
+      "cycle-stress": "Battery cycle stress",
+      "dashboard": "Dashboard",
+      "dashcam": "Dashcam & Sentry",
+      "data-export": "Data export",
+      "data-repair": "Data repair",
+      "day-log": "Day log",
+      "db-health": "Database health",
+      "departure-forecast": "Departure forecast",
+      "destination-transitions": "Destination transitions",
+      "dev-tools": "Developer tools",
+      "diagnostics_root-cause": "Root-cause intelligence",
+      "diagnostics_rul": "Remaining useful life",
+      "diagnostics_service-evidence": "Service evidence pack",
+      "digital-twin": "Vehicle live view",
+      "drive-archetypes": "Drive archetypes",
+      "drive-calendar": "Drive calendar",
+      "drive-compare": "Drive compare",
+      "drive-dna": "Drive DNA",
+      "drive-score": "Drive score",
+      "drives": "Drives",
+      "drivetrain-health": "Drivetrain health",
+      "driving-dynamics": "Driving dynamics",
+      "driving-rhythm": "Driving rhythm",
+      "efficiency": "Efficiency",
+      "efficiency-target": "Efficiency target",
+      "energy": "Energy usage",
+      "energy-flow": "Energy flow",
+      "energy-ledger": "Energy ledger",
+      "energy-orchestrator": "Energy orchestrator",
+      "energy-products": "Solar & Powerwall",
+      "explore": "Explore features",
+      "explorer": "Explorer",
+      "firmware-impact": "Firmware impact",
+      "fleet-api": "Fleet API",
+      "fleet-operations": "Fleet operations",
+      "fsd": "FSD insights",
+      "gas-price": "Gas prices",
+      "geofences": "Geofences",
+      "guard-mode": "Guard mode",
+      "hvac-cycling": "HVAC Cycling",
+      "integrations_helix": "Helix",
+      "intelligence-packs": "Intelligence packs",
+      "intelligence_behavioral-sentinel": "Behavioral sentinel",
+      "intelligence_causal-lab": "Causal experiment lab",
+      "intelligence_charging-forensics": "Charging forensics",
+      "intelligence_charging-site-twin": "Charging site twin",
+      "intelligence_component-survival": "Component survival",
+      "intelligence_emergency-resilience": "Emergency resilience",
+      "intelligence_federated-learning": "Federated learning",
+      "intelligence_firmware-canary": "Firmware canary",
+      "intelligence_journey-assurance": "Journey assurance",
+      "intelligence_road-hazards": "Road hazard mesh",
+      "intelligence_tco-optimizer": "TCO optimizer",
+      "intelligence_twin-lab": "Vehicle twin lab",
+      "journey-fragmentation": "Journey fragmentation",
+      "journeys": "Journeys",
+      "lifetime-stats": "Lifetime stats",
+      "live": "Live map",
+      "locations": "Saved locations",
+      "logbook": "Trip logbook",
+      "maintenance": "Maintenance",
+      "me_activity": "My activity",
+      "media-player": "Media player",
+      "mileage": "Mileage log",
+      "mileage-budget": "Mileage budget",
+      "milestones": "Milestones",
+      "mqtt-inspector": "MQTT inspector",
+      "navigation": "Navigation",
+      "notification-burn-rate": "Notification burn rate",
+      "notification-latency": "Notification latency",
+      "notifications_health": "Notification health",
+      "notifications_browser": "Browser notifications",
+      "notifications_channels": "Notification channels",
+      "notifications_inbox": "All notifications",
+      "notifications_quiet-hours": "Quiet hours",
+      "notifications_rules": "Alert rules",
+      "notifications_packs": "Alert packs",
+      "notifications_studio": "Alert studio",
+      "notifications_webhooks": "Webhooks",
+      "outage": "Outage autobiography",
+      "ownership_charging-reconciliation": "Invoice reconciliation",
+      "ownership_consumables-lifecycle": "Consumables lifecycle",
+      "ownership_data-governance": "Data governance",
+      "ownership_driver-attribution": "Driver attribution",
+      "ownership_insurance-telematics": "Insurance telematics",
+      "ownership_jurisdiction-compliance": "Jurisdiction compliance",
+      "ownership_model-trust": "Model trust lab",
+      "ownership_subscription-roi": "Subscription ROI",
+      "ownership_tariff-lab": "Utility tariff lab",
+      "ownership_warranty-command": "Warranty command",
+      "pack-capacity": "Pack capacity",
+      "parking": "Parking analytics",
+      "period-compare": "Period comparison",
+      "physics-cockpit": "Physics cockpit",
+      "power-flow": "Power flow",
+      "powershare": "Powershare",
+      "preconditioning-effectiveness": "Preconditioning effectiveness",
+      "projected-range": "Projected range",
+      "range-buffer": "Range buffer",
+      "redis-signals": "Redis signals",
+      "regen-efficiency": "Regen braking",
+      "resale-vault": "Warranty & resale vault",
+      "roadmap": "Roadmap",
+      "route-efficiency": "Route efficiency",
+      "safety-settings": "Safety settings",
+      "science": "Science lab",
+      "seasonal-efficiency": "Seasonal efficiency",
+      "security-access": "Security & access",
+      "segments": "Ghost racing",
+      "service-intelligence": "Recall & service intelligence",
+      "settings": "General settings",
+      "settings_fleet-setup": "Fleet setup",
+      "share-card": "Share card studio",
+      "signal-change-points": "Signal change points",
+      "signal-correlation": "Signal correlation",
+      "signal-deadband": "Signal deadband advisor",
+      "signal-entropy": "Signal entropy",
+      "signal-mutual-information": "Nonlinear signal coupling",
+      "signal-trend": "Signal trend",
+      "signals": "Live signals",
+      "sleep-efficiency": "Sleep efficiency",
+      "smart-charge": "Smart charging",
+      "software-updates": "Software updates",
+      "speed-profile": "Speed profile",
+      "speed-sweetspot": "Speed sweet spot",
+      "state-debugger": "State debugger",
+      "statistics": "Statistics",
+      "system-status": "System status",
+      "tco": "Cost of ownership",
+      "temperature-impact": "Temperature impact",
+      "tesla-account": "Tesla account",
+      "tesla-api-usage": "Tesla API usage",
+      "tesla-charging-history": "Charge history",
+      "tesla-features": "Feature flags",
+      "tesla-physics": "Physics overview",
+      "tesla-physics_black-box": "Black box 90s",
+      "tesla-physics_car-kept-living": "Car kept living",
+      "tesla-physics_charge-port": "Charge-port court",
+      "tesla-physics_clocks": "Three clocks",
+      "tesla-physics_contradictions": "Contradiction court",
+      "tesla-physics_dictionary": "Owner dictionary",
+      "tesla-physics_firmware-epochs": "Firmware epochs",
+      "tesla-physics_life-tape": "Life tape",
+      "tesla-physics_logbook": "Tesla-language logbook",
+      "tesla-physics_meters": "Trip-meter genealogy",
+      "tesla-physics_modes": "Mode laws",
+      "tesla-physics_nervous-system": "Nervous system",
+      "tesla-physics_range": "Range disagreement",
+      "tesla-physics_unknown": "Unknown OS",
+      "tesla-physics_vault": "Physics vault",
+      "tesla-orders": "Active orders",
+      "tesla-region": "Region & API",
+      "time-machine": "Time machine",
+      "timeline": "Timeline",
+      "tire-differential-drift": "Tire differential drift",
+      "tire-pressure": "Tire pressure",
+      "trip-planner": "Trip planner",
+      "trips": "Trips",
+      "utilization": "Utilization",
+      "vampire-drain": "Vampire drain",
+      "vehicle-comparison": "Compare vehicles",
+      "vehicle-management": "Vehicle management",
+      "vehicles": "My vehicles",
+      "weekly-digest": "Weekly digest",
+      "what-if": "What-if simulator"
+    },
+    "groups": {
+      "about": "About",
+      "account": "Account",
+      "advanced_intelligence": "Advanced intelligence",
+      "automation": "Automation",
+      "battery": "Battery",
+      "cabin": "Cabin",
+      "charging": "Charging",
+      "commands": "Commands",
+      "data": "Data",
+      "diagnostics": "Diagnostics",
+      "driving": "Driving",
+      "energy": "Energy",
+      "home": "Home",
+      "integrations": "Integrations",
+      "notifications": "Notifications",
+      "ownership_intelligence": "Ownership intelligence",
+      "reports": "Reports",
+      "security": "Security",
+      "service": "Service",
+      "settings": "Settings",
+      "tesla_physics": "Tesla physics",
+      "vehicles": "Vehicles"
+    },
+    "brief": {
+      "scope": "Selected vehicle · current route snapshot, latest 200 location snapshots, and independent arrival-energy telemetry; no common source window.",
+      "distance": "Remaining route distance, reported in meters.",
+      "eta": "Source ETA is in minutes; bridged as seconds and displayed in the original minute denomination.",
+      "delay": "Current route traffic delay in seconds; unknown differs from measured no delay.",
+      "average": "Mean of positive measured speeds in the latest 200 snapshots; measured stationary history yields zero, unmeasured history stays unknown.",
+      "arrival": "Expected arrival percentage comes from independent charging telemetry, not a calculation from the route history.",
+      "presenceScope": "Selected vehicle · latest location snapshot. False is a reported away state; missing presence is unknown.",
+      "heading": "Cardinal direction and rounded degrees retain the reported heading.",
+      "description": "Route distance, ETA and delay remain separate from history-derived speed and projected arrival energy.",
+      "presenceDescription": "GPS, heading and reported home/work presence retain their own known and missing states."
+    },
+    "suggest": {
+      "charging": "Charging now",
+      "alerts": "{{count}} need attention",
+      "chargingVehicle": "{{vehicle}} is charging",
+      "drivingVehicle": "{{vehicle}} is on the move",
+      "driving": "On the move",
+      "related": "Related to {{page}}"
+    },
+    "vehicleCount": "{{count}} vehicles",
+    "suggested": "Suggested",
+    "analyticsDesc": "Fleet insights",
+    "staleCount": "{{count}} stale rows",
+    "pinPage": "Pin {{page}} to favorites",
+    "empty": "No pages yet.",
+    "sidebar": "Sidebar navigation",
+    "drivesDesc": "Trip history",
+    "chargingDesc": "Sessions & costs",
+    "batteryDesc": "Health & degradation",
+    "automations": "Automations",
+    "sidenav": {
+      "shortAdvanced": "Advanced",
+      "shortOwnership": "Ownership",
+      "shortPhysics": "Physics",
+      "shortAlerts": "Alerts",
+      "shortConnect": "Connect",
+      "mobileVehicles": "Vehicles",
+      "mobileDriving": "Driving",
+      "hidePanel": "Hide panel",
+      "filterLabel": "Filter {{section}} pages",
+      "filter": "Filter {{section}}…",
+      "pinned": "Pinned",
+      "recent": "Recent",
+      "noMatches": "No pages match \"{{query}}\".",
+      "shortInbox": "Inbox"
+    }
+  },
+  "notFound": {
+    "title": "Page not found",
+    "heading": "We couldn't find that page",
+    "body": "{{path}} doesn't match any route.",
+    "didYouMean": "Did you mean:",
+    "goBack": "Go back",
+    "goHome": "Go to dashboard",
+    "openSearch": "Open command palette",
+    "suggestionsLabel": "Suggested pages"
+  },
+  "notifications": {
+    "bellPopover": {
+      "loading": "Loading…",
+      "title": "Notifications"
+    }
+  },
+  "operationalMode": {
+    "asOf": {
+      "description": "Historical state reconstructed at {{when}}. Operational changes are disabled.",
+      "label": "As of {{when}}",
+      "shortLabel": "As of",
+      "writeBlocked": "Return to live mode before making operational changes."
+    },
+    "cached": {
+      "description": "The connection is offline. Retained data remains available, but it may be stale.",
+      "label": "Cached",
+      "shortLabel": "Cached",
+      "writeBlocked": "Reconnect before making operational changes."
+    },
+    "live": {
+      "description": "Current data with live actions available.",
+      "label": "Live",
+      "shortLabel": "Live"
+    }
+  },
+  "operations": {
+    "reviewDetails": "Review details"
+  },
+  "pagination": {
+    "currentPage": "Page {{page}} of {{total}}",
+    "first": "First page",
+    "go": "Go",
+    "goToPage": "Go to page",
+    "invalidPage": "Enter a page from 1 to {{total}}.",
+    "last": "Last page",
+    "next": "Next page",
+    "page": "Page {{page}}",
+    "pageSize": "Rows per page",
+    "previous": "Previous page",
+    "rows": "Rows",
+    "rowsOption": "{{size}} / page",
+    "showing": "Showing {{start}}–{{end}} of {{total}}"
+  },
+  "palette": {
+    "cmd": {
+      "dashboardEdit": "Edit dashboard layout",
+      "shortcuts": "Show keyboard shortcuts",
+      "themePicker": "Open theme picker"
+    },
+    "placeholder": "Search pages, commands…"
+  },
+  "pin": {
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "pinned": "Pinned"
+  },
+  "presentation": {
+    "kiosk": {
+      "help": "Fullscreen monitoring with idle cursor and screen dimming.",
+      "open": "Open kiosk view"
+    },
+    "report": {
+      "copyHelp": "Preserves the current route and filter query.",
+      "copyLink": "Copy report link",
+      "help": "Clean navigation-free layout for printing and review.",
+      "linkCopied": "Report link copied",
+      "linkError": "Could not copy report link",
+      "open": "Open report view"
+    }
+  },
+  "pwa": {
+    "cache": {
+      "cachedAt": "Showing data cached {{relative}} ({{absolute}}).",
+      "cachedRange": "Showing cached data captured between {{oldestRelative}} ({{oldestAbsolute}}) and {{newestRelative}}.",
+      "cachedUnknown": "Showing cached data. The capture time is unknown — treat it as stale.",
+      "offlineNoData": "You're offline and nothing is cached for this view.",
+      "regionLabel": "Cached data disclosure"
+    },
+    "later": "Later",
+    "offline": {
+      "banner": "Showing cached data. Operational changes stay disabled until you reconnect.",
+      "title": "You're offline"
+    },
+    "reloadNow": "Reload now",
+    "update": {
+      "applying": "Reloading…",
+      "availableBody": "A newer build has been downloaded and is ready to apply.",
+      "availableTitle": "New version available",
+      "requiredBody": "This tab is running an older app version than the server. Reload to stay in sync.",
+      "requiredTitle": "Update required",
+      "runningLabel": "Running",
+      "serverLabel": "Server",
+      "unsavedBlocked": "Reload cancelled — finish or discard your unsaved changes first."
+    }
+  },
+  "ratelimit": {
+    "banner": "Too many requests — pausing for {{n}}s",
+    "retry": "Retry now"
+  },
+  "rbac": {},
+  "recentPages": {
+    "justNow": "Just now",
+    "shortDay": "d",
+    "shortHour": "h",
+    "shortMinute": "m"
+  },
+  "replay": {
+    "controls": {
+      "pause": "Pause",
+      "play": "Play",
+      "progress": "Playback progress",
+      "reset": "Reset",
+      "restart": "Restart",
+      "speed": "Playback speed",
+      "stop": "Stop"
+    },
+    "markers": {
+      "atPercent": "at {{pct}}%"
+    },
+    "overview": {
+      "clusterCount": "{{count}} events",
+      "clusterCount_one": "{{count}} event",
+      "clusterCount_other": "{{count}} events",
+      "label": "Event overview",
+      "positionUnavailable": "Position unavailable"
+    },
+    "shortcuts": {
+      "end": "⏭ end",
+      "frame": "Previous / next frame",
+      "help": "Show keyboard shortcuts",
+      "nextFrame": "⏭ frame",
+      "pause": "Pause",
+      "percent": "Jump to N×10%",
+      "play": "Play",
+      "playPause": "Play / Pause",
+      "prevFrame": "⏮ frame",
+      "seekBack": "⏪ −{{n}}s",
+      "seekForward": "⏩ +{{n}}s",
+      "skip10": "Skip ±10s",
+      "skip5": "Skip ±5s (shift = ±30s)",
+      "speed": "Speed up / slow down",
+      "speedDown": "Slower",
+      "speedUp": "Faster",
+      "start": "⏮ start",
+      "startEnd": "Jump to start / end",
+      "title": "Trip replay shortcuts"
+    }
+  },
+  "routes": {
+    "aPIKeys": "API keys",
+    "actionCenter": "Action center",
+    "activeSessions": "Active sessions",
+    "activityTimeline": "Activity timeline",
+    "analytics": "Analytics",
+    "anomalyDashboard": "Anomaly dashboard",
+    "apiLogs": "API logs",
+    "apiPlayground": "API playground",
+    "arrivalReliability": "Arrival reliability",
+    "auditLog": "Audit log",
+    "automationBuilder": "Automation builder",
+    "automationHistory": "Automation history",
+    "automationList": "Automation list",
+    "automations": "Automations",
+    "backupRestore": "Backup restore",
+    "batteryCare": "Battery care",
+    "batteryCells": "Battery cells",
+    "batteryDegradation": "Battery degradation",
+    "batteryHealth": "Battery health",
+    "batteryPassport": "Battery passport",
+    "behavioralSentinel": "Behavioral sentinel",
+    "cabinThermal": "Cabin thermal",
+    "carbonIntelligence": "Carbon intelligence",
+    "causalExperimentLab": "Causal experiment lab",
+    "chargeAdvisor": "Charge advisor",
+    "chargeDepartureAlignment": "Charge departure alignment",
+    "chargeDetail": "Charge detail",
+    "chargeInterruption": "Charge interruption",
+    "chargerHealth": "Charger health",
+    "chargerResilience": "Charger resilience",
+    "charging": "Charging",
+    "chargingCurve": "Charging curve",
+    "chargingForensics": "Charging forensics",
+    "chargingHeatmap": "Charging heatmap",
+    "chargingReconciliation": "Charging reconciliation",
+    "chargingSiteTwin": "Charging site twin",
+    "chargingThermalTax": "Charging thermal tax",
+    "chatbot": "Chatbot",
+    "climateControl": "Climate control",
+    "coldStart": "Cold start",
+    "comfortConsistency": "Comfort consistency",
+    "commandHistory": "Command history",
+    "commandReliability": "Command reliability",
+    "commands": "Commands",
+    "componentSurvival": "Component survival",
+    "connect": "Connect",
+    "consumablesLifecycle": "Consumables lifecycle",
+    "costAnalysis": "Cost analysis",
+    "cycleStress": "Cycle stress",
+    "dBHealthDashboard": "DB health dashboard",
+    "dLQInspector": "DLQ inspector",
+    "dashboard": "Dashboard",
+    "dashcamIntelligence": "Dashcam intelligence",
+    "dataExport": "Data export",
+    "dataGovernance": "Data governance",
+    "dataQuality": "Data quality",
+    "dataRepair": "Data repair",
+    "dayLog": "Day log",
+    "departureForecast": "Departure forecast",
+    "destinationTransitions": "Destination transitions",
+    "devTools": "Dev tools",
+    "digitalTwin": "Digital twin",
+    "diskForecast": "Disk forecast",
+    "driveArchetypes": "Drive archetypes",
+    "driveCalendar": "Drive calendar",
+    "driveCompare": "Drive compare",
+    "driveDNA": "Drive DNA",
+    "driveDetail": "Drive detail",
+    "driveScore": "Drive score",
+    "driverAttribution": "Driver attribution",
+    "drives": "Drives",
+    "drivetrainHealth": "Drivetrain health",
+    "drivingDynamics": "Driving dynamics",
+    "drivingRhythm": "Driving rhythm",
+    "efficiency": "Efficiency",
+    "efficiencyTarget": "Efficiency target",
+    "emergencyResilience": "Emergency resilience",
+    "energy": "Energy",
+    "energyFlow": "Energy flow",
+    "energyLedger": "Energy ledger",
+    "energyProducts": "Energy products",
+    "explore": "Explore",
+    "explorer": "Explorer",
+    "exports": "Exports",
+    "fSDInsights": "FSD insights",
+    "featureFlagsAdmin": "Feature flags admin",
+    "federatedLearningStudio": "Federated learning studio",
+    "feedbackQueue": "Feedback queue",
+    "firmwareCanary": "Firmware canary",
+    "firmwareImpact": "Firmware impact",
+    "fleetAPI": "Fleet API",
+    "fleetCompare": "Fleet compare",
+    "fleetOperations": "Fleet operations",
+    "fleetSetup": "Fleet setup",
+    "fleetTelemetryCoverage": "Fleet Telemetry coverage",
+    "gDPRExport": "GDPR export",
+    "gasPriceAutoPoll": "Gas price auto poll",
+    "geofences": "Geofences",
+    "glance": "Glance",
+    "guardMode": "Guard mode",
+    "helix": "Helix",
+    "help": "Help",
+    "hvacCycling": "HVAC cycling",
+    "incidentTimeline": "Incident timeline",
+    "ingestXRay": "Ingest X ray",
+    "insuranceTelematics": "Insurance telematics",
+    "intelligencePackMarketplace": "Intelligence pack marketplace",
+    "journeyAssurance": "Journey assurance",
+    "journeyFragmentation": "Journey fragmentation",
+    "journeys": "Journeys",
+    "jurisdictionCompliance": "Jurisdiction compliance",
+    "layoutReference": "Layout reference",
+    "legacyAlertRulesRedirect": "Legacy alert rules redirect",
+    "legacyAlertStudioRedirect": "Legacy alert studio redirect",
+    "lifetimeStats": "Lifetime stats",
+    "liveMap": "Live map",
+    "liveSignalInspector": "Live signal inspector",
+    "liveSignalMonitor": "Live signal monitor",
+    "locations": "Locations",
+    "mQTTInspector": "MQTT inspector",
+    "maintenance": "Maintenance",
+    "mediaPlayer": "Media player",
+    "mileage": "Mileage",
+    "mileageBudget": "Mileage budget",
+    "milestones": "Milestones",
+    "mobileGridReference": "Mobile grid reference",
+    "modelTrust": "Model trust",
+    "myActivity": "My activity",
+    "navigationRoute": "Navigation route",
+    "notificationHealth": "Notification health",
+    "notificationsArchived": "Notifications archived",
+    "notificationsAudit": "Notifications audit",
+    "notificationsBrowser": "Notifications browser",
+    "notificationsChannels": "Notifications channels",
+    "notificationsInbox": "Notifications inbox",
+    "notificationsPacks": "Notifications packs",
+    "notificationsQuietHours": "Notifications quiet hours",
+    "notificationsRules": "Notifications rules",
+    "notificationsStudio": "Notifications studio",
+    "onboarding": "Onboarding",
+    "outageAutobiography": "Outage autobiography",
+    "packCapacity": "Pack capacity",
+    "parkingAnalytics": "Parking analytics",
+    "periodCompare": "Period compare",
+    "physicsBlackBox": "Physics black box",
+    "physicsCarKeptLiving": "Physics car kept living",
+    "physicsChargePort": "Physics charge port",
+    "physicsClocks": "Physics clocks",
+    "physicsCockpit": "Physics cockpit",
+    "physicsContradictions": "Physics contradictions",
+    "physicsDictionary": "Physics dictionary",
+    "physicsFirmwareEpochs": "Physics firmware epochs",
+    "physicsLedger": "Physics ledger",
+    "physicsLifeTape": "Physics life tape",
+    "physicsLogbook": "Physics logbook",
+    "physicsMeters": "Physics meters",
+    "physicsModes": "Physics modes",
+    "physicsNervousSystem": "Physics nervous system",
+    "physicsRange": "Physics range",
+    "physicsUnknown": "Physics unknown",
+    "physicsVault": "Physics vault",
+    "powerDashboards": "Power dashboards",
+    "powerFlowDashboard": "Power flow dashboard",
+    "powerGrafanaPanel": "Power Grafana panel",
+    "powerSqlPlayground": "Power SQL playground",
+    "powershare": "Powershare",
+    "preconditioningEffectiveness": "Preconditioning effectiveness",
+    "privacy": "Privacy",
+    "privacyBenchmarks": "Privacy benchmarks",
+    "projectedRange": "Projected range",
+    "quickStats": "Quick stats",
+    "rangeBuffer": "Range buffer",
+    "redisSignalViewer": "Redis signal viewer",
+    "regenEfficiency": "Regen efficiency",
+    "remainingUsefulLife": "Remaining useful life",
+    "roadHazardMesh": "Road hazard mesh",
+    "roadmap": "Roadmap",
+    "rootCauseIntelligence": "Root cause intelligence",
+    "routeEfficiency": "Route efficiency",
+    "safetySettings": "Safety settings",
+    "safetySettingsPage": "Safety settings page",
+    "schemaDrift": "Schema drift",
+    "scienceLab": "Science lab",
+    "search": "Search",
+    "seasonalEfficiency": "Seasonal efficiency",
+    "secretRotation": "Secret rotation",
+    "securityAccess": "Security access",
+    "segments": "Segments",
+    "serviceEvidencePack": "Service evidence pack",
+    "serviceIntelligence": "Service intelligence",
+    "settings": "Settings",
+    "shareCard": "Share card",
+    "sharedDrive": "Shared drive",
+    "sharingTrips": "Sharing trips",
+    "signalChangePoints": "Signal change points",
+    "signalCorrelation": "Signal correlation",
+    "signalDeadband": "Signal deadband",
+    "signalDiff": "Signal diff",
+    "signalEntropy": "Signal entropy",
+    "signalExplorer": "Signal explorer",
+    "signalGapDetector": "Signal gap detector",
+    "signalLogViewer": "Signal log viewer",
+    "signalMutualInformation": "Signal mutual information",
+    "signalTrend": "Signal trend",
+    "signalsWorkspace": "Signals workspace",
+    "sleepEfficiency": "Sleep efficiency",
+    "slowQueries": "Slow queries",
+    "smartCharge": "Smart charge",
+    "softwareUpdates": "Software updates",
+    "speedProfile": "Speed profile",
+    "speedSweetSpot": "Speed sweet spot",
+    "statReference": "Stat reference",
+    "stateMachineDebugger": "State machine debugger",
+    "statistics": "Statistics",
+    "statusApiDocs": "Status API docs",
+    "subscriptionROI": "Subscription ROI",
+    "systemStatus": "System status",
+    "tCOOptimizer": "TCO optimizer",
+    "tariffLab": "Tariff lab",
+    "temperatureImpact": "Temperature impact",
+    "teslaAccount": "Tesla account",
+    "teslaApiUsage": "Tesla API usage",
+    "teslaChargingHistory": "Tesla charging history",
+    "teslaChargingSessions": "Tesla charging sessions",
+    "teslaFeatureFlags": "Tesla feature flags",
+    "teslaOrders": "Tesla orders",
+    "teslaPhysics": "Tesla physics",
+    "teslaRegion": "Tesla region",
+    "timeMachine": "Time machine",
+    "timeline": "Timeline",
+    "tireDifferentialDrift": "Tire differential drift",
+    "tirePressure": "Tire pressure",
+    "tripDetail": "Trip detail",
+    "tripLogbook": "Trip logbook",
+    "tripPlanner": "Trip planner",
+    "tripReplay": "Trip replay",
+    "trips": "Trips",
+    "trueCostOwnership": "True cost ownership",
+    "twinLab": "Vehicle twin lab",
+    "twoFactorAuth": "Two factor auth",
+    "utilization": "Utilization",
+    "vampireDrain": "Vampire drain",
+    "vehicleAccess": "Vehicle access",
+    "vehicleCost": "Vehicle cost",
+    "vehicleDetail": "Vehicle detail",
+    "vehicleManagement": "Vehicle management",
+    "vehicles": "Vehicles",
+    "warrantyCommand": "Warranty command",
+    "warrantyResaleVault": "Warranty resale vault",
+    "watchFace": "Watch face",
+    "weeklyDigest": "Weekly digest",
+    "whatIf": "What if",
+    "wholeHomeEnergy": "Whole home energy",
+    "yearReview": "Year review"
+  },
+  "runtimeHealth": {
+    "affected": "Affected components: {{components}}.",
+    "components": {
+      "database": "Database",
+      "mqtt": "MQTT",
+      "redis": "Redis",
+      "telemetry": "Fleet Telemetry",
+      "tesla_api": "Tesla API",
+      "worker": "Background worker"
+    },
+    "configureAlerts": "Health alerts",
+    "historyAvailable": "The application and stored history remain available; live or dependent features may be stale.",
+    "systemStatus": "System status",
+    "telemetryLastSeen": "The last Fleet Telemetry signal arrived {{time}}. Stored history remains available while live values recover.",
+    "title": "TeslaSync is running in degraded mode"
+  },
+  "search": {
+    "history": {
+      "clear": "Clear history",
+      "removeAria": "Remove \"{{query}}\" from search history",
+      "title": "Recent searches"
+    },
+    "input": {
+      "label": "Search query"
+    }
+  },
+  "serviceMode": {
+    "banner": {
+      "defaultDegraded": "Some features may be slow or unavailable while we work on it.",
+      "defaultMaintenance": "Maintenance is in progress. Live data may be paused.",
+      "degradedTitle": "Service is degraded",
+      "ended": "Window has ended; refresh to confirm.",
+      "endingNow": "Ending now",
+      "endsIn": "Ends in {{time}}",
+      "maintenanceTitle": "Scheduled maintenance"
+    }
+  },
+  "serviceStatus": {
+    "unknown": "unknown",
+    "offline": "You are offline. Data may be stale. Reconnecting automatically…",
+    "systemHealth": "System: {{status}}"
+  },
+  "session": {
+    "appTokenExpired": {
+      "body": "The server rejected your app access token. Reconnect with a valid key.",
+      "reconnect": "Reconnect",
+      "title": "App connection expired"
+    },
+    "expired": {
+      "body": "For your security, your session has timed out. Sign in again to pick up where you left off.",
+      "signIn": "Sign in again",
+      "title": "Session expired"
+    }
+  },
+  "shortcuts": {
+    "close": "Close modal / cancel",
+    "goto": "Go to {{label}}",
+    "groups": {
+      "actions": "Actions",
+      "commands": "Commands",
+      "navigation": "Navigation (press g then…)",
+      "replay": "Trip replay"
+    },
+    "openPalette": "Open command palette",
+    "openPaletteAlt": "Open command palette",
+    "openShortcuts": "Show keyboard shortcuts"
+  },
+  "signalConfig": {
+    "deselectAll": "Deselect All",
+    "deselectCategory": "Deselect all {{category}} signals",
+    "deselectSignal": "Deselect {{signal}}",
+    "footerAt10s": "{{n}} at 10s",
+    "footerAt500": "{{n}} at 500ms",
+    "footerSelected": "{{n}} signals selected",
+    "intervalForSignal": "Sampling interval for {{signal}}",
+    "masterInterval": "Master Interval:",
+    "masterIntervalLabel": "Master sampling interval for all signals",
+    "noMatches": "No signals match “{{query}}”.",
+    "noSignals": "No telemetry signals are available to configure.",
+    "searchLabel": "Search signals",
+    "searchPlaceholder": "Search signals...",
+    "selectAll": "Select All",
+    "selectCategory": "Select all {{category}} signals",
+    "selectSignal": "Select {{signal}}",
+    "selectedSummary": "{{selected}} / {{total}} signals selected",
+    "setAll": "Set all…",
+    "setCategoryInterval": "Set interval for all {{category}} signals",
+    "subscribeCount": "Subscribe {{n}} Signals",
+    "title": "Fleet Telemetry Signal Configuration"
+  },
+  "slider": {
+    "thumbMin": "{{label}} minimum",
+    "thumbMax": "{{label}} maximum"
+  },
+  "statusBar": {
+    "alerts": {
+      "count": "{{count}} unread alerts",
+      "countMore": "{{count}}+ unread alerts",
+      "newCritical": "Critical alert: {{title}}",
+      "openMoreWithSeverity": "Open {{count}}+ unread alerts. Highest severity: {{severity}}",
+      "openWithSeverity": "Open {{count}} unread alerts. Highest severity: {{severity}}",
+      "severity": {
+        "critical": "Critical",
+        "warning": "Warning"
+      },
+      "short": "Alerts",
+      "title": "Priority alerts",
+      "unavailable": "Alerts unavailable",
+      "unavailableAria": "Priority alert monitoring is unavailable",
+      "unavailableDetail": "The latest priority alerts could not be refreshed.",
+      "viewAll": "View all alerts"
+    },
+    "announcements": "Application status announcements",
+    "aria": "Application status",
+    "background": {
+      "aria": "Background tasks",
+      "exportFailed": "{{type}} export failed",
+      "exportLabel": "{{type}} export",
+      "exportReady": "{{type}} export ready",
+      "heading": "Running",
+      "many": "{{count}} tasks",
+      "processing": "Processing",
+      "queued": "Queued",
+      "recentHeading": "Recent activity",
+      "recentTooltip": "Recent background activity",
+      "saved": "Changes saved",
+      "saving": "Saving…",
+      "savingMany": "Saving {{count}} changes…",
+      "syncFailed": "Sync failed",
+      "tooltip": "Background work in progress",
+      "tryAgain": "Please try again"
+    },
+    "connection": {
+      "aria": "API connection status",
+      "degraded": "Degraded",
+      "offline": "Offline",
+      "ok": "Online",
+      "short": "API",
+      "tooltip": "API connection",
+      "unknown": "Connecting…"
+    },
+    "connectionDiagnostics": {
+      "checking": "Checking",
+      "database": "Database latency",
+      "fullStatus": "Open system status",
+      "open": "Open connection diagnostics",
+      "pool": "Active DB connections",
+      "queue": "Buffered events",
+      "status": {
+        "degraded": "Degraded",
+        "disabled": "Disabled",
+        "enabled": "Enabled",
+        "healthy": "Healthy",
+        "unhealthy": "Unhealthy"
+      },
+      "telemetry": "Telemetry stream",
+      "title": "Connection diagnostics",
+      "unavailable": "Diagnostics are temporarily unavailable.",
+      "unknown": "Unknown"
+    },
+    "fleet": {
+      "label": "Fleet"
+    },
+    "helix": {
+      "open": "Open Helix chat"
+    },
+    "help": {
+      "about": "About TeslaSync",
+      "buildNews": "Update or release notes available",
+      "open": "Open help and about",
+      "short": "Help",
+      "title": "Help & support",
+      "tooltip": "Help and about"
+    },
+    "live": {
+      "aria": "Live telemetry status",
+      "lastMessage": "Last message {{age}} ago",
+      "offline": "Offline",
+      "reconnecting": "Reconnecting",
+      "short": "Live",
+      "stale": "Stale",
+      "tooltip": "Live telemetry stream",
+      "unknown": "Idle"
+    },
+    "mode": {
+      "now": "Now",
+      "title": "Data time"
+    },
+    "more": {
+      "backgroundComplete": "Background work completed",
+      "backgroundError": "Background work needs attention",
+      "statusTitle": "Status",
+      "tooltip": "More status and help"
+    },
+    "presentation": {
+      "description": "Prepare the active view for review or unattended display.",
+      "open": "Open presentation options",
+      "short": "Present",
+      "title": "Presentation",
+      "tooltip": "Report and kiosk views"
+    },
+    "recent": {
+      "count": "{{count}} pages",
+      "count_one": "{{count}} page",
+      "count_other": "{{count}} pages",
+      "empty": "Pages you visit will appear here for quick access.",
+      "open": "Open recently viewed pages, {{count}} saved",
+      "short": "Recent",
+      "title": "Recently viewed",
+      "tooltip": "Recently viewed pages"
+    },
+    "version": {
+      "appVersion": "App version",
+      "aria": "TeslaSync version",
+      "changelog": "Release notes",
+      "chart": "Helm chart",
+      "close": "Close",
+      "commit": "Commit",
+      "go": "Go runtime",
+      "modalTitle": "About this build",
+      "platform": "Platform",
+      "tooltip": "TeslaSync version",
+      "updateAvailable": "Update available",
+      "updateBanner": "A newer release is available",
+      "uptime": "up {{uptime}}",
+      "uptimeLabel": "Server uptime"
+    }
+  },
+  "table": {
+    "bulkActions": {
+      "clear": "Clear selection",
+      "region": "Bulk actions",
+      "selected": "{{count}} selected"
+    },
+    "columns": {
+      "button": "Columns",
+      "empty": "No columns to configure",
+      "heading": "Visible columns",
+      "headingReorder": "Columns",
+      "menu": "Show or hide columns",
+      "menuReorder": "Reorder or hide columns",
+      "moveDown": "Move {{col}} down",
+      "moveUp": "Move {{col}} up",
+      "reset": "Reset",
+      "resizeLabel": "Resize column {{col}}",
+      "selectAll": "Select all",
+      "showAll": "Show all",
+      "toggleColumn": "Show or hide {{col}}"
+    },
+    "expand": {
+      "collapse": "Collapse row",
+      "column": "Expand row",
+      "expand": "Expand row"
+    },
+    "export": {
+      "fullResultScope": "Non-selected exports use the full-result handler; selection exports include only selected loaded rows.",
+      "loadedScope": "Exports include only matching loaded rows, or selected loaded rows."
+    },
+    "filter": {
+      "active": "Active",
+      "clear": "Clear",
+      "column": "{{column}} filter",
+      "conditions": "Conditions",
+      "done": "Done",
+      "invalidValues": "This saved value filter is invalid. Clear it to reset.",
+      "loadedRowCount": "{{filtered}} matching / {{loaded}} loaded rows",
+      "noValues": "No matching values",
+      "resetSearch": "Clear search",
+      "searchValues": "Search values",
+      "selectShown": "Select all shown values",
+      "unavailableLoadedValues": "Some saved selections are not present in the loaded rows. Clear the filter to reset them.",
+      "valueCount": "{{selected}} of {{total}} loaded values selected",
+      "values": "Available values"
+    },
+    "genericName": "Data table",
+    "search": {
+      "loadedRows": "Search loaded rows"
+    },
+    "selection": {
+      "deselectAll": "Deselect all rows",
+      "deselectRow": "Deselect row",
+      "deselectRowNamed": "Deselect {{row}}",
+      "selectAll": "Select all rows",
+      "selectRow": "Select row",
+      "selectRowNamed": "Select {{row}}"
+    }
+  },
+  "tesla": {
+    "reauth": {
+      "body": "Reconnect to resume live data and commands.",
+      "cta": "Reconnect",
+      "title": "Tesla account disconnected"
+    }
+  },
+  "theme": {
+    "accent": "Accent",
+    "accentColor": "Accent color",
+    "browseModes": "Browse all {{count}} modes",
+    "custom": "Custom",
+    "displayMode": "Display mode",
+    "mode": "Mode",
+    "noModes": "No display modes match your search.",
+    "openPicker": "Open theme picker",
+    "primary": "Primary",
+    "searchModes": "Search display modes…",
+    "showCoreModes": "Show essential modes",
+    "theme": "Theme"
+  },
+  "timeMachine": {
+    "banner": {
+      "body": "Read-only point-in-time mode — current state, battery, and other live signals are reconstructed from history. Live actions stay disabled.",
+      "cancel": "Cancel",
+      "inputLabel": "Date and time",
+      "pick": "Pick a date",
+      "pickBody": "Pick a date and time within the last 90 days to reconstruct what TeslaSync looked like at that moment.",
+      "pickPrompt": "Open the time machine",
+      "returnToLive": "Return to live",
+      "submit": "View as of date",
+      "title": "Viewing data as of {{when}}"
+    }
+  },
+  "toast": {
+    "annotation": {
+      "created": {
+        "error": "Failed to add annotation",
+        "success": "Annotation added"
+      }
+    },
+    "common": {
+      "error": "Something went wrong"
+    },
+    "pin": {
+      "pinned": {
+        "error": "Failed to pin"
+      },
+      "unpinned": {
+        "error": "Failed to unpin"
+      }
+    }
+  },
+  "tour": {
+    "tours": {
+      "alerts": {
+        "description": "Filter, snooze, and design alert rules with conditions, channels, and test runs.",
+        "title": "Alerts & alert studio"
+      },
+      "automations": {
+        "description": "Triggers, conditions, actions, and conflict detection for rules.",
+        "title": "Automation builder"
+      },
+      "charging": {
+        "description": "Sessions, cost analysis, and the charging-curve viewer for any session.",
+        "title": "Charging insights"
+      },
+      "debugger": {
+        "description": "Timeline, source-layer badges, freeze/step controls, and shareable permalinks.",
+        "title": "FSM debugger"
+      },
+      "drives": {
+        "description": "Drive history, saved views, and the trip replay scrubber with markers.",
+        "title": "Drives & replay"
+      },
+      "main": {
+        "description": "The 60-second tour: sidebar, dashboard layout, edit mode, and keyboard shortcuts.",
+        "title": "TeslaSync overview"
+      },
+      "settings": {
+        "description": "Theme, units, notification channels, and saved views — all in one place.",
+        "title": "Settings & preferences"
+      },
+      "vehicles": {
+        "description": "Fleet overview, per-vehicle detail tabs, and managing drivers/access.",
+        "title": "Vehicles & access"
+      }
+    }
+  },
+  "upstream": {
+    "banner": "Tesla upstream unavailable — retry in {{n}}s"
+  },
+  "vehiclePicker": {
+    "aria": "Select vehicle",
+    "label": "Vehicle",
+    "fallbackName": "Vehicle {{id}}"
+  },
+  "workspace": {
+    "analysis": {
+      "title": "View settings",
+      "trigger": "Analysis window: {{range}}",
+      "rollingHint": "Rolling window: the last {{minutes}} of available data, refreshed as time passes.",
+      "todayHint": "Today starts at midnight in your local timezone.",
+      "range": "Date range",
+      "custom": "Custom",
+      "presets": {
+        "live": "Last 5 min",
+        "6h": "Last 6 hours.",
+        "24h": "24 hours",
+        "today": "Today",
+        "7d": "7 days",
+        "30d": "30 days",
+        "90d": "90 days",
+        "ytd": "Year to date",
+        "1y": "1 year",
+        "all": "All time"
+      },
+      "applyCustom": "Apply custom range",
+      "fullYear": "Full year {{year}}",
+      "fullYearLabel": "Full year",
+      "previousYear": "Previous year",
+      "nextYear": "Next year",
+      "density": "Display density",
+      "reset": "Reset",
+      "compareHint": "Adds comparison variance to supported views.",
+      "activeRange": "{{start}} to {{end}}",
+      "rangeWithComparison": "{{range}} · Compare",
+      "comparisonActive": "Comparison active: previous matching period",
+      "close": "Close view settings",
+      "loadingDensity": "Loading display settings…",
+      "unavailableDensity": "Display settings unavailable. Retry to change density.",
+      "retry": "Retry"
+    }
+  },
+  "avatar": {
+    "unknown": "Unknown user",
+    "statusOnline": "Online",
+    "statusIdle": "Idle",
+    "statusOffline": "Offline"
+  },
+  "metricCard": {
+    "moreInfoAbout": "More info about {{label}}"
+  },
+  "mobile": {
+    "refresh": {
+      "pull": "Pull to refresh",
+      "release": "Release to refresh",
+      "refreshing": "Refreshing…"
+    },
+    "swipe": {
+      "archive": "Archive",
+      "restore": "Restore",
+      "delete": "Delete",
+      "ack": "Acknowledge",
+      "dismiss": "Dismiss"
+    }
+  },
+  "progressRing": {
+    "ariaLabel": "Progress: {{percent}}%"
+  },
+  "resourcesPanel": {
+    "emptyText": "No resource metrics available",
+    "healthyWorkersBarLabel": "{{label}} health",
+    "title": "Resources",
+    "utilizationBarLabel": "{{label}} usage"
+  },
+  "route": {
+    "noLocationData": "No location data",
+    "roundTrip": "round trip"
+  },
+  "score": {
+    "aria": "Score {{grade}}"
+  },
+  "severity": {
+    "info": "Info",
+    "warn": "Warning",
+    "critical": "Critical",
+    "success": "Success"
+  },
+  "smallMultiples": {
+    "noData": "No data"
+  },
+  "sortControl": {
+    "ascending": "Ascending",
+    "descending": "Descending",
+    "fieldLabel": "Sort by",
+    "direction": "Sort direction"
+  },
+  "sparkline": {
+    "ariaLabel": "Trend sparkline"
+  },
+  "statCard": {
+    "loading": "Loading",
+    "trend": {
+      "increased": "increased",
+      "decreased": "decreased",
+      "unchanged": "no change"
+    }
+  },
+  "transitionArrow": {
+    "label": "{{from}} to {{to}}"
+  },
+  "vehicleSelect": {
+    "aria": "Select vehicle"
+  },
+  "vehicleVisualization": {
+    "status": {
+      "battery": "Battery",
+      "charging": "Charging",
+      "locked": "Locked",
+      "unlocked": "Unlocked",
+      "driving": "Driving",
+      "climate": "Climate",
+      "sentry": "Sentry",
+      "notCharging": "Not Charging"
+    }
+  }
+}

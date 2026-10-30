@@ -1,3 +1,4 @@
+import * as palette from '@/lib/colors';
 /**
  * Ingest X-Ray — bucketed sample-count chart.
  *
@@ -15,19 +16,22 @@ import { useTranslation } from 'react-i18next';
 import {
   BarChart,
   Bar,
-  CartesianGrid,
   ChartContainer,
+  ChartTooltip,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
   axisTick,
+  chartAnimationProps,
   chartGrid,
   chartMargin,
 } from '@/components/charts';
 import { useDateFormat } from '@/hooks/useDateFormat';
-import { fmtInt } from '@/lib/numberFormat';
+
+import { chartTokens } from '@/lib/tokens';
 import type { IngestXRayBucketPoint } from '@/types/admin-diagnostics';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 interface XRayBucketChartProps {
   buckets: IngestXRayBucketPoint[];
@@ -35,6 +39,7 @@ interface XRayBucketChartProps {
 }
 
 export function XRayBucketChart({ buckets, loading }: XRayBucketChartProps) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
   const { formatTime } = useDateFormat();
 
@@ -48,6 +53,34 @@ export function XRayBucketChart({ buckets, loading }: XRayBucketChartProps) {
         count: b.count,
       })),
     [buckets],
+  );
+
+  // Rows shared by the screen-reader / forced-colors fallback table AND the
+  // CSV export. Memoised so the container receives a stable array identity and
+  // doesn't redo its table/export bookkeeping on unrelated re-renders.
+  const tableData = useMemo(
+    () => series.map((s) => ({ bucket: s.bucket_start, count: s.count })),
+    [series],
+  );
+
+  // Fallback table mirrors the visible chart: the bucket column renders the
+  // SAME localized time the X axis shows (not the raw ISO string), and counts
+  // use the same thousands-separated integer format. A null count surfaces as
+  // an em dash so a sparse series never masks a gap.
+  const dataColumns = useMemo(
+    () => [
+      {
+        key: 'bucket',
+        label: t('admin.xray.chart.cols.bucket', 'Bucket'),
+        format: (v: unknown) => (typeof v === 'string' ? formatTime(v) : '—'),
+      },
+      {
+        key: 'count',
+        label: t('admin.xray.chart.cols.count', 'Samples'),
+        format: (v: unknown) => (typeof v === 'number' ? fmtInt(v) : '—'),
+      },
+    ],
+    [t, formatTime, fmtInt],
   );
 
   const isEmpty = !loading && series.length === 0;
@@ -65,36 +98,46 @@ export function XRayBucketChart({ buckets, loading }: XRayBucketChartProps) {
       )}
       loading={loading}
       empty={isEmpty}
-      height={260}
-      data={series.map((s) => ({ bucket: s.bucket_start, count: s.count }))}
-      dataColumns={[
-        { key: 'bucket', label: t('admin.xray.chart.cols.bucket', 'Bucket') },
-        {
-          key: 'count',
-          label: t('admin.xray.chart.cols.count', 'Samples'),
-          format: (v) => (typeof v === 'number' ? fmtInt(v) : '—'),
-        },
-      ]}
+      height={300}
+      data={tableData}
+      dataColumns={dataColumns}
       exportable
+      exportData={tableData}
       exportFilename="ingest-xray-buckets"
+      fullscreen
     >
-      <ResponsiveContainer width="100%" height={260}>
+      <ResponsiveContainer width="100%" height={300}>
         <BarChart data={series} margin={chartMargin}>
-          <CartesianGrid {...chartGrid} />
+          {chartGrid}
           <XAxis
             dataKey="ts"
             type="number"
             scale="time"
             domain={['dataMin', 'dataMax']}
-            tickFormatter={(v: number) => formatTime(new Date(v))}
+            tickFormatter={(v: number) => (Number.isFinite(v) ? formatTime(new Date(v)) : '—')}
             tick={axisTick}
           />
           <YAxis tick={axisTick} allowDecimals={false} />
           <Tooltip
-            labelFormatter={(v: number) => formatTime(new Date(v))}
-            formatter={(v: number) => [fmtInt(v), t('admin.xray.chart.tooltip', 'Samples')]}
+            content={
+              <ChartTooltip
+                labelFormatter={(v) =>
+                  typeof v === 'number' && Number.isFinite(v)
+                    ? formatTime(new Date(v))
+                    : '—'
+                }
+                valueFormatter={(v) => fmtInt(v)}
+              />
+            }
+            cursor={{ fill: palette.DATA_VISUAL_COLORS.glassWash }}
           />
-          <Bar dataKey="count" fill="var(--accent-primary)" />
+          <Bar
+            dataKey="count"
+            name={t('admin.xray.chart.tooltip', 'Samples')}
+            fill={chartTokens.series[0]}
+            radius={[4, 4, 0, 0]}
+            {...chartAnimationProps()}
+          />
         </BarChart>
       </ResponsiveContainer>
     </ChartContainer>

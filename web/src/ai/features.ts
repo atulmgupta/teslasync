@@ -8,9 +8,9 @@
 // because CI runs `go run ./tools/aigen --check` and fails the build
 // if a regeneration is required.
 //
-// AI-off contract (ADR-015).
+// Phase-50 / 0001 — F0 AI-Off Contract (ADR-015).
 
-export type AiFeatureId = "__redaction_bypass__" | "__usage__" | "ai-provider-health" | "alert-tuning-suggestions" | "anomaly-explanations" | "auto-name-unnamed-locations" | "auto-trip-naming" | "battery-health-forecast-narrative" | "cabin-temperature-impact-narrative" | "charging-curve-fingerprint-clustering" | "charging-diagnosis" | "chatbot-llm" | "cost-forecast-narration" | "cross-rule-conflict-detection" | "data-repair-suggestions" | "digest-narration" | "drive-coaching" | "feedback-queue-triage" | "geofence-aware-automation-suggestions" | "inbox-auto-categorization" | "incident-timeline-summarizer" | "learned-per-vehicle-anomaly-baselines" | "lifetime-stats-qa" | "log-trace-summarization" | "ml-charging-curve-clustering" | "mqtt-sse-inspector-explanations" | "nl-alert-builder" | "nl-automation-builder" | "nl-dashboard-composer" | "nl-drive-search-replay" | "nl-grafana-panel" | "nl-search" | "nl-sql-playground" | "period-compare-narration" | "pii-redaction-shared-exports" | "predictive-maintenance" | "preheat-precool-recommender" | "quiet-hours-suggestion" | "rag-help" | "range-prediction-model" | "route-efficiency-suggestions" | "safety-setting-explainer" | "signal-explorer-nl-filter" | "smart-charge-schedule-suggestion" | "software-update-changelog-summarizer" | "speed-profile-insights" | "state-machine-debugger-narrator" | "suggest-new-geofences" | "tco-narration" | "tire-pressure-trend-reasoning" | "trip-planner-llm-agent" | "trip-postcard-share-card-image-generation" | "vampire-drain-explanation" | "vehicle-paint-preview" | "voice-mode" | "watch-face-nl-response" | "yir-narration";
+export type AiFeatureId = "__redaction_bypass__" | "__usage__" | "ai-provider-health" | "alert-message-template-suggestion" | "alert-pack-builder" | "alert-tuning-suggestions" | "anomaly-explanations" | "auto-name-unnamed-locations" | "auto-trip-naming" | "battery-health-forecast-narrative" | "cabin-temperature-impact-narrative" | "charging-curve-fingerprint-clustering" | "charging-diagnosis" | "chatbot-llm" | "cost-forecast-narration" | "cross-rule-conflict-detection" | "data-repair-suggestions" | "digest-narration" | "drive-coaching" | "feedback-queue-triage" | "geofence-aware-automation-suggestions" | "inbox-auto-categorization" | "incident-timeline-summarizer" | "learned-per-vehicle-anomaly-baselines" | "lifetime-stats-qa" | "log-trace-summarization" | "ml-charging-curve-clustering" | "mqtt-sse-inspector-explanations" | "nl-alert-builder" | "nl-automation-builder" | "nl-dashboard-composer" | "nl-drive-search-replay" | "nl-grafana-panel" | "nl-search" | "nl-sql-playground" | "period-compare-narration" | "pii-redaction-shared-exports" | "predictive-maintenance" | "preheat-precool-recommender" | "quiet-hours-suggestion" | "rag-help" | "range-prediction-model" | "route-efficiency-suggestions" | "safety-setting-explainer" | "signal-explorer-nl-filter" | "smart-charge-schedule-suggestion" | "software-update-changelog-summarizer" | "speed-profile-insights" | "state-machine-debugger-narrator" | "suggest-new-geofences" | "tco-narration" | "tire-pressure-trend-reasoning" | "trip-planner-llm-agent" | "trip-postcard-share-card-image-generation" | "vampire-drain-explanation" | "vehicle-paint-preview" | "voice-mode" | "watch-face-nl-response" | "yir-narration";
 
 export interface AiFeatureMeta {
   readonly id: AiFeatureId;
@@ -57,6 +57,28 @@ export const AI_FEATURES: Readonly<Record<AiFeatureId, AiFeatureMeta>> = Object.
     needsTools: false,
     needsStream: false,
     uiTestIds: Object.freeze([] as const),
+  }),
+  "alert-message-template-suggestion": Object.freeze({
+    id: "alert-message-template-suggestion",
+    name: "Helix alert message template suggestion",
+    description: "Opt-in Helix advisor on Alert Studio that proposes a notification message template from the alert dimensions the user already selected (kind, signal or computed metric, operator, severity, thresholds). Routes through two propose-only tools: draft_alert_message_template returns the same placeholder catalog and related presets the deterministic editor uses; validate_alert_message_template rejects unknown {{tokens}} and over-long bodies so an applied template is byte-equivalent to one the user could type. Helix never saves; Apply copies the draft into the existing Message Template field and the canonical Save button remains the only write path. The deterministic preset gallery and {{ autocomplete remain the baseline when AI is off.",
+    tier: "A",
+    defaultOn: false,
+    needsRag: false,
+    needsTools: true,
+    needsStream: true,
+    uiTestIds: Object.freeze(["ai-feature-alert-message-template-suggestion-root"] as const),
+  }),
+  "alert-pack-builder": Object.freeze({
+    id: "alert-pack-builder",
+    name: "Helix custom Alert Packs",
+    description: "Proposes a goal-based group from supported alert templates. Review and edit the draft before explicit installation. Never changes rules autonomously.",
+    tier: "A",
+    defaultOn: false,
+    needsRag: false,
+    needsTools: true,
+    needsStream: true,
+    uiTestIds: Object.freeze(["ai-feature-alert-pack-builder-root"] as const),
   }),
   "alert-tuning-suggestions": Object.freeze({
     id: "alert-tuning-suggestions",
@@ -148,8 +170,8 @@ export const AI_FEATURES: Readonly<Record<AiFeatureId, AiFeatureMeta>> = Object.
   }),
   "chatbot-llm": Object.freeze({
     id: "chatbot-llm",
-    name: "LLM Chatbot",
-    description: "Conversational fleet assistant powered by an LLM. Falls back to the heuristic chatbot when AI is off.",
+    name: "Helix chat (side panel)",
+    description: "Evidence-first conversational agent with live fleet tools, cross-domain analysis, TeslaSync knowledge retrieval, visible provenance, and a deterministic fallback when AI is off.",
     tier: "U",
     defaultOn: false,
     needsRag: true,
@@ -182,7 +204,7 @@ export const AI_FEATURES: Readonly<Record<AiFeatureId, AiFeatureMeta>> = Object.
   "data-repair-suggestions": Object.freeze({
     id: "data-repair-suggestions",
     name: "Data repair suggestions",
-    description: "Opt-in LLM that proposes a typed RepairPlan (close, discard, or partial-update) for ONE stale charging session OR ONE stale drive from the server-side inventory shown on /system/data-repair. PROPOSE-ONLY: routes through two propose-only tools (draft_data_repair_plan + validate_data_repair_plan) that share the SAME per-kind update_fields allowlist used by database.chargingPartialAllowed / drivePartialAllowed. The user reviews the typed proposal in the AI side panel and clicks the canonical Save / Close / Discard button on the baseline edit form to apply it; the LLM never writes. The deterministic stale-session list and per-row edit forms at /system/data-repair remain the canonical baseline when AI is off. Per-feature redaction policy is PolicyAlertBuilder (deny-by-default; every PII class redacted to a round-trip tag) so a leaked transcript reveals nothing about VINs, coordinates, place names, or vehicle names. Per-request scope binding installs the current (chargingIDs, driveIDs) snapshot in ctx and refuses any cross-row mutation proposal to defend against prompt-injection exfiltration via operator-authored start_place / end_place fields.",
+    description: "Opt-in LLM that proposes a typed RepairPlan (close, quarantine, or partial-update) for ONE stale charging session OR ONE stale drive from the server-side inventory shown on /system/data-repair. PROPOSE-ONLY: routes through two propose-only tools (draft_data_repair_plan + validate_data_repair_plan) that share the SAME per-kind update_fields allowlist used by database.chargingPartialAllowed / drivePartialAllowed. The user reviews the typed proposal in the AI side panel and clicks the canonical Save / Close / Quarantine button on the baseline edit form to apply it; the LLM never writes. The deterministic stale-session list and per-row edit forms at /system/data-repair remain the canonical baseline when AI is off. Per-feature redaction policy is PolicyAlertBuilder (deny-by-default; every PII class redacted to a round-trip tag) so a leaked transcript reveals nothing about VINs, coordinates, place names, or vehicle names. Per-request scope binding installs the current (chargingIDs, driveIDs) snapshot in ctx and refuses any cross-row mutation proposal to defend against prompt-injection exfiltration via operator-authored start_place / end_place fields.",
     tier: "S",
     defaultOn: false,
     needsRag: false,
@@ -658,6 +680,8 @@ export const AI_FEATURE_IDS: readonly AiFeatureId[] = Object.freeze([
   "__redaction_bypass__",
   "__usage__",
   "ai-provider-health",
+  "alert-message-template-suggestion",
+  "alert-pack-builder",
   "alert-tuning-suggestions",
   "anomaly-explanations",
   "auto-name-unnamed-locations",

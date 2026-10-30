@@ -7,21 +7,45 @@
  */
 
 import { z } from 'zod'
+import i18n from 'i18next'
+import { GEOFENCE_CATEGORY_VALUES } from '../geofenceCategories'
 
-export const GEOFENCE_ALERT_TYPES = ['entry', 'exit', 'both', 'none'] as const
+interface NumericBounds {
+  min: number
+  max: number
+}
 
-export type GeofenceAlertType = (typeof GEOFENCE_ALERT_TYPES)[number]
+interface NumericMessages {
+  required: () => string
+  number: () => string
+  range: (bounds: NumericBounds) => string
+}
 
-const numericString = (label: string, opts: { min: number; max: number }) =>
+// Resolve messages during parsing, not module loading, so language changes apply.
+const numericString = (messages: NumericMessages, opts: NumericBounds) =>
   z
     .string()
     .trim()
-    .min(1, `${label} is required`)
-    .refine((value) => !Number.isNaN(Number(value)), `${label} must be a number`)
-    .refine((value) => {
+    .min(1, { error: () => messages.required() })
+    // A single superRefine (rather than two chained `.refine`s) so the range
+    // check never runs on a non-numeric value: `Number('abc')` is `NaN` and
+    // `Number('1e400')` is `Infinity`, both of which would otherwise slip past
+    // an `!Number.isNaN` guard or produce a confusing "must be a number" AND
+    // "must be between" pair for the same field. `Number.isFinite` rejects NaN
+    // and ±Infinity together, and the early return stops the range comparison.
+    .superRefine((value, ctx) => {
       const n = Number(value)
-      return n >= opts.min && n <= opts.max
-    }, `${label} must be between ${opts.min} and ${opts.max}`)
+      if (!Number.isFinite(n)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: messages.number() })
+        return
+      }
+      if (n < opts.min || n > opts.max) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: messages.range(opts),
+        })
+      }
+    })
 
 /**
  * Form schema — operates on the literal `string` values held in the modal's
@@ -32,13 +56,32 @@ export const geofenceFormSchema = z.object({
   name: z
     .string()
     .trim()
-    .min(1, 'Name is required')
-    .max(120, 'Name must be 120 characters or fewer'),
-  latitude: numericString('Latitude', { min: -90, max: 90 }),
-  longitude: numericString('Longitude', { min: -180, max: 180 }),
-  radius: numericString('Radius', { min: 10, max: 50000 }),
-  alertType: z.enum(GEOFENCE_ALERT_TYPES),
-  enabled: z.boolean(),
+    .min(1, { error: () => i18n.t('geofences.validation.nameRequired', 'Name is required') })
+    .max(120, {
+      error: () => i18n.t('geofences.validation.nameMaxLength', 'Name must be {{max}} characters or fewer', { max: 120 }),
+    }),
+  latitude: numericString({
+    required: () => i18n.t('geofences.validation.latitudeRequired', 'Latitude is required'),
+    number: () => i18n.t('geofences.validation.latitudeNumber', 'Latitude must be a number'),
+    range: ({ min, max }) => i18n.t(
+      'geofences.validation.latitudeRange', 'Latitude must be between {{min}} and {{max}}', { min, max },
+    ),
+  }, { min: -90, max: 90 }),
+  longitude: numericString({
+    required: () => i18n.t('geofences.validation.longitudeRequired', 'Longitude is required'),
+    number: () => i18n.t('geofences.validation.longitudeNumber', 'Longitude must be a number'),
+    range: ({ min, max }) => i18n.t(
+      'geofences.validation.longitudeRange', 'Longitude must be between {{min}} and {{max}}', { min, max },
+    ),
+  }, { min: -180, max: 180 }),
+  radius: numericString({
+    required: () => i18n.t('geofences.validation.radiusRequired', 'Radius is required'),
+    number: () => i18n.t('geofences.validation.radiusNumber', 'Radius must be a number'),
+    range: ({ min, max }) => i18n.t(
+      'geofences.validation.radiusRange', 'Radius must be between {{min}} and {{max}}', { min, max },
+    ),
+  }, { min: 10, max: 50000 }),
+  category: z.enum(GEOFENCE_CATEGORY_VALUES),
 })
 
 export type GeofenceFormData = z.infer<typeof geofenceFormSchema>
@@ -49,22 +92,16 @@ export interface GeofencePayload {
   latitude: number
   longitude: number
   radius: number
-  alertOnEntry: boolean
-  alertOnExit: boolean
-  enabled: boolean
+  category: (typeof GEOFENCE_CATEGORY_VALUES)[number]
 }
 
 /** Converts a validated {@link GeofenceFormData} into the wire payload. */
 export function toGeofencePayload(form: GeofenceFormData): GeofencePayload {
-  const alertOnEntry = form.alertType === 'entry' || form.alertType === 'both'
-  const alertOnExit = form.alertType === 'exit' || form.alertType === 'both'
   return {
     name: form.name,
     latitude: Number(form.latitude),
     longitude: Number(form.longitude),
     radius: Number(form.radius),
-    alertOnEntry,
-    alertOnExit,
-    enabled: form.enabled,
+    category: form.category,
   }
 }

@@ -1,88 +1,119 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { HardDrive } from 'lucide-react';
-import { StatCard } from '@/components/data-display';
-import { Badge } from '@/components/ui';
+import { Badge, Caption, Subhead, Text } from '@/components/ui';
+import { KVList, TimeStamp } from '@/components/data-display';
 import { EmptyState } from '@/components/feedback';
 import { useBackupRuns } from '@/api/hooks/useAdmin';
 import { cn } from '@/lib/cn';
-import { useDateFormat } from '@/hooks/useDateFormat';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { fmtNumber } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { knownNumber } from '@/api/dataState';
+import { safeArray } from '@/lib/safeArray';
+import { WidgetStatGrid } from './shared';
+import { severityTokens } from '@/lib/tokens';
 
 type BackupStatus = 'completed' | 'failed' | 'running' | 'queued';
 
-function statusVariant(status: string): 'success' | 'warning' | 'danger' {
+/**
+ * Minimal translate signature — accepts a key, an English fallback, and an
+ * optional interpolation bag. The full i18next `TFunction` is assignable to
+ * this, so callers can pass `useTranslation().t` directly.
+ */
+type TranslateFn = (
+  key: string,
+  fallback: string,
+  options?: Record<string, unknown>,
+) => string;
+
+export function statusVariant(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
   if (status === 'completed') return 'success';
   if (status === 'running' || status === 'queued') return 'warning';
-  return 'danger';
+  return status === 'failed' ? 'danger' : 'neutral';
 }
 
-function statusLabel(status: string, t: (key: string, fallback: string) => string): string {
+export function statusLabel(status: string, t: TranslateFn): string {
   if (status === 'completed') return t('widget.backupMonitor.statusSuccess', 'Success');
   if (status === 'running') return t('widget.backupMonitor.statusRunning', 'Running');
   if (status === 'queued') return t('widget.backupMonitor.statusQueued', 'Queued');
-  return t('widget.backupMonitor.statusFailed', 'Failed');
+  return status === 'failed' ? t('widget.backupMonitor.statusFailed', 'Failed') : '—';
 }
 
-function statusDotColor(status: string): string {
-  if (status === 'completed') return 'bg-green-500 shadow-green-500/40';
-  if (status === 'running' || status === 'queued') return 'bg-amber-400 shadow-amber-400/40';
-  return 'bg-red-500 shadow-red-500/40';
+export function statusDotColor(status: string): string {
+  if (status === 'completed') return severityTokens.success.dot;
+  if (status === 'running' || status === 'queued') return severityTokens.warn.dot;
+  return status === 'failed' ? severityTokens.critical.dot : 'bg-[var(--text-muted)]';
 }
 
 /** Format bytes into human-readable size (e.g. "1.2 GB", "450 MB"). */
-function fmtBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  // Clamp the unit index into range: sub-1 byte counts yield a negative
+  // exponent and out-of-range values overflow past TB — either would index
+  // `units` out of bounds and render "<n> undefined".
+  const i = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1),
+  );
   const val = bytes / Math.pow(1024, i);
-  return `${val < 10 ? val.toFixed(1) : Math.round(val)} ${units[i]}`;
+  return `${i === 0 ? bytes : fmtNumber(val)} ${units[i]}`;
+}
+
+/** Parse an ISO timestamp to epoch ms, coercing nullish/invalid input to 0 so sorts stay stable. */
+function toEpoch(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
 }
 
 /** Format ISO timestamp as relative time (e.g. "2m ago", "3h ago", "5d ago"). */
-function fmtRelativeTime(iso: string | null): string {
+export function fmtRelativeTime(iso: string | null, t: TranslateFn): string {
   if (!iso) return '—';
   const d = new Date(iso);
-  if (isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return '—';
   const diffMs = Date.now() - d.getTime();
-  if (diffMs < 0) return 'just now';
   const mins = Math.floor(diffMs / 60_000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return `${mins}m ago`;
+  // relative-time: when the last backup ran
+  if (diffMs < 0 || mins < 1) return t('widget.backupMonitor.relativeNow', 'just now');
+  if (mins < 60) return t('widget.backupMonitor.relativeMinutes', '{{count}}m ago', { count: mins });
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
+  if (hrs < 24) return t('widget.backupMonitor.relativeHours', '{{count}}h ago', { count: hrs });
   const days = Math.floor(hrs / 24);
-  return `${days}d ago`;
+  return t('widget.backupMonitor.relativeDays', '{{count}}d ago', { count: days });
 }
 
 export default function BackupMonitorWidget({ size }: WidgetProps) {
+  const { formatDurationMs } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { formatDateTime: fmtShortTime } = useDateFormat();
-  const { data, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } =
-    useBackupRuns();
+  const query = useBackupRuns();
+  const { data, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = query;
+  const dataState = useDataState(query, { provenance: 'historical' });
 
-  const runs = useMemo(() => data ?? [], [data]);
+  const runs = useMemo(() => safeArray(data), [data]);
 
   const sortedRuns = useMemo(
     () =>
       [...runs].sort(
         (a, b) =>
-          new Date(b.completedAt ?? b.createdAt).getTime() -
-          new Date(a.completedAt ?? a.createdAt).getTime(),
+          toEpoch(b.completedAt ?? b.createdAt) - toEpoch(a.completedAt ?? a.createdAt),
       ),
     [runs],
   );
 
   const latestRun = sortedRuns[0] ?? null;
-  const latestStatus: BackupStatus = latestRun?.status ?? 'failed';
+  const latestStatus: BackupStatus | '' = latestRun?.status ?? '';
 
   const isCompact = size.cols <= 1;
   const isWide = size.cols >= 4;
 
   const shellProps = {
-    loading: isLoading,
-    error: null as string | null,
+    title: t('widget.backupMonitor.title', 'Backup monitor'),
+    dataState,
     updatedAt: dataUpdatedAt,
     isFetching,
     isStale,
@@ -93,13 +124,7 @@ export default function BackupMonitorWidget({ size }: WidgetProps) {
   // ── Compact layout (1×2) ──
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
+      <WidgetShell {...shellProps}>
         {runs.length === 0 && !isLoading ? (
           <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
             icon={<HardDrive className="h-5 w-5" />}
@@ -109,18 +134,23 @@ export default function BackupMonitorWidget({ size }: WidgetProps) {
         ) : (
           <div className="flex items-center gap-3 min-h-[44px]">
             <span
+              role="img"
+              aria-label={statusLabel(latestStatus, t)}
               className={cn(
                 'inline-block h-2.5 w-2.5 rounded-full shadow-[0_0_6px] shrink-0',
-                statusDotColor(latestRun?.status ?? 'failed'),
+                statusDotColor(latestStatus),
               )}
             />
             <div className="min-w-0">
-              <p className="text-sm font-medium text-[var(--text-primary)] truncate">
-                {fmtRelativeTime(latestRun?.completedAt ?? latestRun?.createdAt ?? null)}
-              </p>
-              <p className="text-[10px] text-[var(--text-muted)] truncate">
+              <Text as="p" variant="metricValue" className="min-w-0 [overflow-wrap:anywhere]">
+                <TimeStamp
+                  value={latestRun?.completedAt ?? latestRun?.createdAt ?? null}
+                  format="relative"
+                />
+              </Text>
+              <Caption className="block [overflow-wrap:anywhere]">
                 {t('widget.backupMonitor.lastBackup', 'Last backup')}
-              </p>
+              </Caption>
             </div>
           </div>
         )}
@@ -131,8 +161,7 @@ export default function BackupMonitorWidget({ size }: WidgetProps) {
   // ── Standard (2×2) and Wide (2×4) layouts ──
   return (
     <WidgetShell
-      title={t('widget.backupMonitor.title', 'Backup Monitor')}
-      icon={<HardDrive className="h-3.5 w-3.5 text-emerald-400" />}
+      icon={<HardDrive className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
       {...shellProps}
     >
       {runs.length === 0 && !isLoading ? (
@@ -143,68 +172,49 @@ export default function BackupMonitorWidget({ size }: WidgetProps) {
         />
       ) : (
         <div className="flex flex-col gap-3 h-full">
-          {/* Stat card grid */}
-          <div className="grid grid-cols-2 gap-3 shrink-0">
-            <StatCard
-              label={t('widget.backupMonitor.lastBackup', 'Last backup')}
-              value={fmtRelativeTime(latestRun?.completedAt ?? latestRun?.createdAt ?? null)}
-            />
-            <StatCard
-              label={t('widget.backupMonitor.size', 'Backup Size')}
-              value={fmtBytes(latestRun?.fileSize ?? 0)}
-            />
-            <StatCard
-              label={t('widget.backupMonitor.type', 'Type')}
-              value={latestRun?.backupType ?? '—'}
-            />
-            <div
-              className={cn(
-                'rounded-lg p-3',
-                latestStatus === 'failed' && 'bg-red-500/10',
-              )}
-            >
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('widget.backupMonitor.status', 'Status')}
-              </p>
-              <Badge variant={statusVariant(latestRun?.status ?? 'failed')}>
-                {statusLabel(latestRun?.status ?? 'failed', t)}
-              </Badge>
+          {/* One sourced headline, then the quiet metrics from the same run. */}
+          <div className="flex min-w-0 flex-wrap items-end justify-between gap-2">
+            <div className="min-w-0">
+              <Caption className="block">{t('widget.backupMonitor.lastBackup', 'Last backup')}</Caption>
+              <Text variant="metricValue" className="block min-w-0 [overflow-wrap:anywhere]">
+                <TimeStamp
+                  value={latestRun?.completedAt ?? latestRun?.createdAt ?? null}
+                  format="absolute"
+                />
+              </Text>
             </div>
+            <Badge variant={statusVariant(latestStatus)}>
+              {statusLabel(latestStatus, t)}
+            </Badge>
           </div>
+
+          <WidgetStatGrid cols={2} stats={[
+            { label: t('widget.backupMonitor.size', 'Backup size'), value: fmtBytes(latestRun?.fileSize) },
+            { label: t('widget.backupMonitor.type', 'Type'), value: latestRun?.backupType ?? '—' },
+          ]} />
 
           {/* Wide layout: last 5 backup runs */}
           {isWide && (
             <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5">
-              <p className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mb-1">
-                {t('widget.backupMonitor.recentRuns', 'Recent Runs')}
-              </p>
-              {sortedRuns.slice(0, 5).map((run) => (
-                <div
-                  key={run.id}
-                  className="flex items-center justify-between gap-3 rounded-lg bg-white/[0.03] px-3 py-2 min-h-[44px]"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={cn(
-                        'inline-block h-2 w-2 rounded-full shadow-[0_0_6px] shrink-0',
-                        statusDotColor(run.status),
-                      )}
-                    />
-                    <div className="min-w-0">
-                      <p className="text-xs text-[var(--text-primary)] truncate">
-                        {fmtShortTime(run.completedAt ?? run.createdAt)}
-                      </p>
-                      <p className="text-[10px] text-[var(--text-muted)] truncate">
-                        {fmtBytes(run.fileSize ?? 0)}
-                        {run.durationMs != null ? ` · ${run.durationMs}ms` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <Badge variant={statusVariant(run.status)} className="shrink-0 text-[10px]">
-                    {statusLabel(run.status, t)}
-                  </Badge>
-                </div>
-              ))}
+              <Subhead className="mb-1">
+                {t('widget.backupMonitor.recentRuns', 'Recent runs')}
+              </Subhead>
+              <KVList layout="responsive" wrap items={sortedRuns.slice(0, 5).map((run) => ({
+                id: run.id,
+                leading: (
+                  <span aria-hidden="true" className={cn('inline-block h-2 w-2 rounded-full shrink-0', statusDotColor(run.status))} />
+                ),
+                label: (
+                  <span className="flex min-w-0 flex-col gap-1">
+                    <TimeStamp value={run.completedAt ?? run.createdAt} format="absolute" />
+                    <Caption>
+                      {fmtBytes(run.fileSize)}
+                      {knownNumber(run.durationMs) != null ? ` · ${formatDurationMs(run.durationMs)}` : ''}
+                    </Caption>
+                  </span>
+                ),
+                value: <Badge variant={statusVariant(run.status)}>{statusLabel(run.status, t)}</Badge>,
+              }))} />
             </div>
           )}
         </div>

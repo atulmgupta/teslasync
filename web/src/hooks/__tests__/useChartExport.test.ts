@@ -114,6 +114,27 @@ describe('useChartExport — exportPNG', () => {
     expect(clicked[0].href).toContain('data:image/png;base64,');
   });
 
+  it('captures the active themed surface and omits marked toolbar controls', async () => {
+    const { result } = renderHook(() => useChartExport('themed'));
+    const chart = attachChartRef(result.current.chartRef);
+    chart.style.backgroundColor = 'rgb(18, 52, 86)';
+    const ignored = document.createElement('button');
+    ignored.setAttribute('data-html2canvas-ignore', 'true');
+    chart.appendChild(ignored);
+
+    await act(async () => {
+      await result.current.exportPNG();
+    });
+
+    const [, options] = html2canvasMock.mock.calls[0] as [
+      HTMLElement,
+      { backgroundColor: string; ignoreElements: (element: Element) => boolean },
+    ];
+    expect(options.backgroundColor).toBe('rgb(18, 52, 86)');
+    expect(options.ignoreElements(ignored)).toBe(true);
+    expect(options.ignoreElements(chart)).toBe(false);
+  });
+
   it('does nothing when chartRef is null', async () => {
     const { result } = renderHook(() => useChartExport('x'));
     await act(async () => {
@@ -154,6 +175,7 @@ describe('useChartExport — exportSVG', () => {
     expect(text).toContain('<?xml version="1.0"');
     expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(text).toContain('<rect');
+    expect(text).toContain('background-color: rgb(10, 10, 15)');
   });
 
   it('quietly bails out when there is no child <svg>', async () => {
@@ -168,6 +190,70 @@ describe('useChartExport — exportSVG', () => {
     expect(URL.createObjectURL).not.toHaveBeenCalled();
     expect(clicked).toHaveLength(0);
     expect(warn).toHaveBeenCalled();
+  });
+
+  it('excludes toolbar SVGs even when they precede the plotting surface', async () => {
+    const { result } = renderHook(() => useChartExport('toolbar'));
+    const chart = attachChartRef(result.current.chartRef);
+    const toolbar = document.createElement('div');
+    toolbar.setAttribute('data-html2canvas-ignore', 'true');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('data-export-icon', 'toolbar');
+    toolbar.appendChild(icon);
+    chart.insertBefore(toolbar, chart.firstChild);
+
+    await act(async () => {
+      await result.current.exportSVG();
+    });
+
+    const blob = vi.mocked(URL.createObjectURL).mock.calls[0][0];
+    if (!(blob instanceof Blob)) throw new Error('Expected an exported SVG blob');
+    const text = await blob.text();
+    expect(text).toContain('<rect');
+    expect(text).not.toContain('data-export-icon');
+    chart.remove();
+  });
+
+  it('prefers the Recharts surface over an unmarked title icon', async () => {
+    const { result } = renderHook(() => useChartExport('metadata'));
+    const chart = attachChartRef(result.current.chartRef);
+    const plot = chart.querySelector('svg');
+    if (!plot) throw new Error('Expected the chart fixture SVG');
+    plot.classList.add('recharts-surface');
+    const titleIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    titleIcon.setAttribute('data-export-icon', 'title');
+    chart.insertBefore(titleIcon, plot);
+
+    await act(async () => {
+      await result.current.exportSVG();
+    });
+
+    const blob = vi.mocked(URL.createObjectURL).mock.calls[0][0];
+    if (!(blob instanceof Blob)) throw new Error('Expected an exported SVG blob');
+    const text = await blob.text();
+    expect(text).toContain('recharts-surface');
+    expect(text).toContain('<rect');
+    expect(text).not.toContain('data-export-icon');
+    chart.remove();
+  });
+
+  it('does not download an ignored control icon when there is no plotting SVG', async () => {
+    const { result } = renderHook(() => useChartExport('controls-only'));
+    const chart = attachChartRef(result.current.chartRef, false);
+    const toolbar = document.createElement('div');
+    toolbar.setAttribute('data-html2canvas-ignore', 'true');
+    toolbar.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'svg'));
+    chart.appendChild(toolbar);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await act(async () => {
+      await result.current.exportSVG();
+    });
+
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(clicked).toHaveLength(0);
+    expect(warn).toHaveBeenCalled();
+    chart.remove();
   });
 });
 

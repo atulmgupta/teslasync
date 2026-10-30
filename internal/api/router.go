@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,10 +16,14 @@ import (
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 
+	docsfs "github.com/ev-dev-labs/teslasync/docs"
+	apiactivity "github.com/ev-dev-labs/teslasync/internal/api/activity"
 	apiadminfb "github.com/ev-dev-labs/teslasync/internal/api/adminfeedback"
 	apiadminls "github.com/ev-dev-labs/teslasync/internal/api/adminlogstream"
 	apiadminmnt "github.com/ev-dev-labs/teslasync/internal/api/adminmaintenance"
 	aialert "github.com/ev-dev-labs/teslasync/internal/api/aialert"
+	aialertmsg "github.com/ev-dev-labs/teslasync/internal/api/aialertmsg"
+	"github.com/ev-dev-labs/teslasync/internal/api/aialertpacks"
 	aialerttune "github.com/ev-dev-labs/teslasync/internal/api/aialerttune"
 	aianomaly "github.com/ev-dev-labs/teslasync/internal/api/aianomaly"
 	aiautomation "github.com/ev-dev-labs/teslasync/internal/api/aiautomation"
@@ -90,6 +95,10 @@ import (
 	apibattery "github.com/ev-dev-labs/teslasync/internal/api/battery"
 	"github.com/ev-dev-labs/teslasync/internal/api/batterycells"
 	"github.com/ev-dev-labs/teslasync/internal/api/batterydegradation"
+	"github.com/ev-dev-labs/teslasync/internal/api/batterypassport"
+	apibenchmark "github.com/ev-dev-labs/teslasync/internal/api/benchmark"
+	apicarbon "github.com/ev-dev-labs/teslasync/internal/api/carbon"
+	apichargeautopilot "github.com/ev-dev-labs/teslasync/internal/api/chargeautopilot"
 	apichargeheatmap "github.com/ev-dev-labs/teslasync/internal/api/chargeheatmap"
 	apichargeopt "github.com/ev-dev-labs/teslasync/internal/api/chargeopt"
 	"github.com/ev-dev-labs/teslasync/internal/api/chargeplanner"
@@ -98,11 +107,13 @@ import (
 	apiannot "github.com/ev-dev-labs/teslasync/internal/api/chartannotation"
 	apichatbot "github.com/ev-dev-labs/teslasync/internal/api/chatbot"
 	apiclimate "github.com/ev-dev-labs/teslasync/internal/api/climate"
+	apicomfort "github.com/ev-dev-labs/teslasync/internal/api/comfort"
 	apicommand "github.com/ev-dev-labs/teslasync/internal/api/command"
 	"github.com/ev-dev-labs/teslasync/internal/api/costforecast"
 	apidash "github.com/ev-dev-labs/teslasync/internal/api/dashboardlayout"
 	apidq "github.com/ev-dev-labs/teslasync/internal/api/dataquality"
 	apidatarepair "github.com/ev-dev-labs/teslasync/internal/api/datarepair"
+	apidaylog "github.com/ev-dev-labs/teslasync/internal/api/daylog"
 	apidevtools "github.com/ev-dev-labs/teslasync/internal/api/devtools"
 	apidiag "github.com/ev-dev-labs/teslasync/internal/api/diagnostic"
 	apidlq "github.com/ev-dev-labs/teslasync/internal/api/dlq"
@@ -117,13 +128,16 @@ import (
 	apiexpcol "github.com/ev-dev-labs/teslasync/internal/api/exportcolumns"
 	apiexports "github.com/ev-dev-labs/teslasync/internal/api/exports"
 	apifb "github.com/ev-dev-labs/teslasync/internal/api/feedback"
+	apifleetops "github.com/ev-dev-labs/teslasync/internal/api/fleetops"
 	apifleettelem "github.com/ev-dev-labs/teslasync/internal/api/fleettelemetry"
+	apifsd "github.com/ev-dev-labs/teslasync/internal/api/fsd"
 	apigas "github.com/ev-dev-labs/teslasync/internal/api/gasprice"
 	apigeocode "github.com/ev-dev-labs/teslasync/internal/api/geocode"
 	apigeo "github.com/ev-dev-labs/teslasync/internal/api/geofence"
 	apiguard "github.com/ev-dev-labs/teslasync/internal/api/guard"
 	apiimpers "github.com/ev-dev-labs/teslasync/internal/api/impersonate"
 	apixray "github.com/ev-dev-labs/teslasync/internal/api/ingestxray"
+	apijourney "github.com/ev-dev-labs/teslasync/internal/api/journey"
 	apilifetime "github.com/ev-dev-labs/teslasync/internal/api/lifetime"
 	apilocsnap "github.com/ev-dev-labs/teslasync/internal/api/locsnap"
 	"github.com/ev-dev-labs/teslasync/internal/api/maintenance"
@@ -131,7 +145,9 @@ import (
 	apimw "github.com/ev-dev-labs/teslasync/internal/api/middleware"
 	apimileage "github.com/ev-dev-labs/teslasync/internal/api/mileage"
 	apimotor "github.com/ev-dev-labs/teslasync/internal/api/motor"
+	apinextcharge "github.com/ev-dev-labs/teslasync/internal/api/nextcharge"
 	apinotif "github.com/ev-dev-labs/teslasync/internal/api/notification"
+	apiocpp "github.com/ev-dev-labs/teslasync/internal/api/ocpp"
 	apionboard "github.com/ev-dev-labs/teslasync/internal/api/onboarding"
 	apiopenapi "github.com/ev-dev-labs/teslasync/internal/api/openapi"
 	apiperiod "github.com/ev-dev-labs/teslasync/internal/api/periodstats"
@@ -145,11 +161,14 @@ import (
 	apirbac "github.com/ev-dev-labs/teslasync/internal/api/rbac"
 	apiregen "github.com/ev-dev-labs/teslasync/internal/api/regen"
 	apirouteeff "github.com/ev-dev-labs/teslasync/internal/api/routeeff"
+	apirul "github.com/ev-dev-labs/teslasync/internal/api/rul"
 	apisafety "github.com/ev-dev-labs/teslasync/internal/api/safety"
 	apisaved "github.com/ev-dev-labs/teslasync/internal/api/savedviews"
 	apischedexp "github.com/ev-dev-labs/teslasync/internal/api/scheduledexports"
 	apisearch "github.com/ev-dev-labs/teslasync/internal/api/search"
 	apisecurity "github.com/ev-dev-labs/teslasync/internal/api/security"
+	apisegments "github.com/ev-dev-labs/teslasync/internal/api/segments"
+	apiserviceintelligence "github.com/ev-dev-labs/teslasync/internal/api/serviceintelligence"
 	apisess "github.com/ev-dev-labs/teslasync/internal/api/session"
 	apisettings "github.com/ev-dev-labs/teslasync/internal/api/settings"
 	apisetreset "github.com/ev-dev-labs/teslasync/internal/api/settingsreset"
@@ -162,6 +181,7 @@ import (
 	apispeedprof "github.com/ev-dev-labs/teslasync/internal/api/speedprofile"
 	"github.com/ev-dev-labs/teslasync/internal/api/sse"
 	apistatus "github.com/ev-dev-labs/teslasync/internal/api/status"
+	apistormguard "github.com/ev-dev-labs/teslasync/internal/api/stormguard"
 	apisynthetic "github.com/ev-dev-labs/teslasync/internal/api/synthetic"
 	apiauthmode "github.com/ev-dev-labs/teslasync/internal/api/sysauthmode"
 	apisystem "github.com/ev-dev-labs/teslasync/internal/api/system"
@@ -172,9 +192,12 @@ import (
 	apiteslachargesess "github.com/ev-dev-labs/teslasync/internal/api/teslachargesess"
 	apiteslaenergyhist "github.com/ev-dev-labs/teslasync/internal/api/teslaenergyhist"
 	apitels "github.com/ev-dev-labs/teslasync/internal/api/teslaenergylivestatus"
+	apiphysics "github.com/ev-dev-labs/teslasync/internal/api/teslaphysics"
+	apiteslausage "github.com/ev-dev-labs/teslasync/internal/api/teslausage"
 	apituc "github.com/ev-dev-labs/teslasync/internal/api/teslauserconfig"
 	apituo "github.com/ev-dev-labs/teslasync/internal/api/teslauserorder"
 	apitup "github.com/ev-dev-labs/teslasync/internal/api/teslauserprofile"
+	apitimemachine "github.com/ev-dev-labs/teslasync/internal/api/timemachine"
 	apitirepressure "github.com/ev-dev-labs/teslasync/internal/api/tirepressure"
 	apitotp "github.com/ev-dev-labs/teslasync/internal/api/totp"
 	apitrip "github.com/ev-dev-labs/teslasync/internal/api/trip"
@@ -190,25 +213,34 @@ import (
 	apivehsettings "github.com/ev-dev-labs/teslasync/internal/api/vehiclesettings"
 	apivehstates "github.com/ev-dev-labs/teslasync/internal/api/vehiclestates"
 	apivisloc "github.com/ev-dev-labs/teslasync/internal/api/visitedlocation"
+	apiwaitoracle "github.com/ev-dev-labs/teslasync/internal/api/waitoracle"
 	"github.com/ev-dev-labs/teslasync/internal/api/watch"
 	apiwerr "github.com/ev-dev-labs/teslasync/internal/api/weberrors"
 	apiwhrx "github.com/ev-dev-labs/teslasync/internal/api/webhookreceiver"
 	apivitals "github.com/ev-dev-labs/teslasync/internal/api/webvitals"
 	apiweekly "github.com/ev-dev-labs/teslasync/internal/api/weeklydigest"
 	"github.com/ev-dev-labs/teslasync/internal/api/yearreview"
+	"github.com/ev-dev-labs/teslasync/internal/app/physicssvc"
+	"github.com/ev-dev-labs/teslasync/internal/app/sciencesvc"
 	"github.com/ev-dev-labs/teslasync/internal/config"
 	"github.com/ev-dev-labs/teslasync/internal/database"
+	actioncenterdb "github.com/ev-dev-labs/teslasync/internal/database/actioncenter"
+	advancedintelligencedb "github.com/ev-dev-labs/teslasync/internal/database/advancedintelligence"
 	aidb "github.com/ev-dev-labs/teslasync/internal/database/ai"
 	dbalert "github.com/ev-dev-labs/teslasync/internal/database/alert"
 	auditdb "github.com/ev-dev-labs/teslasync/internal/database/audit"
 	dbauth "github.com/ev-dev-labs/teslasync/internal/database/auth"
 	chargingdb "github.com/ev-dev-labs/teslasync/internal/database/charging"
+	datarepairdb "github.com/ev-dev-labs/teslasync/internal/database/datarepair"
+	daylogdb "github.com/ev-dev-labs/teslasync/internal/database/daylog"
 	drivedb "github.com/ev-dev-labs/teslasync/internal/database/drive"
 	energydb "github.com/ev-dev-labs/teslasync/internal/database/energy"
 	exportdb "github.com/ev-dev-labs/teslasync/internal/database/export"
 	geofencedb "github.com/ev-dev-labs/teslasync/internal/database/geofence"
 	dbnotif "github.com/ev-dev-labs/teslasync/internal/database/notification"
 	dbobs "github.com/ev-dev-labs/teslasync/internal/database/observability"
+	dbocpp "github.com/ev-dev-labs/teslasync/internal/database/ocpp"
+	ownershipinteldb "github.com/ev-dev-labs/teslasync/internal/database/ownershipintel"
 	quiethoursdb "github.com/ev-dev-labs/teslasync/internal/database/quiethours"
 	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
 	signaldb "github.com/ev-dev-labs/teslasync/internal/database/signal"
@@ -219,7 +251,9 @@ import (
 	workerdb "github.com/ev-dev-labs/teslasync/internal/database/worker"
 	"github.com/ev-dev-labs/teslasync/internal/geocoding"
 	"github.com/ev-dev-labs/teslasync/internal/integrations"
+	"github.com/ev-dev-labs/teslasync/internal/integrations/nhtsa"
 	"github.com/ev-dev-labs/teslasync/internal/mqtt"
+	"github.com/ev-dev-labs/teslasync/internal/ops"
 	"github.com/ev-dev-labs/teslasync/internal/platform"
 	"github.com/ev-dev-labs/teslasync/internal/resilience"
 	"github.com/ev-dev-labs/teslasync/internal/service"
@@ -234,6 +268,8 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	tsauth "github.com/ev-dev-labs/teslasync/internal/auth"
 
@@ -272,6 +308,7 @@ import (
 	// the shared tool registry are constructed at boot and shared with
 	// the AI chatbot HTTP handler.
 	"github.com/ev-dev-labs/teslasync/internal/ai/rag"
+	alertmsgtemplatesuggestion "github.com/ev-dev-labs/teslasync/internal/ai/strategies/alert-message-template-suggestion"
 	alerttuningsuggestions "github.com/ev-dev-labs/teslasync/internal/ai/strategies/alert-tuning-suggestions"
 	anomalyexplanations "github.com/ev-dev-labs/teslasync/internal/ai/strategies/anomaly-explanations"
 	autonameunnamedlocations "github.com/ev-dev-labs/teslasync/internal/ai/strategies/auto-name-unnamed-locations"
@@ -360,17 +397,165 @@ import (
 
 	// Hexagonal adapters used by legacy route composition.
 	pgadapter "github.com/ev-dev-labs/teslasync/internal/adapter/postgres"
+	"github.com/ev-dev-labs/teslasync/internal/app/actioncentersvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/adminobssvc"
+	"github.com/ev-dev-labs/teslasync/internal/app/advancedintelligencesvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/auditviewersvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/chargingsvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/dashboardsvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/exportsvc"
+	"github.com/ev-dev-labs/teslasync/internal/app/fleetstatesvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/gdprexportsvc"
+	"github.com/ev-dev-labs/teslasync/internal/app/ownershipintelsvc"
+	"github.com/ev-dev-labs/teslasync/internal/app/roadanomalysvc"
 	"github.com/ev-dev-labs/teslasync/internal/app/vehiclesvc"
 	handlermw "github.com/ev-dev-labs/teslasync/internal/handler/middleware"
 	v1handlers "github.com/ev-dev-labs/teslasync/internal/handler/v1"
+	actioncenterhandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/actioncenter"
+	advancedintelligencehandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/advancedintelligence"
+	analysishandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/analysis"
+	fleetstatehandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/fleetstate"
+	ownershipintelhandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/ownershipintel"
+	roadanomalyhandler "github.com/ev-dev-labs/teslasync/internal/handler/v1/roadanomaly"
 	"github.com/ev-dev-labs/teslasync/internal/tracing"
 )
+
+type vehicleManagementRouteHandler interface {
+	VehicleOptions(http.ResponseWriter, *http.Request)
+	RefreshVehicleOptions(http.ResponseWriter, *http.Request)
+	VehicleSpecs(http.ResponseWriter, *http.Request)
+	RefreshVehicleSpecs(http.ResponseWriter, *http.Request)
+	SubscriptionEligibility(http.ResponseWriter, *http.Request)
+	RefreshSubscriptionEligibility(http.ResponseWriter, *http.Request)
+	UpgradeEligibility(http.ResponseWriter, *http.Request)
+	RefreshUpgradeEligibility(http.ResponseWriter, *http.Request)
+	WarrantyDetails(http.ResponseWriter, *http.Request)
+	RefreshWarrantyDetails(http.ResponseWriter, *http.Request)
+	VehiclePricing(http.ResponseWriter, *http.Request)
+	EnterpriseRoles(http.ResponseWriter, *http.Request)
+	RefreshEnterpriseRoles(http.ResponseWriter, *http.Request)
+	EnterprisePayer(http.ResponseWriter, *http.Request)
+}
+
+func mountVehicleScopedManagementRoutes(r chi.Router, h vehicleManagementRouteHandler) {
+	r.Get("/options", h.VehicleOptions)
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/options/refresh", h.RefreshVehicleOptions)
+	r.Get("/specs", h.VehicleSpecs)
+	r.With(httprate.LimitByIP(2, 1*time.Minute)).Post("/specs/refresh", h.RefreshVehicleSpecs)
+	r.Get("/subscriptions", h.SubscriptionEligibility)
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/subscriptions/refresh", h.RefreshSubscriptionEligibility)
+	r.Get("/upgrades", h.UpgradeEligibility)
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/upgrades/refresh", h.RefreshUpgradeEligibility)
+	r.Get("/warranty", h.WarrantyDetails)
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/warranty/refresh", h.RefreshWarrantyDetails)
+	r.Get("/enterprise-roles", h.EnterpriseRoles)
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/enterprise-roles/refresh", h.RefreshEnterpriseRoles)
+	r.With(httprate.LimitByIP(2, 1*time.Minute)).Post("/enterprise-payer", h.EnterprisePayer)
+}
+
+func mountAccountVehicleManagementRoutes(r chi.Router, h vehicleManagementRouteHandler) {
+	r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/tesla/vehicle-pricing", h.VehiclePricing)
+}
+
+type dataRepairRoutes interface {
+	GetStaleSessions(http.ResponseWriter, *http.Request)
+	GetSuggestions(http.ResponseWriter, *http.Request)
+	ListCases(http.ResponseWriter, *http.Request)
+	GetCaseStats(http.ResponseWriter, *http.Request)
+	GetCase(http.ResponseWriter, *http.Request)
+	ListQuarantines(http.ResponseWriter, *http.Request)
+	TransitionCase(http.ResponseWriter, *http.Request)
+	AssignCase(http.ResponseWriter, *http.Request)
+	AddCaseComment(http.ResponseWriter, *http.Request)
+	BulkTransitionCases(http.ResponseWriter, *http.Request)
+	ScanCases(http.ResponseWriter, *http.Request)
+	QuarantineCase(http.ResponseWriter, *http.Request)
+	RestoreQuarantine(http.ResponseWriter, *http.Request)
+	UpdateCharging(http.ResponseWriter, *http.Request)
+	PreviewCharging(http.ResponseWriter, *http.Request)
+	CloseCharging(http.ResponseWriter, *http.Request)
+	DeleteCharging(http.ResponseWriter, *http.Request)
+	UpdateDrive(http.ResponseWriter, *http.Request)
+	PreviewDrive(http.ResponseWriter, *http.Request)
+	CloseDrive(http.ResponseWriter, *http.Request)
+	DeleteDrive(http.ResponseWriter, *http.Request)
+}
+
+func mountDataRepairRoutes(r chi.Router, h dataRepairRoutes, sudo func(http.Handler) http.Handler) {
+	r.Route("/data-repair", func(r chi.Router) {
+		r.Use(httprate.LimitByIP(20, time.Minute))
+		r.Get("/stale-sessions", h.GetStaleSessions)
+		r.Get("/suggestions", h.GetSuggestions)
+		r.Get("/cases", h.ListCases)
+		r.Get("/cases/stats", h.GetCaseStats)
+		r.Get("/cases/{id}", h.GetCase)
+		r.Get("/quarantine", h.ListQuarantines)
+		r.With(httprate.LimitByIP(2, time.Minute), sudo).Post("/cases/scan", h.ScanCases)
+		r.With(sudo).Post("/cases/{id}/transition", h.TransitionCase)
+		r.With(sudo).Put("/cases/{id}/assignment", h.AssignCase)
+		r.With(sudo).Post("/cases/{id}/comments", h.AddCaseComment)
+		r.With(sudo).Post("/cases/{id}/quarantine", h.QuarantineCase)
+		r.With(sudo).Post("/cases/bulk-transition", h.BulkTransitionCases)
+		r.With(sudo).Post("/quarantine/{id}/restore", h.RestoreQuarantine)
+		r.Route("/charging/{id}", func(r chi.Router) {
+			r.With(sudo).Put("/", h.UpdateCharging)
+			r.Post("/preview", h.PreviewCharging)
+			r.With(sudo).Post("/close", h.CloseCharging)
+			r.With(sudo).Delete("/", h.DeleteCharging)
+		})
+		r.Route("/drive/{id}", func(r chi.Router) {
+			r.With(sudo).Put("/", h.UpdateDrive)
+			r.Post("/preview", h.PreviewDrive)
+			r.With(sudo).Post("/close", h.CloseDrive)
+			r.With(sudo).Delete("/", h.DeleteDrive)
+		})
+	})
+}
+
+var nativeAppCORSHeaders = []string{"Accept", "Authorization", "Content-Type", "X-Request-ID", "X-API-Key", "X-Sudo-Token", "X-Teslasync-App"}
+
+// routerLiveSignalStore prefers the explicit reader dependency. Existing
+// telemetry-owning callers may still supply that same boundary via the handler.
+func routerLiveSignalStore(opt RouterOptions) signal.LiveSignalStore {
+	if opt.LiveSignalStore != nil {
+		return opt.LiveSignalStore
+	}
+	if opt.TelemetryHandler != nil {
+		return opt.TelemetryHandler.GetLiveSignalStore()
+	}
+	return nil
+}
+
+// mountSignalInspectRoutes keeps the read boundary independent of the optional
+// history/telemetry dependencies. A missing real boundary retains explicit 503.
+func mountSignalInspectRoutes(r chi.Router, db *database.DB, telemetryHandler *apitelem.Handler, opt RouterOptions, live signal.LiveSignalStore) {
+	var mongoRepo *signaldb.SignalLogRepo
+	if telemetryHandler != nil {
+		mongoRepo = telemetryHandler.SignalLogRepo()
+	}
+	h := apisignal.NewHandler(mongoRepo)
+	if db != nil {
+		h.WithDB(db)
+	}
+	if telemetryHandler != nil && telemetryHandler.SignalHistoryWriter() != nil {
+		h.WithSignalHistory(telemetryHandler.SignalHistoryWriter())
+	}
+	if opt.CacheStore != nil {
+		if rdb := opt.CacheStore.Underlying(); rdb != nil {
+			h.WithRedisCache(signal.NewRedisSignalCache(rdb))
+		}
+	}
+	if live != nil {
+		h.WithLiveSignalStore(live)
+	}
+	r.Get("/live", h.LiveState)
+	r.Get("/snapshot", h.Snapshot)
+	r.Get("/diff", h.Diff)
+	r.Get("/available", h.AvailableSignals)
+	r.Get("/stats", h.Stats)
+	r.Get("/transport-agreement", h.TransportAgreement)
+	r.Get("/{signalName}/history", h.History)
+}
 
 // NewRouter creates and configures the main HTTP router with all API routes,
 // middleware (logging, recovery, CORS, rate limiting, security headers), and
@@ -399,6 +584,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	// into this tracker via apperror.SetTracker; see internal/api/apperror.
 	errorTracker := NewErrorTracker(200)
 	apperror.SetTracker(errorTracker)
+	r.Use(apimw.CapturePeerAddress) // Must precede RealIP; rate limits use the transport peer, not XFF.
 	r.Use(chimw.RequestID)
 	r.Use(chimw.RealIP)
 	r.Use(apimw.Tracing)
@@ -433,12 +619,17 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	// with the Fetch spec. Set CORS_ORIGINS env var for production.
 	corsOrigins := []string{"*"}
 	if cfg.CORSOrigins != "" {
-		corsOrigins = []string{cfg.CORSOrigins}
+		corsOrigins = make([]string, 0, len(strings.Split(cfg.CORSOrigins, ",")))
+		for _, origin := range strings.Split(cfg.CORSOrigins, ",") {
+			if origin = strings.TrimSpace(origin); origin != "" {
+				corsOrigins = append(corsOrigins, origin)
+			}
+		}
 	}
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins: corsOrigins,
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-Request-ID", "X-API-Key"},
+		AllowedHeaders: nativeAppCORSHeaders,
 		ExposedHeaders: []string{"X-Request-ID", "X-Response-Time"},
 		// AllowCredentials is only enabled when explicit origins are set.
 		// With wildcard ("*"), credentials are disabled per the Fetch spec,
@@ -477,18 +668,72 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	// signal_log; and
 	// * infrequent fields like Latitude / Longitude on a parked vehicle
 	// still surface from signal_log when L1+L2 has no entry.
-	// When TelemetryHandler is nil (test wiring), a NoopLiveSignalStore is
-	// used so the StateReader fallback alone serves the request.
-	var liveSignalStore signal.LiveSignalStore
-	if opt.TelemetryHandler != nil {
-		liveSignalStore = opt.TelemetryHandler.GetLiveSignalStore()
-	}
+	// Explicit App wiring serves API-only pods too. The telemetry accessor
+	// remains a dependency fallback for existing callers, not a second store.
+	configuredLiveSignalStore := routerLiveSignalStore(opt)
+	liveSignalStore := configuredLiveSignalStore
 	if liveSignalStore == nil {
+		// Preserve cold-only manual/test composition. Do not inject this no-op
+		// into /signals/live, where an unconfigured boundary must remain 503.
 		liveSignalStore = signal.NewNoopLiveSignalStore()
 	}
 	liveStateReader := signal.MustNewLiveStateReader(liveSignalStore, stateReader)
 	vehicleHandler := apiveh.NewHandler(vehicleSvc, teslaClient, stateReader)
+	// Fleet-wide batch current-state read (ADR-009: handler/v1 + app/*svc).
+	// It shares service.VehicleService.ResolveCurrentState with the
+	// single-vehicle GET /vehicles/{id}/state above, so the two surfaces
+	// cannot report different truths for the same car. `liveSignalStore` is
+	// the same L1+L2 boundary the single read uses (a no-op store when no
+	// real read boundary is configured) — no snapshot tables are involved.
+	//
+	// CacheTTL enables coalescing + a 1s successful-result micro-cache: the
+	// SPA's multi-tab / SSE-burst thundering herd collapses into ONE storage
+	// read. Failures are never cached and every caller gets its own copy.
+	fleetStateHandler := fleetstatehandler.NewFleetStateHandler(fleetstatesvc.New(fleetstatesvc.Options{
+		Vehicles: vehicledb.NewVehicleRepo(db),
+		Resolver: vehicleSvc,
+		Live:     liveSignalStore,
+		CacheTTL: fleetstatesvc.DefaultCacheTTL,
+		OnResolverError: func(ctx context.Context, vehicleID int64, err error) {
+			span := trace.SpanFromContext(ctx)
+			log.Warn().
+				Err(err).
+				Int64("vehicle_id", vehicleID).
+				Str("trace_id", span.SpanContext().TraceID().String()).
+				Msg("fleet state: vehicle resolution failed; reported as a failed item")
+		},
+		OnResolverPanic: func(ctx context.Context, vehicleID int64, recovered any) {
+			span := trace.SpanFromContext(ctx)
+			log.Error().
+				Int64("vehicle_id", vehicleID).
+				Interface("panic", recovered).
+				Str("trace_id", span.SpanContext().TraceID().String()).
+				Msg("fleet state: vehicle resolution panicked; reported as a failed item")
+		},
+		OnPrefetchError: func(ctx context.Context, err error) {
+			span := trace.SpanFromContext(ctx)
+			log.Warn().
+				Err(err).
+				Str("trace_id", span.SpanContext().TraceID().String()).
+				Msg("fleet state: bulk prefetch unavailable; falling back to per-vehicle reads")
+		},
+		OnCacheOutcome: func(ctx context.Context, outcome fleetstatesvc.CacheOutcome) {
+			// Span attributes only: a per-request log line here would be pure
+			// noise on the hot path, and cache behaviour is a latency story
+			// that belongs on the trace.
+			span := trace.SpanFromContext(ctx)
+			if !span.IsRecording() {
+				return
+			}
+			span.SetAttributes(
+				attribute.Bool("fleet.cache_hit", outcome.Hit),
+				attribute.Bool("fleet.cache_coalesced", outcome.Coalesced),
+				attribute.Float64("fleet.cache_age_seconds", outcome.Age.Seconds()),
+			)
+		},
+	}))
 	driveHandler := apidrives.NewDriveDetail(db, stateReader, liveStateReader)
+	roadAnomalyHandler := roadanomalyhandler.NewRoadAnomalyHandler(roadanomalysvc.New(drivedb.NewDriveRepo(db), stateReader))
 	chargingHandler := apicharging.NewChargingHandler(db, stateReader, liveStateReader)
 	geofenceHandler := apigeo.NewHandler(db, apigeo.WithAuditFunc(
 		func(r *http.Request, action string, entityID *int64, detail string) {
@@ -711,13 +956,13 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		pahoForAlerts = mqttClient.Underlying()
 	}
 	// alertLiveSignalStore is the same concrete store as liveSignalStore
-	// (above) when TelemetryHandler is set; we keep the local for clarity
+	// (above); we keep the local for clarity
 	// at the AlertHandler call site, which has its own narrow contract.
 	alertLiveSignalStore := liveSignalStore
 	alertHandler := apialerts.NewAlertHandler(db, eventHub, pahoForAlerts, alertLiveSignalStore)
-	alertMessageHandler := apialertmsg.NewAlertMessageHandler()
+	alertMessageHandler := apialertmsg.NewAlertMessageHandler(aiSettingsRepo)
 	commandHandler := apicommand.NewCommandHandler(db, teslaClient)
-	guardHandler := apiguard.NewGuardHandler(systemdb.NewGuardRepo(db.Pool), vehicledb.NewVehicleRepo(db), teslaClient, cfg)
+	guardHandler := apiguard.NewGuardHandler(systemdb.NewGuardRepo(db.Pool), vehicledb.NewVehicleRepo(db), teslaClient, cfg, aiSettingsRepo)
 	energyHandler := apienergy.NewEnergyHandler(energySvc)
 	signalLogReader := signaldb.NewSignalLogReader(db)
 	batteryHandler := apibattery.NewBatteryHandler(db, stateReader)
@@ -769,6 +1014,16 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		Drives:  drivedb.NewDriveRepo(db),
 		Charges: chargingdb.NewChargingRepo(db),
 	})
+	// Helix Chat searches the embedded application documentation locally. This
+	// corpus works when AI is enabled after startup and adds no embedding-provider
+	// egress or dependency on the separate rag-help feature toggle.
+	aiChatbotKnowledgeRetriever, err := rag.NewLexicalDocsRetriever(docsfs.FS)
+	if err != nil {
+		log.Fatal().Err(err).Msg("ai chatbot: knowledge retriever wiring failed")
+	}
+	tools.RegisterChatbotKnowledgeTool(aiToolRegistry, tools.HelpSources{
+		Retriever: aiChatbotKnowledgeRetriever,
+	})
 	aiChatbotHandler := aichatbot.NewHandler(
 		dbnotif.NewChatRepo(db),
 		aiRegistry,
@@ -804,7 +1059,9 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	safetyHandler := apisafety.NewSafetyHandler(stateReader, liveStateReader)
 	userPreferenceHandler := apiuserpref.NewUserPreferenceHandler(stateReader, liveStateReader)
 	softwareUpdateHandler := apisoftupd.NewHandler(db)
+	activityHandler := apiactivity.NewHandler(db)
 	tcoHandler := apitco.NewHandler(db)
+	tcoLedgerHandler := apitco.NewLedgerHandler(apitco.NewPGLedgerStore(db))
 	sleepHandler := apisleep.NewSleepHandler(db)
 	//: VampireDrainHandler deleted (vampire_drain_events).
 	visitedLocationHandler := apivisloc.NewHandler(db)
@@ -816,7 +1073,15 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	backupHandler := apibackup.NewHandler(db)
 	backupRestoreHandler := apibackup.NewRestoreHandler(db)
 	regenHandler := apiregen.NewRegenHandler(db)
-	batteryDegradationHandler := batterydegradation.NewHandler(db, stateReader, signalLogReader)
+	batteryDegradationHandler := batterydegradation.NewHandler(db, stateReader)
+	// Server-signed resale battery certificate, verified publicly without auth.
+	batteryCertHandler := batterydegradation.NewCertificateHandlerFromBatteryHandler(
+		batteryDegradationHandler,
+		batterydegradation.NewCertSigner(batterydegradation.DeriveCertKey(cfg.Auth.JWTSecret)),
+	)
+	batteryPassportHandler := batterypassport.NewBatteryPassportHandler(db)
+	carbonHandler := apicarbon.NewCarbonHandler(db)
+	rulHandler := apirul.NewRULHandler(db)
 	auditHandler := apiaudit.NewAuditHandler(db, cfg.Auth.ForwardAuthHeader)
 	maskedRevealHandler := apiaudit.NewMaskedRevealHandler(auditRepo, cfg.Auth.ForwardAuthHeader)
 	apiCallLogHandler := apicalllog.NewHandler(db)
@@ -830,9 +1095,54 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	// authoritative catalog/observation surface.
 	chargingHeatmapHandler := apichargeheatmap.NewChargingHeatmapHandler(db)
 	speedProfileHandler := apispeedprof.NewSpeedProfileHandler(db)
-	dataRepairHandler := apidatarepair.NewDataRepairHandler(db)
+	// Data repair: read-only evidence diagnosis + explicit, audited apply.
+	// The diagnosis source is only installed when a database is present; with
+	// no pool the suggestions endpoint reports 503 rather than pretending the
+	// worklist is clean.
+	dataRepairOpts := []apidatarepair.Option{
+		apidatarepair.WithForwardAuthHeader(cfg.Auth.ForwardAuthHeader),
+	}
+	if opt.DataRepairScanner != nil {
+		dataRepairOpts = append(dataRepairOpts, apidatarepair.WithScanner(opt.DataRepairScanner))
+	}
+	if db != nil {
+		dataRepairOpts = append(dataRepairOpts,
+			apidatarepair.WithDiagnosisSource(datarepairdb.NewRepo(db)))
+	}
+	dataRepairHandler := apidatarepair.NewDataRepairHandler(db, dataRepairOpts...)
 	tempImpactHandler := tempimpact.NewHandler(db)
+	// FSD Insights reads the two resettable SI-meter distance counters
+	// (SelfDrivingMilesSinceReset / MilesSinceReset) straight off the
+	// signal_log change feed and derives reset-safe per-local-day deltas
+	// server-side, so the browser never downloads a raw counter history.
+	fsdInsightsHandler := apifsd.NewHandler(db)
+	physicsHandler := apiphysics.NewHandler(db, stateReader, liveStateReader)
+	physicsLedgerHandler := analysishandler.NewPhysicsLedgerHandler(physicssvc.New(db, stateReader, cfg))
+	var scienceWeather sciencesvc.HistoryFetcher
+	if cfg.Physics.WeatherEnabled {
+		client := apistormguard.NewClient()
+		scienceWeather = func(ctx context.Context, lat, lng float64, start, end time.Time) ([]sciencesvc.HistoryHour, error) {
+			hours, err := client.FetchHistory(ctx, lat, lng, start, end)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]sciencesvc.HistoryHour, 0, len(hours))
+			for _, h := range hours {
+				out = append(out, sciencesvc.HistoryHour{At: h.At, TempC: h.TempC, PressureHpa: h.PressureHpa, WindMps: h.WindMps, PrecipMm: h.PrecipMm})
+			}
+			return out, nil
+		}
+	}
+	scienceHandler := analysishandler.NewScienceHandler(sciencesvc.New(db, stateReader, cfg, scienceWeather))
+	if mqttClient != nil {
+		physicsHandler.WithMQTTConnected(func() *bool {
+			connected := mqttClient.IsConnected()
+			return &connected
+		})
+	}
 	routeEfficiencyHandler := apirouteeff.NewRouteEfficiencyHandler(db)
+	timeMachineHandler := apitimemachine.NewTimeMachineHandler(db)
+	segmentsHandler := apisegments.NewSegmentsHandler(db)
 	batteryCellsHandler := batterycells.NewHandler(db, alertLiveSignalStore, stateReader, signalLogReader)
 	rangeProjectionHandler := apirangeproj.NewRangeProjectionHandler(db, stateReader)
 	drivetrainHealthHandler := apidrivetrain.NewDrivetrainHealthHandler(db, stateReader)
@@ -842,6 +1152,52 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	costForecastHandler := costforecast.NewHandler(db)
 	chargingOptimizerHandler := apichargeopt.NewChargingOptimizerHandler(db)
 	anomalyHandler := apianomaly.NewHandler(db)
+	benchmarkHandler := apibenchmark.NewBenchmarkHandler(db, cfg.Auth.ForwardAuthHeader)
+	advancedIntelligenceService := advancedintelligencesvc.New(
+		advancedintelligencedb.NewSourceRepository(db),
+		stateReader,
+		advancedintelligencedb.NewDurableRepository(db),
+	)
+	advancedIntelligenceHandler := advancedintelligencehandler.NewHandler(
+		advancedIntelligenceService,
+		cfg.Auth.ForwardAuthHeader,
+	)
+	ownershipIntelService := ownershipintelsvc.New(
+		ownershipinteldb.NewSourceRepository(db),
+		ownershipinteldb.NewDurableRepository(db),
+	)
+	ownershipIntelHandler := ownershipintelhandler.NewHandler(
+		ownershipIntelService,
+		cfg.Auth.ForwardAuthHeader,
+	)
+	actionCenterService := actioncentersvc.New(
+		actioncenterdb.NewSourceRepository(db),
+		actioncenterdb.NewStateRepository(db),
+		actioncentersvc.WithAdvancedIntelligence(advancedIntelligenceService),
+	)
+	actionCenterHandler := actioncenterhandler.NewHandler(
+		actionCenterService,
+		cfg.Auth.ForwardAuthHeader,
+	)
+	fleetOpsHandler := apifleetops.NewHandler(db)
+	nhtsaClient := nhtsa.NewClient(nhtsa.Config{})
+	communicationsProvider := apiserviceintelligence.NewDatabaseManufacturerCommunicationsProvider(db)
+	communicationsBulkClient := nhtsa.NewCommunicationsBulkClient(nhtsa.CommunicationsBulkConfig{})
+	communicationsImportService := apiserviceintelligence.NewCommunicationsImportService(
+		db,
+		communicationsBulkClient,
+	)
+	communicationsAdminHandler := apiserviceintelligence.NewCommunicationsAdminHandler(
+		communicationsImportService,
+	)
+	serviceIntelligenceHandler := apiserviceintelligence.NewServiceIntelligenceHandler(
+		apiserviceintelligence.NewService(
+			apiserviceintelligence.NewDatabaseVehicleReader(db),
+			apiserviceintelligence.NewSignalObservationReader(db),
+			nhtsaClient,
+			communicationsProvider,
+		),
+	)
 	// register the anomaly-explanations
 	// slice's read-only tool on the SAME process-wide registry so
 	// the dispatcher can resolve `query_anomaly_context` for the
@@ -879,6 +1235,15 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	alert.RegisterAlertBuilderTools(aiToolRegistry, alert.AlertBuilderSources{
 		Validator: aialert.NewRuleValidator(),
 	})
+	alert.RegisterAlertMessageTemplateTools(aiToolRegistry)
+	alert.RegisterAlertPackTools(aiToolRegistry)
+	aiAlertPackHandler := aialertpacks.NewHandler(aiRegistry, aiToolRegistry, cfg.Auth.ForwardAuthHeader)
+	aiAlertMessageTemplateHandler := aialertmsg.NewHandler(
+		aiRegistry,
+		aiToolRegistry,
+		alertmsgtemplatesuggestion.New(),
+		cfg.Auth.ForwardAuthHeader,
+	)
 	aiAlertHandler := aialert.NewHandler(
 		aiRegistry,
 		aiToolRegistry,
@@ -1188,6 +1553,22 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	)
 	lifetimeHandler := apilifetime.NewHandler(db, eventHub)
 	chargePlannerHandler := chargeplanner.NewHandler(db, teslaClient, cfg, stateReader)
+	chargeAutopilotHandler := apichargeautopilot.NewHandler(
+		apichargeautopilot.NewPGProfileStore(db),
+		apichargeautopilot.NewPGSavingsReader(db),
+	)
+	// One-click autopilot run: persists the preview as a charge plan and
+	// applies it through the charge planner's command path (single path
+	// issuing Tesla commands).
+	chargeAutopilotRunHandler := apichargeautopilot.NewRunHandler(
+		apichargeautopilot.NewPGProfileStore(db),
+		chargingdb.NewChargePlanRepo(db),
+		chargePlannerHandler,
+	)
+	nextChargeHandler := apinextcharge.NewHandler(
+		apichargeautopilot.NewPGProfileStore(db),
+		db,
+	)
 	yearReviewHandler := yearreview.NewHandler(db)
 	energyFlowHandler := apienergyflow.NewEnergyFlowHandler(db, stateReader, liveStateReader)
 	weeklyDigestHandler := apiweekly.NewHandler(db)
@@ -1918,9 +2299,68 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		cfg.Auth.ForwardAuthHeader,
 	)
 	geocodeHandler := apigeocode.NewHandler(geocoding.NewSearcher("TeslaSync/1.0"), geocoding.NewGeocoder(cfg.GoogleMaps.APIKey, cfg.AzureMaps.APIKey))
-	shareHandler := apishare.NewShareHandler(db)
+	shareHandler := apishare.NewShareHandler(db, stateReader)
 	watchHandler := watch.NewHandler(db, teslaClient)
 	onboardingHandler := apionboard.NewHandler(db, opt.Encryptor)
+	ocppHandler := apiocpp.NewHandler(dbocpp.NewStore(db))
+	stormguardHandler := apistormguard.NewHandler(
+		apistormguard.NewStore(db),
+		apistormguard.NewClient(),
+		teslaClient,
+		stateReader,
+		vehicledb.NewVehicleRepo(db),
+	)
+	comfortHandler := apicomfort.NewHandler(
+		apicomfort.NewStore(db),
+		apicomfort.NewFetcher(),
+		teslaClient,
+		vehicledb.NewVehicleRepo(db),
+	)
+	waitoracleHandler := apiwaitoracle.NewHandler(apiwaitoracle.NewStore(db))
+	journeyStore := apijourney.NewStore(db)
+	journeyHandler := apijourney.NewHandler(
+		journeyStore,
+		journeyStore,
+		apiwaitoracle.NewStore(db),
+	)
+	journeyDeparture := apijourney.NewDepartureHandler(
+		journeyStore,
+		apistormguard.NewClient(),
+		liveStateReader,
+	)
+	journeyChecklist := apijourney.NewChecklistHandler(
+		journeyStore,
+		journeyStore,
+		liveStateReader,
+		apistormguard.NewStore(db),
+		systemdb.NewSoftwareUpdateRepo(db),
+	)
+	journeyLive := apijourney.NewLiveHandler(
+		journeyStore,
+		journeyStore,
+		liveStateReader,
+	)
+	journeyReplan := apijourney.NewReplanHandler(
+		journeyStore,
+		journeyStore,
+		journeyStore,
+		apiwaitoracle.NewStore(db),
+	)
+	journeyArrival := apijourney.NewArrivalHandler(
+		journeyStore,
+		journeyStore,
+		liveStateReader,
+	)
+	journeyReport := apijourney.NewReportHandler(
+		journeyStore,
+		journeyStore,
+		journeyStore,
+	)
+	journeyNudge := apijourney.NewNudgeHandler(
+		journeyStore,
+		apistormguard.NewClient(),
+		journeyStore,
+	)
 	searchHandler := apisearch.NewHandler(db)
 
 	// Wire Redis signal cache to handlers that read live vehicle state.
@@ -2022,14 +2462,17 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 
 	// Wire telemetry handler into settings handler for capture toggle sync
 	settingsHandler.SetTelemetryHandler(telemetryHandler)
-	r.Get("/healthz", HealthHandler(db))
+	r.Get("/healthz", HealthHandler(opt.LivenessChecks...))
 	r.Get("/readyz", ReadyHandler(db, teslaClient))
 
-	// Internal: PreStop flush endpoint for Kubernetes lifecycle hooks
+	// Internal: READ-ONLY drain contract. The mutating drain endpoint
+	// (/internal/flush) is NOT mounted here — it is one-way and
+	// pod-fatal, so a public route would let any caller that reaches the
+	// ingress permanently remove a healthy pod from service. It lives on
+	// the isolated internal listener in internal/app/drain.go, on a port
+	// no Service or Ingress targets.
 	// (Signal store no longer has Postgres flush — Redis + signal_log handle persistence)
-	r.Post("/internal/flush", func(w http.ResponseWriter, req *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "flushed"})
-	})
+	r.Get(ops.DrainStatusPath, DrainStatusHandler(cfg.DrainPort))
 	r.Handle("/metrics", MetricsHandler())
 
 	// Public: Automation webhook receiver (no auth — token IS the auth).
@@ -2050,6 +2493,14 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	r.With(
 		httprate.LimitByIP(60, 1*time.Minute),
 	).Get("/api/v1/share/{token}", shareHandler.GetPublicShare)
+
+	// Public: Battery certificate verification (no auth — the HMAC
+	// signature IS the auth). Lets a buyer verify a seller-issued battery
+	// health attestation without an account.
+	// NOTE: If using ForwardAuth (Authentik/Authelia), exempt /api/v1/public/ from auth.
+	r.With(
+		httprate.LimitByIP(60, 1*time.Minute),
+	).Post("/api/v1/public/battery-certificate/verify", batteryCertHandler.Verify)
 
 	// Public: Web Vitals ingest. Anonymous browsers
 	// POST batches of LCP/INP/CLS/FCP/TTFB samples here. Mounted outside
@@ -2779,9 +3230,24 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			return DefaultAPILogSkip(p)
 		}))
 
+		// App-bound API keys: after APICallLog (so Bearer 401s are captured)
+		// but before ForwardAuth so a valid token injects the subject
+		// header every downstream gate reads. No-op without the header.
+		r.Use(AppTokenAuth(db, cfg.Auth.ForwardAuthHeader))
+
 		// ForwardAuth: protect all /api/v1/* routes via reverse-proxy header.
 		// No-op when ForwardAuthHeader is empty (dev mode / no auth configured).
 		r.Use(ForwardAuthMiddleware(cfg.Auth.ForwardAuthHeader))
+
+		// All authenticated mutations prove browser same-origin intent and are
+		// bounded by a shared per-client backstop. Public browser telemetry is
+		// mounted outside this group so anonymous ingestion remains unaffected;
+		// credential and destructive routes retain their stricter local limits.
+		r.Use(apimw.CSRFProtectionWithOptions(apimw.CSRFOptions{
+			AllowedOrigins:       apimw.ParseAllowedOrigins(cfg.CORSOrigins),
+			AllowLoopbackOrigins: cfg.Auth.ForwardAuthHeader == "",
+		}))
+		r.Use(apimw.NewWriteRateLimiter(apimw.DefaultWriteLimit, time.Minute, cfg.Auth.ForwardAuthHeader).Middleware)
 
 		// Subject recorder. MUST run AFTER
 		// ForwardAuthMiddleware (so the principal header is the
@@ -2882,14 +3348,27 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 
 		// Onboarding: first-run gate status.
 		// Reports whether the install has connected a Tesla account,
-		// has any vehicles, and has received recent telemetry. The
-		// frontend polls this endpoint and routes the user to
-		// <OnboardingPage> until is_complete flips to true.
+		// has any vehicles, and has received recent telemetry, PLUS the
+		// durable setup_required/setup_complete contract: once an
+		// install is durably configured (persisted in the
+		// onboarding_state table — see internal/database/user's
+		// OnboardingStateRepo and migration 000230), a later Fleet
+		// Telemetry outage or an expired Tesla token does NOT flip it
+		// back to setup_required. is_complete is kept as a
+		// backward-compatible alias of setup_complete. The frontend
+		// polls this endpoint and routes the user to <OnboardingPage>
+		// until is_complete flips to true.
 		r.Get("/onboarding/status", onboardingHandler.Status)
 		r.Route("/vehicles", func(r chi.Router) {
 			r.Get("/", vehicleHandler.List)
+			// Batch current state for the whole fleet in ONE request.
+			// Registered as a STATIC segment inside this group so chi's trie
+			// resolves it ahead of the /{vehicleID} parameter node below
+			// (same precedence the existing static /sync route relies on).
+			r.Get("/states", fleetStateHandler.List)
 			r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/sync", vehicleHandler.SyncFromTesla)
 			r.Route("/{vehicleID}", func(r chi.Router) {
+				r.Get("/silence", vehicleHandler.Silence)
 				r.Get("/", vehicleHandler.Get)
 				// destructive: requires sudo.
 				r.With(RequireSudo(sudoStore, sudoCfg)).Delete("/", vehicleHandler.Delete)
@@ -2898,13 +3377,65 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/wake", vehicleHandler.Wake)
 				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/command", commandHandler.SendCommand)
 				r.Get("/commands/latest", commandHandler.LatestCommands)
+				// Optional from/to: RFC3339 [from,to) instants or legacy inclusive calendar dates.
 				r.Get("/commands/history", commandHandler.CommandHistory)
 				r.Get("/energy", energyHandler.Stats)
 				r.Get("/energy/flow", energyFlowHandler.Get)
 				r.Get("/battery", batteryHandler.Report)
 				r.Get("/battery/cells", batteryCellsHandler.GetByVehicle)
 				r.Get("/battery/projected-range", rangeProjectionHandler.GetByVehicle)
+
+				// Battery Passport — a verifiable, tamper-evident SoH
+				// provenance certificate. Both routes are read-only: the
+				// GET builds the certificate (and best-effort appends an
+				// audit-ledger snapshot), and /verify recomputes the
+				// provenance hash so a buyer can detect tampering. No rate
+				// limit — the SPA reads them on page load and the ledger
+				// write is off the read's critical path.
+				r.Get("/battery-passport", batteryPassportHandler.Get)
+				r.Get("/battery-passport/verify", batteryPassportHandler.Verify)
 				r.Get("/weekly-digest", weeklyDigestHandler.Get)
+
+				// Vehicle Time Machine — reconstruct the complete signal
+				// state at any past instant from the signal_log cold path.
+				// Both routes are read-only and rate-limit-free: the SPA
+				// polls them as the user drags the timeline scrubber, and
+				// the point-in-time query is index-served + field-capped.
+				r.Get("/time-machine", timeMachineHandler.State)
+				r.Get("/time-machine/range", timeMachineHandler.Range)
+
+				// Carbon Intelligence — grid-aware CO2 accounting for
+				// charging. /summary attributes CO2 to each session by its
+				// charging hour and scores the timing vs a gas-car baseline;
+				// /recommendation surfaces the greenest charging window. Both
+				// are read-only and rate-limit-free (the SPA reads them on page
+				// load; the diurnal grid model is a tiny 24-row table). The
+				// vehicle-independent curve is served at the top-level
+				// GET /api/v1/carbon/intensity route below.
+				r.Get("/carbon/summary", carbonHandler.Summary)
+				r.Get("/carbon/recommendation", carbonHandler.Recommendation)
+
+				// Remaining Useful Life — predictive component prognostics.
+				// /rul returns the whole health board (per-component remaining
+				// days/km, projected replace-by date, confidence, status) plus
+				// the nearest upcoming service; /rul/{component} adds the
+				// configured reference figures and a forecast series for the
+				// end-of-life chart. Both are read-only and rate-limit-free (the
+				// SPA reads them on page load; the prognosis is computed from
+				// cached daily roll-ups + a tiny config table).
+				r.Get("/rul", rulHandler.RUL)
+				r.Get("/rul/{component}", rulHandler.Component)
+
+				// Ghost Racing / EV Segments — Strava-style route segments.
+				// /segments detects the vehicle's repeated start→end routes
+				// from its drive history, best-effort persists each (so it
+				// earns a stable id), and returns a personal-best-by-time /
+				// -by-efficiency summary per segment. Read-only and
+				// rate-limit-free: the SPA reads it on page load and the
+				// clustering is computed from the bounded drives table. The
+				// segment-scoped leaderboard + ghost race live at the
+				// top-level /api/v1/segments/{segmentID}/* routes below.
+				r.Get("/segments", segmentsHandler.List)
 
 				// Vehicle access: drivers & share invitations
 				r.Route("/drivers", func(r chi.Router) {
@@ -2922,26 +3453,20 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 				// Vehicle info: mobile access, options, specs
 				r.Get("/mobile-enabled", vehicleInfoHandler.MobileEnabled)
 				r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/mobile-enabled/refresh", vehicleInfoHandler.RefreshMobileEnabled)
-				r.Get("/options", vehicleInfoHandler.VehicleOptions)
-				r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/options/refresh", vehicleInfoHandler.RefreshVehicleOptions)
-				r.Get("/specs", vehicleInfoHandler.VehicleSpecs)
-				r.With(httprate.LimitByIP(2, 1*time.Minute)).Post("/specs/refresh", vehicleInfoHandler.RefreshVehicleSpecs)
-
-				// Vehicle lifecycle: subscriptions & upgrades
-				r.Get("/subscriptions", vehicleInfoHandler.SubscriptionEligibility)
-				r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/subscriptions/refresh", vehicleInfoHandler.RefreshSubscriptionEligibility)
-				r.Get("/upgrades", vehicleInfoHandler.UpgradeEligibility)
-				r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/upgrades/refresh", vehicleInfoHandler.RefreshUpgradeEligibility)
+				mountVehicleScopedManagementRoutes(r, vehicleInfoHandler)
 
 				// /guard endpoints restored.
 				// Status + Events are read-only and rate-limit-free
 				// (the SPA polls these from the dashboard). Acknowledge
 				// is a soft mark-read with per-IP rate-limit at 60/min
 				// matching every other vehicle-scoped POST. Panic is
-				// destructive (wakes the car, sounds horn, costs energy)
-				// and is sudo-gated + tightly rate-limited at 5/min.
+				// destructive (wakes the car, sounds horn, costs energy).
+				// Config writes may lock + enable Sentry. Both writes
+				// are sudo-gated + tightly rate-limited at 5/min.
 				r.Route("/guard", func(r chi.Router) {
 					r.Get("/", guardHandler.Status)
+					r.Get("/config", guardHandler.Config)
+					r.With(httprate.LimitByIP(5, 1*time.Minute), RequireSudo(sudoStore, sudoCfg)).Post("/", guardHandler.SetConfig)
 					r.Get("/events", guardHandler.Events)
 					r.With(httprate.LimitByIP(60, 1*time.Minute)).Post("/events/{eventID}/acknowledge", guardHandler.Acknowledge)
 					r.With(httprate.LimitByIP(5, 1*time.Minute), RequireSudo(sudoStore, sudoCfg)).Post("/panic", guardHandler.Panic)
@@ -2988,6 +3513,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Delete("/bulk", driveHandler.BulkDelete)
 			r.Route("/{driveID}", func(r chi.Router) {
 				r.Get("/", driveHandler.Get)
+				r.Get("/road-anomalies", roadAnomalyHandler.Get)
 				r.Get("/positions", driveHandler.Positions)
 				r.Get("/telemetry", driveHandler.TelemetryReadings)
 				// Share link management
@@ -3014,21 +3540,51 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		r.Route("/maintenance", func(r chi.Router) {
 			r.Get("/", maintenanceHandler.List)
 			r.Get("/records", maintenanceHandler.Records)
+			r.Get("/forecast", maintenanceHandler.Forecast)
 		})
 		r.Route("/charging", func(r chi.Router) {
 			r.Get("/", chargingHandler.ListByVehicle)
+			r.Get("/bill-variance", chargingHandler.BillVariance)
 			// Bulk delete
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Delete("/bulk", chargingHandler.BulkDelete)
 			r.Route("/{sessionID}", func(r chi.Router) {
 				r.Get("/", chargingHandler.Get)
 				r.Get("/telemetry", chargingHandler.TelemetryReadings)
+				// Session share link management (mirrors /drives/{driveID})
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/share", shareHandler.CreateSessionShare)
+				r.Get("/shares", shareHandler.ListSessionShares)
 			})
+		})
+		r.Route("/physics", func(r chi.Router) {
+			r.Get("/cockpit", physicsHandler.Cockpit)
+			r.Get("/heartbeat", physicsHandler.Heartbeat)
+			r.Get("/park-truth", physicsHandler.ParkTruth)
+			r.Get("/vampire", physicsHandler.Vampire)
+			r.Get("/outage", physicsHandler.Outage)
+			r.Get("/exclusive", physicsHandler.Exclusive)
+			r.Get("/certificate", physicsHandler.Certificate)
+			r.Get("/charging/{sessionID}", physicsHandler.ChargePhysics)
+			r.Get("/drives/{driveID}/theater", physicsHandler.Theater)
+			r.Get("/drives/{driveID}/silent", physicsHandler.Silent)
+			r.Get("/ledger", physicsLedgerHandler.Ledger)
+			r.Get("/charging/{sessionID}/ledger", physicsLedgerHandler.ChargeLedger)
+			r.Get("/drives/{driveID}/ledger", physicsLedgerHandler.DriveLedger)
+			r.Get("/park/ledger", physicsLedgerHandler.ParkLedger)
+		})
+		r.Route("/science", func(r chi.Router) {
+			r.Get("/electrochem", scienceHandler.Electrochem)
+			r.Get("/thermal", scienceHandler.Thermal)
+			r.Get("/weather", scienceHandler.Weather)
+			r.Get("/tires", scienceHandler.Tires)
+			r.Get("/notebook", scienceHandler.Notebook)
+			r.Get("/charging/{sessionID}/ir", scienceHandler.ChargeIR)
 		})
 
 		// Tesla Charging History (Supercharger/DC billing records)
 		r.Route("/tesla/charging", func(r chi.Router) {
 			r.Route("/history", func(r chi.Router) {
 				r.Get("/", teslaChargingHistoryHandler.List)
+				r.Get("/sites", teslaChargingHistoryHandler.Sites)
 				r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/refresh", teslaChargingHistoryHandler.Refresh)
 			})
 			r.Get("/invoice/{contentID}", teslaChargingHistoryHandler.Invoice)
@@ -3059,6 +3615,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			// Live status (power flow snapshots)
 			r.Get("/live-status", teslaEnergyLiveStatusHandler.LiveStatus)
 			r.Get("/live-status/history", teslaEnergyLiveStatusHandler.LiveStatusHistory)
+			r.Get("/charge-advice", teslaEnergyLiveStatusHandler.ChargeAdvice)
 			r.With(httprate.LimitByIP(10, 1*time.Minute)).Post("/live-status/refresh", teslaEnergyLiveStatusHandler.RefreshLiveStatus)
 
 			// Time-of-Use settings (rate plan / tariff)
@@ -3093,21 +3650,49 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/profile/refresh", teslaUserProfileHandler.RefreshProfile)
 		})
 
-		// Tesla Warranty Details (account-level)
-		r.Get("/tesla/warranty", vehicleInfoHandler.WarrantyDetails)
-		r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/tesla/warranty/refresh", vehicleInfoHandler.RefreshWarrantyDetails)
+		// Tesla Vehicle Management account-level endpoints.
+		mountAccountVehicleManagementRoutes(r, vehicleInfoHandler)
 
 		// Geofences
 		r.Route("/geofences", func(r chi.Router) {
 			r.Get("/", geofenceHandler.List)
 			r.Post("/", geofenceHandler.Create)
-			// Bulk operations — kept ahead of the
+			// Bulk operations, the "Needs Setup" queue, and the bulk
+			// current-rates lookup are all kept ahead of the
 			// {geofenceID} subrouter so chi matches the static path first.
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/bulk", geofenceHandler.BulkUpdate)
+			r.Get("/needs-review", geofenceHandler.NeedsReview)
+			r.With(httprate.LimitByIP(10, 1*time.Minute)).Get("/visited-candidates", geofenceHandler.VisitedCandidates)
+			r.With(httprate.LimitByIP(60, 1*time.Minute)).Get("/resolve", geofenceHandler.ResolveName)
+			r.Get("/rates/current", geofenceHandler.CurrentRates)
 			r.Route("/{geofenceID}", func(r chi.Router) {
 				r.Get("/", geofenceHandler.Get)
 				r.Put("/", geofenceHandler.Update)
 				r.Delete("/", geofenceHandler.Delete)
+
+				// Charging-place discovery review + archive lifecycle
+				// (migration 000228_geofence_charging_place_pricing).
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/archive", geofenceHandler.Archive)
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/unarchive", geofenceHandler.Unarchive)
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/reviewed", geofenceHandler.MarkReviewed)
+
+				// Time-versioned electricity rates.
+				r.Get("/rates", geofenceHandler.ListRates)
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/rates", geofenceHandler.CreateRate)
+				r.Route("/rates/{rateID}", func(r chi.Router) {
+					r.With(httprate.LimitByIP(20, 1*time.Minute)).Delete("/", geofenceHandler.DeleteRate)
+					// Preview is read-only (no DB writes) but still
+					// rate-limited: it runs the same candidate-session
+					// scan ApplyRate does and must not become a free DoS
+					// vector against charging_sessions.
+					r.With(httprate.LimitByIP(30, 1*time.Minute)).Get("/preview", geofenceHandler.PreviewApplyRate)
+					r.With(httprate.LimitByIP(10, 1*time.Minute)).Post("/apply", geofenceHandler.ApplyRate)
+				})
+
+				// Read-only charging-activity views for this place.
+				r.Get("/charging-summary", geofenceHandler.ChargingSummary)
+				r.Get("/charging-activity", geofenceHandler.ChargingActivity)
+				r.Get("/first-charging-session", geofenceHandler.FirstChargingSession)
 			})
 		})
 
@@ -3225,6 +3810,11 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Post("/{alertID}/read", alertHandler.MarkRead)
 			r.Get("/metrics", alertHandler.ListMetrics)
 			r.Get("/rules", alertHandler.ListRules)
+			// Alert Packs install ordinary rules without replacing existing rules.
+			r.Get("/packs", alertHandler.ListPacks)
+			r.Get("/pack-installations", alertHandler.ListPackInstallations)
+			r.With(httprate.LimitByIP(10, time.Minute)).Post("/packs/{packID}/install", alertHandler.InstallPack)
+			r.With(httprate.LimitByIP(10, time.Minute)).Post("/pack-installations/{installationID}/remove", alertHandler.RemovePack)
 			r.Post("/rules", alertHandler.CreateRule)
 			r.Put("/rules/{ruleID}", alertHandler.UpdateRule)
 			r.Delete("/rules/{ruleID}", alertHandler.DeleteRule)
@@ -3232,6 +3822,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			// Bulk enable/disable
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/rules/bulk/enable", alertHandler.BulkEnableRules)
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/rules/bulk/disable", alertHandler.BulkDisableRules)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/rules/bulk/delete", alertHandler.BulkDeleteRules)
 			r.Post("/test", alertHandler.TestRule)
 			// alert message template helpers.
 			// These are static read paths registered BEFORE the
@@ -3263,7 +3854,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 
 			// SSE stream for real-time automation events (static route before {id} param)
 			// Protected by ForwardAuthMiddleware on the parent /api/v1 group
-			r.Get("/events", sse.SSEHandler(automationEventHub))
+			r.Get("/events", sse.SSEHandler(automationEventHub, sse.WithDrainSignal(ShutdownGate.Drained())))
 
 			// Import/Export (static routes before {id} param)
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/export", automationHandler.ExportBatch)
@@ -3279,6 +3870,12 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Route("/presets", func(r chi.Router) {
 				r.Get("/", automationHandler.ListPresets)
 				r.Get("/{presetId}", automationHandler.GetPreset)
+			})
+
+			// Geofence routine templates (static routes before {id} param)
+			r.Route("/routine-templates", func(r chi.Router) {
+				r.Get("/", automationHandler.ListRoutineTemplates)
+				r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/{id}/install", automationHandler.InstallRoutine)
 			})
 
 			r.Route("/{id}", func(r chi.Router) {
@@ -3297,13 +3894,40 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		// Analytics
 		r.Get("/analytics/fleet", analyticsHandler.Fleet)
 		r.Get("/analytics/tco", tcoHandler.GetTCO)
+		r.Get("/analytics/tco/ledger", tcoLedgerHandler.List)
+		r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/analytics/tco/ledger", tcoLedgerHandler.Create)
+		r.With(httprate.LimitByIP(20, 1*time.Minute)).Delete("/analytics/tco/ledger/{id}", tcoLedgerHandler.Delete)
+
+		// Carbon Intelligence — the vehicle-independent diurnal grid
+		// carbon-intensity model (seeded, admin-editable). Mounted as a
+		// top-level /api/v1 route because the curve is shared by every
+		// vehicle; the per-vehicle carbon summary/recommendation live under
+		// /vehicles/{vehicleID}/carbon/* above.
+		r.Get("/carbon/intensity", carbonHandler.Intensity)
+
+		// Ghost Racing / EV Segments — segment-scoped reads addressed by the
+		// stable route_segments id (the per-vehicle list at
+		// /vehicles/{vehicleID}/segments above persists and hands out the id).
+		// /leaderboard ranks every attempt on the segment by time AND by energy
+		// efficiency; /ghost aligns two attempts (a=&b=) onto a shared
+		// distance-fraction axis for a head-to-head ghost playback. Both are
+		// read-only and rate-limit-free.
+		r.Get("/segments/{segmentID}/leaderboard", segmentsHandler.Leaderboard)
+		r.Get("/segments/{segmentID}/ghost", segmentsHandler.Ghost)
 		r.Get("/analytics/sleep", sleepHandler.GetSleepAnalytics)
 		r.Get("/analytics/regen", regenHandler.Stats)
 		r.Get("/analytics/battery-degradation", batteryDegradationHandler.Predict)
 		r.Get("/analytics/battery-health", batteryDegradationHandler.Health)
+		r.With(httprate.LimitByIP(20, 1*time.Minute)).Get("/analytics/battery-health/certificate", batteryCertHandler.Issue)
 		r.Get("/analytics/charging-heatmap", chargingHeatmapHandler.Get)
 		r.Get("/analytics/speed-profile", speedProfileHandler.Get)
 		r.Get("/analytics/temperature-impact", tempImpactHandler.Get)
+		r.Get("/analytics/temperature-impact/shift", tempImpactHandler.Shift)
+		// Supervised self-driving distance analytics. Server-side
+		// aggregation keeps the raw counter change feed off the wire; the
+		// response is canonical SI meters plus explicit data-quality
+		// metadata (baselines, resets, coverage).
+		r.Get("/analytics/fsd", fsdInsightsHandler.Insights)
 		r.Get("/analytics/route-efficiency", routeEfficiencyHandler.List)
 		r.Get("/analytics/route-efficiency/detail", routeEfficiencyHandler.Detail)
 		r.Get("/analytics/battery-cells", batteryCellsHandler.Get)
@@ -3317,17 +3941,120 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		r.Get("/analytics/lifetime", lifetimeHandler.GetLifetimeStats)
 		r.Get("/analytics/year-review", yearReviewHandler.GetYearReview)
 
+		// Privacy-preserving cohort benchmarks require a stable authenticated
+		// subject so consent and epsilon accounting cannot be reset in open mode.
+		r.Route("/benchmarks", func(r chi.Router) {
+			r.Use(tsauth.RequireSubjectMiddleware(cfg.Auth.ForwardAuthHeader))
+			r.Get("/privacy", benchmarkHandler.Status)
+			r.With(httprate.LimitByIP(10, time.Minute)).
+				Put("/privacy/consent", benchmarkHandler.Consent)
+			r.With(httprate.LimitByIP(10, time.Minute)).
+				Delete("/privacy/consent", benchmarkHandler.Revoke)
+			r.Get("/releases", benchmarkHandler.ListReleases)
+			r.With(httprate.LimitByIP(10, time.Minute)).
+				Post("/releases", benchmarkHandler.CreateRelease)
+		})
+
+		// Unified decision inbox. Forward-auth users receive isolated state;
+		// open-mode installs use one local subject because no identity exists.
+		advancedIntelligenceHandler.MountRoutes(r)
+		ownershipIntelHandler.MountRoutes(r)
+		r.Get("/action-center", actionCenterHandler.List)
+		r.Get("/action-center/{recommendationID}/history", actionCenterHandler.History)
+		r.With(httprate.LimitByIP(30, time.Minute)).
+			Post("/action-center/{recommendationID}/actions", actionCenterHandler.ApplyAction)
+
+		// Fleet operations owns its write throttles. Service-intelligence
+		// vehicle reads use the local normalized NHTSA catalog; bulk catalog
+		// imports require sudo and carry their own strict write throttle.
+		apifleetops.MountRoutes(r, fleetOpsHandler)
+		apiserviceintelligence.Mount(r, serviceIntelligenceHandler)
+		r.Get(
+			"/admin/service-intelligence/communications/status",
+			communicationsAdminHandler.Status,
+		)
+		r.With(
+			httprate.LimitByIP(10, time.Hour),
+			RequireSudo(sudoStore, sudoCfg),
+		).Post(
+			"/admin/service-intelligence/communications/import",
+			communicationsAdminHandler.Import,
+		)
+
 		// Charge Planner (smart scheduling)
 		r.Route("/charge-planner", func(r chi.Router) {
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/optimize", chargePlannerHandler.Optimize)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/queue", chargePlannerHandler.Queue)
 			r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/apply", chargePlannerHandler.Apply)
 			r.Get("/history", chargePlannerHandler.ListPlans)
 			r.Get("/rate-plans", chargePlannerHandler.ListRatePlans)
 		})
 
+		// Charge Autopilot (always-on profile + next-run preview + savings ledger)
+		r.Route("/charge-autopilot", func(r chi.Router) {
+			r.Get("/profile", chargeAutopilotHandler.GetProfile)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Put("/profile", chargeAutopilotHandler.UpsertProfile)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/preview", chargeAutopilotHandler.Preview)
+			r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/run", chargeAutopilotRunHandler.Run)
+			r.Get("/savings", chargeAutopilotHandler.Savings)
+			r.Get("/decision", nextChargeHandler.Get)
+		})
+
+		// OCPP (non-Tesla charge points + sessions recorded by cmd/ocpp-server)
+		r.Route("/ocpp", func(r chi.Router) {
+			r.Get("/charge-points", ocppHandler.ListChargePoints)
+			r.Get("/sessions", ocppHandler.ListSessions)
+		})
+
+		// Storm Guardian (severe-weather auto-prep; evaluator runs hourly in app)
+		r.Route("/stormguard", func(r chi.Router) {
+			r.Get("/status", stormguardHandler.Status)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Put("/config", stormguardHandler.UpsertConfig)
+			r.Get("/events", stormguardHandler.Events)
+		})
+
+		// Cabin Comfort (calendar-aware preconditioning; evaluator runs every 5m in app)
+		r.Route("/comfort", func(r chi.Router) {
+			r.Get("/next", comfortHandler.Next)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Put("/config", comfortHandler.UpsertConfig)
+			r.With(httprate.LimitByIP(5, 1*time.Minute)).Post("/now", comfortHandler.PreconditionNow)
+			r.Get("/runs", comfortHandler.Runs)
+		})
+
+		// Wait Oracle (Supercharger wait forecast from fleet history; read-only)
+		r.Route("/waitoracle", func(r chi.Router) {
+			r.Get("/sites", waitoracleHandler.Sites)
+			r.Get("/forecast", waitoracleHandler.Forecast)
+		})
+
+		// Journey Autopilot (trip sessions + versioned plans)
+		r.Route("/journey", func(r chi.Router) {
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/sessions", journeyHandler.Create)
+			r.Get("/sessions", journeyHandler.List)
+			r.Get("/sessions/{id}", journeyHandler.Get)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/start", journeyHandler.Start)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/pause", journeyHandler.Pause)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/resume", journeyHandler.Resume)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/complete", journeyHandler.Complete)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/abort", journeyHandler.Abort)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/sessions/{id}/plans", journeyHandler.SavePlan)
+			r.With(httprate.LimitByIP(10, 1*time.Minute)).Post("/sessions/{id}/score-stops", journeyHandler.ScoreStops)
+			r.Get("/sessions/{id}/departure", journeyDeparture.Advise)
+			r.Get("/sessions/{id}/checklist", journeyChecklist.Latest)
+			r.With(httprate.LimitByIP(10, 1*time.Minute)).Post("/sessions/{id}/checklist/runs", journeyChecklist.Refresh)
+			r.Get("/sessions/{id}/live", journeyLive.View)
+			r.With(httprate.LimitByIP(30, 1*time.Minute)).Post("/sessions/{id}/checkpoints", journeyLive.Append)
+			r.Get("/sessions/{id}/replan", journeyReplan.Assess)
+			r.With(httprate.LimitByIP(10, 1*time.Minute)).Post("/sessions/{id}/replan", journeyReplan.Rescore)
+			r.Get("/sessions/{id}/arrival", journeyArrival.Prep)
+			r.Get("/sessions/{id}/report", journeyReport.Card)
+			r.Get("/sessions/{id}/nudge", journeyNudge.Monitor)
+		})
+
 		// Trip Planner (route planning with charging stop estimation)
 		r.Route("/trip-planner", func(r chi.Router) {
 			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/plan", tripPlannerHandler.Plan)
+			r.With(httprate.LimitByIP(20, 1*time.Minute)).Post("/confidence", tripPlannerHandler.Confidence)
 		})
 
 		// Geocoding (forward address search + reverse coordinate lookup)
@@ -3344,6 +4071,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Post("/", notificationHandler.CreateChannel)
 			r.Get("/logs", notificationHandler.GetLogs)
 			r.Get("/stats", notificationHandler.GetStats)
+			r.Get("/report", notificationHandler.GetReport)
 			r.Get("/unread-count", notificationHandler.UnreadCount)
 			r.Post("/mark-read", notificationHandler.MarkRead)
 			r.Post("/mark-unread", notificationHandler.MarkUnread)
@@ -3351,6 +4079,15 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Post("/unarchive", notificationHandler.Unarchive)
 			r.Delete("/logs", notificationHandler.DeleteBulk)
 			r.Get("/analytics", notifScheduleHandler.GetAnalytics)
+			// Stable component-health notification event-type catalog
+			// (event_type, component, transition, default_enabled,
+			// description) — lets the Channels UI render toggles for
+			// system.<component>.<outage|recovery> event types without
+			// hardcoding or guessing the strings. Static/DB-free; mounted
+			// before /{channelID} so chi does not treat "event-types" as
+			// a channel id (same reasoning as /quiet-hours and
+			// /webhooks/preview-signature below).
+			r.Get("/event-types", apinotif.EventTypesHandler)
 			r.Route("/schedules", func(r chi.Router) {
 				r.Get("/", notifScheduleHandler.ListSchedules)
 				r.Post("/", notifScheduleHandler.CreateSchedule)
@@ -3469,6 +4206,14 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		// Software Updates
 		r.Get("/software-updates", softwareUpdateHandler.List)
 
+		// Unified operations-intelligence activity timeline — read-only,
+		// composed at query time from drives, charging_sessions,
+		// notification_logs, software_updates, and chart_annotations. See
+		// internal/database/activity for the UNION ALL composition and
+		// internal/models/activity for why maintenance/service events are
+		// intentionally excluded.
+		r.Get("/activity", activityHandler.List)
+
 		// /vampire-drain + /vampire-drain/stats are derived
 		// live from fsm_transitions because vampire_drain_events no longer exists.
 		// Parked windows come from
@@ -3482,9 +4227,10 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Use(httprate.LimitByIP(60, 1*time.Minute))
 			r.Get("/", vampireDrainHandler.Events)
 			r.Get("/stats", vampireDrainHandler.Stats)
+			r.Get("/watch", vampireDrainHandler.Watch)
 		})
 
-		// Visited Locations
+		// Visited locations: optional RFC3339 [from,to) bounds filter drives before aggregation.
 		r.Get("/locations", visitedLocationHandler.List)
 
 		// /mileage/{monthly,stats} are derived live from the SI-canonical drives
@@ -3528,6 +4274,13 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.Get("/timeline", vehicleStatesHandler.Timeline)
 			r.Get("/summary", vehicleStatesHandler.Summary)
 		})
+
+		// /day-log reassembles one vehicle's local-calendar-day event
+		// timeline from session rows, the vehicle FSM log,
+		// security_events, software_updates, and signal_log edges. Same
+		// admin-style rate limit as /vehicle-states.
+		dayLogHandler := apidaylog.NewHandler(daylogdb.NewDayLogRepo(db.Pool))
+		r.With(httprate.LimitByIP(60, 1*time.Minute)).Get("/day-log", dayLogHandler.Get)
 
 		// FSM shadow mode stats + transition log
 		r.Route("/fsm", func(r chi.Router) {
@@ -3632,7 +4385,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		})
 
 		// Real-time SSE stream — protected by ForwardAuthMiddleware on the parent /api/v1 group
-		r.Get("/events", sse.SSEHandler(eventHub))
+		r.Get("/events", sse.SSEHandler(eventHub, sse.WithDrainSignal(ShutdownGate.Drained())))
 		// Backward-compat stub: frontend still calls fetchSSEToken until it is removed
 		r.Get("/sse-token", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"token": ""})
@@ -3664,7 +4417,8 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			r.With(httprate.LimitByIP(60, 1*time.Minute)).
 				Get("/auth-mode", systemAuthModeHandler.ServeHTTP)
 
-			r.Get("/api-usage", APIUsageHandler(db))
+			r.Get("/api-usage", apiteslausage.NewTeslaUsageHandler(db).Get)
+			r.Get("/api-usage/history", apiteslausage.NewTeslaUsageHandler(db).History)
 			r.Get("/compression-stats", CompressionStatsHandler(db))
 			r.Get("/backup", backupHandler.ExportData)
 			r.Get("/backup/stats", backupHandler.BackupStats)
@@ -3896,6 +4650,8 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		r.Get("/users/me/activity", auditHandler.UserActivity)
 
 		// API Call Logs
+		// GET /api-logs and /api-logs/stats accept start/end_exclusive RFC3339
+		// bounds; unbounded stats and legacy inclusive list end remain supported.
 		r.Route("/api-logs", func(r chi.Router) {
 			r.Get("/", apiCallLogHandler.List)
 			r.Get("/stats", apiCallLogHandler.Stats)
@@ -4171,70 +4927,11 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 
 		// Signal routes
 		r.Route("/signals/{vehicleID}", func(r chi.Router) {
-			// Signal History (Postgres primary, MongoDB optional fallback)
-			if telemetryHandler != nil {
-				var mongoRepo *signaldb.SignalLogRepo
-				if telemetryHandler.SignalLogRepo() != nil {
-					mongoRepo = telemetryHandler.SignalLogRepo()
-				}
-				signalHandler := apisignal.NewHandler(mongoRepo)
-				if db != nil {
-					signalHandler.WithDB(db)
-				}
-				if telemetryHandler.SignalHistoryWriter() != nil {
-					signalHandler.WithSignalHistory(telemetryHandler.SignalHistoryWriter())
-				}
-				if opt.CacheStore != nil {
-					if rdb := opt.CacheStore.Underlying(); rdb != nil {
-						signalHandler.WithRedisCache(signal.NewRedisSignalCache(rdb))
-					}
-				}
-				if store := telemetryHandler.GetLiveSignalStore(); store != nil {
-					signalHandler.WithLiveSignalStore(store)
-				}
-				r.Get("/live", signalHandler.LiveState)
-				r.Get("/snapshot", signalHandler.Snapshot)
-				r.Get("/diff", signalHandler.Diff)
-				r.Get("/available", signalHandler.AvailableSignals)
-				r.Get("/stats", signalHandler.Stats)
-				r.Get("/{signalName}/history", signalHandler.History)
-			} else {
-				// No telemetry handler at all — register with DB-only fallbacks
-				signalHandler := apisignal.NewHandler(nil)
-				if db != nil {
-					signalHandler.WithDB(db)
-				}
-				if opt.CacheStore != nil {
-					if rdb := opt.CacheStore.Underlying(); rdb != nil {
-						signalHandler.WithRedisCache(signal.NewRedisSignalCache(rdb))
-					}
-				}
-				r.Get("/live", signalHandler.LiveState)
-				r.Get("/snapshot", signalHandler.Snapshot)
-				r.Get("/diff", signalHandler.Diff)
-				r.Get("/available", signalHandler.AvailableSignals)
-				r.Get("/stats", signalHandler.Stats)
-				r.Get("/{signalName}/history", signalHandler.History)
-			}
+			mountSignalInspectRoutes(r, db, telemetryHandler, opt, configuredLiveSignalStore)
 		})
 
 		// Data Repair
-		r.Route("/data-repair", func(r chi.Router) {
-			r.Use(httprate.LimitByIP(20, 1*time.Minute))
-			// GET stays read-only and unguarded; every mutating route
-			// below threads through RequireSudo.
-			r.Get("/stale-sessions", dataRepairHandler.GetStaleSessions)
-			r.Route("/charging/{id}", func(r chi.Router) {
-				r.With(RequireSudo(sudoStore, sudoCfg)).Put("/", dataRepairHandler.UpdateCharging)
-				r.With(RequireSudo(sudoStore, sudoCfg)).Post("/close", dataRepairHandler.CloseCharging)
-				r.With(RequireSudo(sudoStore, sudoCfg)).Delete("/", dataRepairHandler.DeleteCharging)
-			})
-			r.Route("/drive/{id}", func(r chi.Router) {
-				r.With(RequireSudo(sudoStore, sudoCfg)).Put("/", dataRepairHandler.UpdateDrive)
-				r.With(RequireSudo(sudoStore, sudoCfg)).Post("/close", dataRepairHandler.CloseDrive)
-				r.With(RequireSudo(sudoStore, sudoCfg)).Delete("/", dataRepairHandler.DeleteDrive)
-			})
-		})
+		mountDataRepairRoutes(r, dataRepairHandler, RequireSudo(sudoStore, sudoCfg))
 
 		// Backup & Restore
 		r.Route("/backup", func(r chi.Router) {
@@ -4356,6 +5053,8 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			YIR:                                  aiYIRHandler,
 			Anomaly:                              aiAnomalyHandler,
 			Alert:                                aiAlertHandler,
+			AlertMessageTemplate:                 aiAlertMessageTemplateHandler,
+			AlertPacks:                           aiAlertPackHandler,
 			Automation:                           aiAutomationHandler,
 			Search:                               aiSearchHandler,
 			DriveCoach:                           aiDriveCoachHandler,
@@ -4403,6 +5102,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 			NLSqlPlayground:                      aiNLSqlPlaygroundHandler,
 			NLGrafanaPanel:                       aiNLGrafanaPanelHandler,
 			NLDashboardComposer:                  aiNLDashboardComposerHandler,
+			WidgetDashboardComposer:              http.HandlerFunc(aiNLDashboardComposerHandler.ServeWidgetDraftHTTP),
 			TripPostcardShareCardImageGeneration: aiTripPostcardShareCardImageGenerationHandler,
 			VehiclePaintPreview:                  aiVehiclePaintPreviewHandler,
 		})
@@ -4441,6 +5141,10 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	// Tesla public key (.well-known path required by Tesla Fleet API)
 	r.Get("/.well-known/appspecific/com.tesla.3p.public-key.pem", devToolsHandler.ServePublicKey)
 
+	// Android Digital Asset Links (required by Trusted Web Activity builds in
+	// apps/twa). Serves ANDROID_ASSETLINKS_JSON; 404s when unconfigured.
+	r.Get("/.well-known/assetlinks.json", ServeAssetLinks(cfg.AndroidAssetLinksJSON))
+
 	// Serve frontend static files (SPA)
 	// Static assets found on disk are served directly; all other GET
 	// requests fall back to index.html for client-side routing.
@@ -4449,6 +5153,7 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 	if _, err := os.Stat(staticDir); err != nil {
 		staticDir = "./web/dist"
 	}
+
 	fs := http.FileServer(http.Dir(staticDir))
 	r.NotFound(spaFallback(staticDir, fs))
 
@@ -4468,7 +5173,37 @@ func NewRouter(db *database.DB, teslaClient *tesla.Client, mqttClient *mqtt.Clie
 		})
 	}
 
-	return r
+	return apimw.WithMatchedRoute(r)
+}
+
+// ServeAssetLinks serves the deployment-specific Android Digital Asset Links
+// statement list; an unset value leaves the association endpoint disabled.
+func ServeAssetLinks(configuredJSON string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		raw := bytes.TrimSpace([]byte(configuredJSON))
+		if len(raw) == 0 {
+			http.Error(w, "not configured", http.StatusNotFound)
+			return
+		}
+		var statements []json.RawMessage
+		if err := json.Unmarshal(raw, &statements); err != nil || statements == nil {
+			http.Error(w, "asset links misconfigured", http.StatusInternalServerError)
+			return
+		}
+		compact, err := json.Marshal(statements)
+		if err != nil {
+			http.Error(w, "asset links misconfigured", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(compact)
+	}
 }
 
 // spaFallback returns an http.Handler that serves static files from dir
@@ -4490,10 +5225,13 @@ func spaFallback(dir string, fs http.Handler) http.HandlerFunc {
 		}
 
 		// If the file exists on disk, serve it directly
-		path := filepath.Join(dir, filepath.Clean(r.URL.Path))
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			fs.ServeHTTP(w, r)
-			return
+		if file, err := http.Dir(dir).Open(r.URL.Path); err == nil {
+			info, statErr := file.Stat()
+			_ = file.Close()
+			if statErr == nil && !info.IsDir() {
+				fs.ServeHTTP(w, r)
+				return
+			}
 		}
 
 		// SPA fallback ╬ô├ç├╢ serve index.html for client-side routing

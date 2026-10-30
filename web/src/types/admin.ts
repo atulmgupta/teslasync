@@ -3,6 +3,8 @@ export interface APIKey {
   name: string;
   keyPrefix: string;
   permissions: 'read' | 'read-write' | 'admin';
+  /** Owner identity for app-bound keys; absent for device-scoped keys. */
+  subject?: string;
   createdAt: string;
   lastUsedAt: string | null;
   expiresAt: string | null;
@@ -100,6 +102,26 @@ export interface SystemHealth {
   maintenance_until?: string;
   maintenance_updated_at?: string;
   source?: 'env' | 'db' | 'default';
+}
+
+export interface RuntimeStatusComponent {
+  name: string;
+  status: ComponentStatus;
+  consecutive_failures: number;
+  last_check_at?: string;
+  error?: string;
+}
+
+export interface RuntimeStatusSnapshot {
+  status: 'operational' | 'degraded' | 'down' | 'maintenance';
+  generated_at: string;
+  components: RuntimeStatusComponent[];
+  counts: {
+    components_total: number;
+    components_healthy: number;
+    components_degraded: number;
+    components_unhealthy: number;
+  };
 }
 
 /**

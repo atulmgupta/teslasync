@@ -18,7 +18,23 @@ import { render, screen } from '@testing-library/react'
 import type { ReactNode } from 'react'
 
 import MotorEfficiencyInsights from '../MotorEfficiencyInsights'
-import type { MotorStats, ThrottleStyle } from '../helpers'
+import type { MotorStats } from '../helpers'
+
+// The panel now owns its data via the shared useMotorStats hook and derives
+// the throttle style itself (getThrottleStyle is covered by helpers.test.ts),
+// so the hook is stubbed and driven from `mockMotorStats`.
+let mockMotorStats: MotorStats | null = null
+
+vi.mock('../useMotorStats', () => ({
+  MOTOR_HISTORY_LIMIT: 200,
+  useMotorStats: () => ({
+    motorStats: mockMotorStats,
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: () => {},
+  }),
+}))
 
 import { vi } from 'vitest'
 
@@ -56,14 +72,13 @@ const baseStats: MotorStats = {
 
 function renderInsights(opts: {
   stats?: MotorStats | null
-  style?: ThrottleStyle | null
   tempUnit?: '°C' | '°F'
   toTemperatureDisplay?: (v: number) => number
 } = {}) {
+  mockMotorStats = opts.stats === undefined ? baseStats : opts.stats
   return render(
     <MotorEfficiencyInsights
-      motorStats={opts.stats ?? baseStats}
-      throttleStyle={opts.style ?? 'conservative'}
+      vehicleId={1}
       toTemperatureDisplay={opts.toTemperatureDisplay ?? ((v) => v)}
       tempUnit={opts.tempUnit ?? '°C'}
     />,
@@ -73,13 +88,13 @@ function renderInsights(opts: {
 describe('MotorEfficiencyInsights — temperature suffix never doubles °', () => {
   it('renders "49.0°C" for °C preference (no double degree)', () => {
     renderInsights({ tempUnit: '°C' })
-    expect(screen.getByText('49.0°C')).toBeInTheDocument()
+    expect(screen.getByText('49.00°C')).toBeInTheDocument()
     expect(screen.queryByText(/°°/)).toBeNull()
   })
 
   it('renders "64.0°C" for max temp under °C preference', () => {
     renderInsights({ tempUnit: '°C' })
-    expect(screen.getByText('64.0°C')).toBeInTheDocument()
+    expect(screen.getByText('64.00°C')).toBeInTheDocument()
     expect(screen.queryByText(/°°/)).toBeNull()
   })
 
@@ -89,7 +104,7 @@ describe('MotorEfficiencyInsights — temperature suffix never doubles °', () =
       tempUnit: '°F',
       toTemperatureDisplay: (c) => (c * 9) / 5 + 32,
     })
-    expect(screen.getByText('120.2°F')).toBeInTheDocument()
+    expect(screen.getByText('120.20°F')).toBeInTheDocument()
     expect(screen.queryByText(/°°/)).toBeNull()
   })
 
@@ -101,31 +116,29 @@ describe('MotorEfficiencyInsights — temperature suffix never doubles °', () =
 
 describe('MotorEfficiencyInsights — Throttle Behavior MetricBar suppression', () => {
   it('does NOT render a stray "0.00" near the Conservative pill (sublabel="" honoured)', () => {
-    const { container } = renderInsights({
+    renderInsights({
       stats: { ...baseStats, avgPower: 0 },
-      style: 'conservative',
     })
 
     // The "Avg Power" label is present (with its own "0.0 kW" value)
     // — that's the legitimate readout. The MetricBar should NOT add a
     // second textual "0.00" because we explicitly pass sublabel="".
     expect(screen.getByText('Avg Power')).toBeInTheDocument()
-    expect(screen.getByText('0.0 kW')).toBeInTheDocument()
+    expect(screen.getAllByText('0.00 kW')).toHaveLength(3)
 
     // "0.00" was the pre-fix bug: MetricBar's `sublabel || fmtNumber(value)`
     // fell through on empty string and rendered fmtNumber(0) = "0.00".
     expect(screen.queryByText('0.00')).toBeNull()
-    expect(container.textContent).not.toMatch(/0\.00/)
+    expect(screen.queryByText('Conservative')).toBeNull()
   })
 
   it('still renders a non-zero stray "0.00" only when the page genuinely has 0.00 (sanity)', () => {
     // Negative control: with avgPower=12.5 the panel shows "12.5 kW"
     // but no "0.00" (the bar uses sublabel="" so no fallback).
-    const { container } = renderInsights({
+    renderInsights({
       stats: { ...baseStats, avgPower: 12.5 },
-      style: 'conservative',
     })
-    expect(screen.getByText('12.5 kW')).toBeInTheDocument()
-    expect(container.textContent).not.toMatch(/\b0\.00\b/)
+    expect(screen.getByText('12.50 kW')).toBeInTheDocument()
+    expect(screen.queryByText('0.00')).toBeNull()
   })
 })

@@ -13,17 +13,24 @@
 
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, ArrowUpDown, Filter, Plus, RefreshCw, X } from 'lucide-react';
+import { ArrowUpDown, Filter, Plus, RefreshCw, X } from 'lucide-react';
 
-import { GlassPanel, Badge, Button, Input, DataTable, type Column } from '@/components/ui';
-import { StatCard, TimeStamp } from '@/components/data-display';
-import { Skeleton } from '@/components/feedback';
+import { GlassPanel, Badge, Button, Input, DataTable, Text, Code, SectionTitle, type Column } from '@/components/ui';
+import { TimeStamp, type StatMetric } from '@/components/data-display';
+import { TelemetrySummaryBrief } from './operationalbrief-all/TelemetrySummaryBrief';
+import { Skeleton, StaleRefreshWarning } from '@/components/feedback';
+import { SourceContent } from '@/components/layout';
+import { PillFilterBar } from '@/components/forms';
 import { FadeIn } from '@/components/motion';
 import { useSignalGaps } from '@/api/hooks/useTelemetry';
 import { fmtInt } from '@/lib/numberFormat';
 import { formatDateTime } from '@/lib/dateFormat';
 import { cn } from '@/lib/cn';
 import type { SignalRow } from '@/types/telemetry';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+
+type CatalogRow = SignalRow & { rawValue: string | number | boolean | null };
 
 export type CatalogFilterMode = 'all' | 'stale' | 'active';
 export type CatalogSortMode = 'staleness' | 'alpha' | 'category';
@@ -39,7 +46,7 @@ export interface SignalCatalogPanelProps {
   vehicleId: number;
   /** Optional override title. */
   title?: string;
-  /** Show the 4 summary StatCards at the top. Default true. */
+  /** Show the compact four-metric OperationalBrief. Default true. */
   showSummary?: boolean;
   /** Optional selection state. Adds a checkbox column when provided. */
   selection?: SignalCatalogSelectionProps;
@@ -52,18 +59,22 @@ export interface SignalCatalogPanelProps {
 }
 
 export function getCatalogStalenessStyle(seconds: number, hasTimestamp: boolean) {
-  if (!hasTimestamp) return { label: 'Never received', text: 'text-[var(--text-muted)]', variant: 'neutral' as const };
-  if (seconds < 30)  return { label: 'Active',         text: 'text-green-400',           variant: 'success' as const };
-  if (seconds < 300) return { label: 'Aging',          text: 'text-amber-400',           variant: 'warning' as const };
-  return                       { label: 'Stale',          text: 'text-red-400',             variant: 'danger'  as const };
+  if (!hasTimestamp) return { key: 'never'  as const, label: 'Never received', text: 'text-[var(--text-muted)]', variant: 'neutral' as const };
+  if (seconds < 30)  return { key: 'active' as const, label: 'Active',         text: 'text-green-400',           variant: 'success' as const };
+  if (seconds < 300) return { key: 'aging'  as const, label: 'Aging',          text: 'text-amber-400',           variant: 'warning' as const };
+  return                     { key: 'stale'  as const, label: 'Stale',          text: 'text-red-400',             variant: 'danger'  as const };
 }
 
 export function formatStaleness(seconds: number): string {
   if (!Number.isFinite(seconds)) return '—';
-  if (seconds < 60)   return `${fmtInt(seconds)}s ago`;
-  if (seconds < 3600) return `${fmtInt(seconds / 60)}m ago`;
-  const h = Math.floor(seconds / 3600);
-  const m = (seconds % 3600) / 60;
+  // Floor consistently and clamp clock-skew negatives so we never emit a
+  // rounding overflow like "60m ago" or "1h 60m ago" (fmtInt used to round
+  // 59.98 → 60), and never a nonsensical "-3s ago" for future timestamps.
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60)   return `${fmtInt(s)}s ago`;
+  if (s < 3600) return `${fmtInt(Math.floor(s / 60))}m ago`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   return `${h}h ${fmtInt(m)}m ago`;
 }
 
@@ -76,26 +87,36 @@ export function SignalCatalogPanel({
   headerExtra,
   tableMaxHeight = '60vh',
 }: SignalCatalogPanelProps) {
+  const { precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation();
-  const { data: liveData, isLoading, dataUpdatedAt } = useSignalGaps(vehicleId);
+  const query = useSignalGaps(vehicleId);
+  const { data: liveData, isLoading, dataUpdatedAt } = query;
+  const sourceState = useDataState(query, { provenance: 'live' });
+  const unavailable = sourceState.fatalError != null || (isLoading && !sourceState.hasData);
 
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<CatalogFilterMode>('all');
   const [sortMode, setSortMode] = useState<CatalogSortMode>('staleness');
 
   const now = Date.now();
-  const signals: SignalRow[] = useMemo(() => {
+  const signals: CatalogRow[] = useMemo(() => {
     if (!liveData) return [];
     return Object.entries(liveData).map(([name, entry]) => {
       const raw = entry && typeof entry === 'object' ? entry : { value: entry, timestamp: null };
       const ts = (raw as { timestamp?: string | null }).timestamp ?? null;
-      const staleness = ts ? (now - new Date(ts).getTime()) / 1000 : Infinity;
-      const category: SignalRow['category'] = !ts ? 'never' : staleness > 300 ? 'stale' : 'active';
+      // An unparseable timestamp string used to slip through as a bogus
+      // "active" row (NaN staleness). Treat it as "never received" so the
+      // badge, the KPI counts, and the "Last Updated" cell all stay consistent.
+      const parsedMs = ts ? new Date(ts).getTime() : NaN;
+      const hasValidTs = Number.isFinite(parsedMs);
+      const staleness = hasValidTs ? (now - parsedMs) / 1000 : Infinity;
+      const category: SignalRow['category'] = !hasValidTs ? 'never' : staleness > 300 ? 'stale' : 'active';
       const value = (raw as { value?: unknown }).value;
       return {
         name,
         value: value != null ? String(value) : '—',
-        timestamp: ts,
+        rawValue: value == null ? null : typeof value === 'number' || typeof value === 'boolean' ? value : String(value),
+        timestamp: hasValidTs ? ts : null,
         staleness,
         category,
       };
@@ -122,12 +143,26 @@ export function SignalCatalogPanel({
   const activeCount = signals.filter((s) => s.category === 'active').length;
   const staleCount  = signals.filter((s) => s.category === 'stale').length;
   const neverCount  = signals.filter((s) => s.category === 'never').length;
+  const metrics: readonly StatMetric[] = [
+    { metricId: 'count', occurrenceId: 'total', rawValue: unavailable || vehicleId <= 0 ? null : signals.length,
+      label: t('signalGap.totalSignals', 'Total signals'),
+      description: t('telemetry.brief.catalogScope', 'Whole queried catalog before search and table filters; not the selected-signal count.') },
+    { metricId: 'count', occurrenceId: 'active', rawValue: unavailable || vehicleId <= 0 ? null : activeCount,
+      label: t('signalGap.active', 'Active (<30s)'),
+      description: t('telemetry.brief.catalogActiveDefinition', 'Existing catalog active category includes valid timestamps up to five minutes old; the separate status badge still distinguishes active from aging.') },
+    { metricId: 'count', occurrenceId: 'stale', rawValue: unavailable || vehicleId <= 0 ? null : staleCount,
+      label: t('signalGap.stale', 'Stale (>5min)'),
+      description: t('telemetry.brief.gapDescription', 'Timestamp age buckets from the current signal query; a sleeping vehicle can be stale without being unhealthy.') },
+    { metricId: 'count', occurrenceId: 'never', rawValue: unavailable || vehicleId <= 0 ? null : neverCount,
+      label: t('signalGap.neverReceived', 'Never received'),
+      description: t('telemetry.brief.catalogNever', 'Entries without a valid reported timestamp, including malformed timestamps; not a health verdict.') },
+  ];
 
   const selectedSet = useMemo(() => new Set(selection?.selectedSignals ?? []), [selection?.selectedSignals]);
   const selectionMax = selection?.max;
 
-  const columns: Column<SignalRow>[] = useMemo(() => {
-    const cols: Column<SignalRow>[] = [];
+  const columns: Column<CatalogRow>[] = useMemo(() => {
+    const cols: Column<CatalogRow>[] = [];
     if (selection) {
       cols.push({
         key: 'select',
@@ -137,15 +172,17 @@ export function SignalCatalogPanel({
           const checked = selectedSet.has(s.name);
           const disabled = !checked && selectionMax != null && (selection.selectedSignals.length >= selectionMax);
           return (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               aria-label={checked
                 ? t('signalCatalog.removeSignal', { defaultValue: 'Remove {{name}} from selection', name: s.name })
                 : t('signalCatalog.addSignal',    { defaultValue: 'Add {{name}} to selection',      name: s.name })}
               onClick={(e) => { e.stopPropagation(); selection.onToggle(s.name); }}
               disabled={disabled}
               className={cn(
-                'touch-target flex items-center justify-center rounded border transition-colors',
+                'touch-target rounded border p-0',
                 checked
                   ? 'border-cyan-400/50 bg-cyan-400/15 text-cyan-300'
                   : disabled
@@ -154,7 +191,7 @@ export function SignalCatalogPanel({
               )}
             >
               {checked ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
-            </button>
+            </Button>
           );
         },
       });
@@ -163,62 +200,74 @@ export function SignalCatalogPanel({
       {
         key: 'status',
         header: t('signalGap.status', 'Status'),
+        filterValue: (signal) => getCatalogStalenessStyle(signal.staleness, !!signal.timestamp).key,
+        filterValueLabel: (_value, signal) => {
+          const style = getCatalogStalenessStyle(signal.staleness, !!signal.timestamp);
+          return t(`signalCatalog.staleness.${style.key}`, style.label);
+        },
         className: 'w-24',
         render: (signal) => {
           const style = getCatalogStalenessStyle(signal.staleness, !!signal.timestamp);
-          return <Badge variant={style.variant} size="sm" dot>{style.label}</Badge>;
+          return <Badge variant={style.variant} size="sm" dot>{t(`signalCatalog.staleness.${style.key}`, style.label)}</Badge>;
         },
       },
       {
         key: 'signal',
         header: t('signalGap.signal', 'Signal'),
-        render: (signal) => <span className="font-mono text-xs text-[var(--text-primary)]">{signal.name}</span>,
+        filterValue: (signal) => signal.name,
+        render: (signal) => <Code>{signal.name}</Code>,
         visibleOnMobile: true,
       },
       {
         key: 'value',
-        header: t('signalGap.lastValue', 'Last Value'),
-        render: (signal) => <span className="font-mono text-xs text-[var(--text-secondary)] max-w-[200px] truncate block">{signal.value}</span>,
+        header: t('signalGap.lastValue', 'Last value'),
+        filterValue: (signal) => signal.rawValue,
+        filterValueLabel: (_value, signal) => signal.value,
+        render: (signal) => <Text mono variant="caption" color="secondary" className="block max-w-full whitespace-pre-wrap break-words">{signal.value}</Text>,
       },
       {
         key: 'lastUpdated',
-        header: t('signalGap.lastUpdated', 'Last Updated'),
-        render: (signal) => <span className="text-xs text-[var(--text-secondary)] whitespace-nowrap">{signal.timestamp ? formatDateTime(signal.timestamp) : '—'}</span>,
+        header: t('signalGap.lastUpdated', 'Last updated'),
+        render: (signal) => <Text variant="bodySm" className="whitespace-nowrap">{signal.timestamp ? formatDateTime(signal.timestamp) : '—'}</Text>,
       },
       {
         key: 'timeSince',
-        header: t('signalGap.timeSince', 'Time Since'),
+        header: t('signalGap.timeSince', 'Time since'),
+        align: 'right',
         className: 'text-right',
         render: (signal) => {
           const style = getCatalogStalenessStyle(signal.staleness, !!signal.timestamp);
-          return <span className={cn('font-mono text-xs whitespace-nowrap', style.text)}>{signal.timestamp ? formatStaleness(signal.staleness) : '—'}</span>;
+          return <Text mono size="xs" className={cn('whitespace-nowrap', style.text)}>{signal.timestamp ? formatStaleness(signal.staleness) : '—'}</Text>;
         },
       },
     );
     return cols;
-  }, [selection, selectedSet, selectionMax, t]);
+  }, [selection, selectedSet, selectionMax, t, displayPrecision, displayLocale]);
 
   return (
-    <div className={cn('space-y-4', className)}>
+    <div className={cn('min-w-0 max-w-full space-y-4', className)}>
       {showSummary ? (
         <FadeIn delay={0.05}>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
-            <StatCard label={t('signalGap.totalSignals',  'Total Signals')}     value={signals.length} icon={<ArrowUpDown className="h-4 w-4" />} />
-            <StatCard label={t('signalGap.active',        'Active (<30s)')}     value={activeCount}    icon={<RefreshCw className="h-4 w-4" />} />
-            <StatCard label={t('signalGap.stale',         'Stale (>5min)')}     value={staleCount}     icon={<AlertTriangle className="h-4 w-4" />} />
-            <StatCard label={t('signalGap.neverReceived', 'Never Received')}    value={neverCount}     icon={<AlertTriangle className="h-4 w-4" />} />
-          </div>
+          <TelemetrySummaryBrief title={t('telemetry.brief.catalogTitle', 'Catalog timestamp summary')}
+            metrics={metrics} testId="signal-catalog-summary"
+            unavailable={sourceState.fatalError != null} unknown={vehicleId <= 0} sourceStatus={sourceState.status}
+            loading={isLoading && !sourceState.hasData}
+            retained={sourceState.hasData && (sourceState.isRefreshing || sourceState.status === 'stale' || sourceState.refreshError != null)}
+            scope={t('telemetry.brief.catalogScope', 'Whole queried catalog before search and table filters; not the selected-signal count.')}
+            provenance={t('telemetry.brief.gapProvenance', 'Current signal values and their reported timestamps')}
+            description={t('telemetry.brief.gapDescription', 'Timestamp age buckets from the current signal query; a sleeping vehicle can be stale without being unhealthy.')} />
         </FadeIn>
       ) : null}
 
-      <GlassPanel className="p-4 sm:p-5">
+      <GlassPanel className="min-w-0 max-w-full p-4 sm:p-5">
+        <StaleRefreshWarning state={sourceState} label={t('signalGap.catalogTitle', 'Signal catalog')} />
         <div className="flex flex-wrap items-center gap-2 mb-3">
-          {title ? <span className="section-title">{title}</span> : null}
-          <span className="ml-auto flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+          {title ? <SectionTitle>{title}</SectionTitle> : null}
+          <Text as="span" size="2xs" color="muted" className="ml-auto flex items-center gap-2">
             {headerExtra}
-            <RefreshCw className="inline h-3 w-3" />
+            <RefreshCw className="inline h-3 w-3" aria-hidden="true" />
             {t('signalGap.refreshInterval', 'Refreshes every 5s')}
-          </span>
+          </Text>
         </div>
 
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
@@ -231,31 +280,32 @@ export function SignalCatalogPanel({
             className="w-full sm:w-64"
           />
           <div className="flex flex-wrap items-center gap-2">
-            <Filter className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            {(['all', 'stale', 'active'] as CatalogFilterMode[]).map((mode) => (
-              <Button
-                key={mode}
-                variant="ghost"
-                size="sm"
-                onClick={() => setFilterMode(mode)}
-                className={cn(
-                  'border',
-                  filterMode === mode
-                    ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20'
-                    : 'text-[var(--text-muted)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]',
-                )}
-              >
-                {mode === 'all' ? t('signalGap.all', 'All') : mode === 'stale' ? t('signalGap.staleOnly', 'Stale Only') : t('signalGap.activeOnly', 'Active Only')}
-              </Button>
-            ))}
+            <Filter className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+            <PillFilterBar
+              semanticMode="filters"
+              scrollable={false}
+              className="flex-wrap"
+              ariaLabel={t('signalGap.status', 'Status')}
+              activeKey={filterMode}
+              onChange={(key) => {
+                if (key === 'all' || key === 'stale' || key === 'active') setFilterMode(key);
+              }}
+              items={[
+                { key: 'all', label: t('signalGap.all', 'All') },
+                { key: 'stale', label: t('signalGap.staleOnly', 'Stale only') },
+                { key: 'active', label: t('signalGap.activeOnly', 'Active only') },
+              ]}
+            />
           </div>
-          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-            <ArrowUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <div className="flex flex-wrap items-center gap-2 sm:ms-auto">
+            <ArrowUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
             {(['staleness', 'alpha', 'category'] as CatalogSortMode[]).map((mode) => (
               <Button
                 key={mode}
                 variant="ghost"
                 size="sm"
+                wrapLabel
+                aria-pressed={sortMode === mode}
                 onClick={() => setSortMode(mode)}
                 className={cn(
                   'border',
@@ -264,21 +314,31 @@ export function SignalCatalogPanel({
                     : 'text-[var(--text-muted)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]',
                 )}
               >
-                {mode === 'staleness' ? t('signalGap.mostStale', 'Most Stale') : mode === 'alpha' ? t('signalGap.az', 'A-Z') : t('signalGap.category', 'Category')}
+                {mode === 'staleness' ? t('signalGap.mostStale', 'Most stale') : mode === 'alpha' ? t('signalGap.az', 'A-Z') : t('signalGap.category', 'Category')}
               </Button>
             ))}
           </div>
         </div>
 
         <div className="mt-4">
+          <SourceContent
+            state={sourceState.fatalError ? 'error' : 'ready'}
+            label={t('signalGap.catalogTitle', 'Signal catalog')}
+            error={sourceState.fatalError}
+            errorMessage={t('error.loadFailed', 'Failed to load data')}
+            emptyMessage={t('signalGap.noData', 'No signal data available')}
+            errorRecovery={{ onRetry: sourceState.retry ?? undefined }}
+          >
           {isLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-12" />)}
             </div>
           ) : filtered.length > 0 ? (
             <div className="overflow-auto rounded border border-[var(--border-subtle)]" style={{ maxHeight: tableMaxHeight }}>
-              <DataTable<SignalRow>
+              <DataTable<CatalogRow>
                 tableId="telemetry:signal-catalog"
+                enableValueFilters
+                filterData={signals}
                 columns={columns}
                 data={filtered}
                 keyExtractor={(signal) => signal.name}
@@ -288,17 +348,18 @@ export function SignalCatalogPanel({
               />
             </div>
           ) : (
-            <p className="text-center py-12 text-[var(--text-muted)]">
+            <Text as="p" color="muted" className="py-12 text-center">
               {signals.length === 0
                 ? t('signalGap.noData', 'No signal data available')
                 : t('signalGap.noMatch', 'No signals match current filters')}
-            </p>
+            </Text>
           )}
+          </SourceContent>
 
           {dataUpdatedAt > 0 && (
-            <p className="mt-3 text-[10px] text-[var(--text-muted)] text-right">
+            <Text as="p" variant="caption" color="muted" className="mt-3 text-end">
               {t('signalGap.lastRefreshed', 'Last refreshed')}: <TimeStamp value={new Date(dataUpdatedAt)} format="relative" />
-            </p>
+            </Text>
           )}
         </div>
       </GlassPanel>

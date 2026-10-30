@@ -1,7 +1,8 @@
 // Browser-native voice front-end for the chatbot stream. SpeechRecognition
 // turns microphone input into text, useAiStream POSTs it to /api/v1/ai/voice/chat,
-// and speechSynthesis reads the streamed response aloud. Audio never leaves
-// the browser; only transcribed text is sent through the same guards as chat.
+// and speechSynthesis reads the streamed response aloud. The app submits only
+// transcribed text through the chat guards; the browser's speech recognition
+// service may process audio remotely, so this does not guarantee local processing.
 //
 // Voice mode is an opt-in wrapper around the typed chatbot, not a replacement.
 // withAiFeature removes the panel entirely when AI mode or this feature is off,
@@ -20,7 +21,9 @@ import { Mic, MicOff, Square, Volume2, VolumeX } from 'lucide-react'
 import { AIFeatureCard } from '@/components/ai/AIFeatureCard'
 import { withAiFeature } from '@/components/ai/withAiFeature'
 import { useAiStream, type AiStreamEvent } from '@/hooks/useAiStream'
-import { Button } from '@/components/ui'
+import { Button } from '@/components/ui/Button'
+import { Icon } from '@/components/ui/Icon'
+import { ErrorText, HelperText, Text } from '@/components/ui/Typography'
 
 // SpeechRecognition is vendor-prefixed and absent from lib.dom.d.ts;
 // declare only the narrow surface this component uses.
@@ -110,7 +113,7 @@ function persistTranscriptDraft(value: string): void {
 // internal/ai/tools/voice_mode.go).
 // ---------------------------------------------------------------
 function newVoiceSessionId(): string {
-  return `voice_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  return `voice_${crypto.randomUUID()}`
 }
 
 // ---------------------------------------------------------------
@@ -175,6 +178,13 @@ function InnerSection(): JSX.Element {
   const [transcript, setTranscript] = useState<string>(() =>
     readTranscriptDraft(),
   )
+  // Live, un-committed preview of the current utterance. With
+  // interimResults enabled the engine re-fires the SAME result index
+  // with a progressively refined transcript until it is marked final,
+  // so interim text must NOT be folded into `transcript` (that double-
+  // counts every word as it is revised). We hold it separately, render
+  // it as a muted preview, and commit only FINAL results.
+  const [interimTranscript, setInterimTranscript] = useState<string>('')
   const [listening, setListening] = useState<boolean>(false)
   const [ttsEnabled, setTtsEnabled] = useState<boolean>(true)
   const [sttError, setSttError] = useState<string | null>(null)
@@ -257,6 +267,7 @@ function InnerSection(): JSX.Element {
     if (stream.state === 'done') {
       persistTranscriptDraft('')
       setTranscript('')
+      setInterimTranscript('')
       lastSpokenLenRef.current = 0
     }
   }, [stream.state])
@@ -316,21 +327,35 @@ function InnerSection(): JSX.Element {
       recognitionRef.current = null
     }
     setSttError(null)
+    setInterimTranscript('')
     const rec = new sttCtor()
     rec.lang = ttsLang
     rec.continuous = false
     rec.interimResults = true
     rec.onresult = (ev: SpeechRecognitionEventShim) => {
-      let acc = ''
+      // Partition the batch into finalized vs still-interim results.
+      // Only final results are committed to `transcript`; interim text
+      // is surfaced as an ephemeral preview so refinements never
+      // duplicate words already spoken.
+      let finalChunk = ''
+      let interimChunk = ''
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const r = ev.results[i]
-        acc += r[0]?.transcript ?? ''
+        const text = r[0]?.transcript ?? ''
+        if (r.isFinal) {
+          finalChunk += text
+        } else {
+          interimChunk += text
+        }
       }
-      setTranscript((prev) => {
-        const trimmedPrev = prev.replace(/\s+$/, '')
-        const next = trimmedPrev ? `${trimmedPrev} ${acc}` : acc
-        return next
-      })
+      const committed = finalChunk.trim()
+      if (committed) {
+        setTranscript((prev) => {
+          const trimmedPrev = prev.replace(/\s+$/, '')
+          return trimmedPrev ? `${trimmedPrev} ${committed}` : committed
+        })
+      }
+      setInterimTranscript(interimChunk.trim())
     }
     rec.onerror = (ev: SpeechRecognitionErrorEventShim) => {
       setSttError(
@@ -339,9 +364,13 @@ function InnerSection(): JSX.Element {
         }),
       )
       setListening(false)
+      setInterimTranscript('')
     }
     rec.onend = () => {
       setListening(false)
+      // Drop any lingering interim preview; a well-behaved engine has
+      // already emitted the corresponding final result by now.
+      setInterimTranscript('')
     }
     try {
       rec.start()
@@ -366,6 +395,7 @@ function InnerSection(): JSX.Element {
       }
     }
     setListening(false)
+    setInterimTranscript('')
   }, [])
 
   const handleStopAll = useCallback(() => {
@@ -408,17 +438,27 @@ function InnerSection(): JSX.Element {
   }, [canStart, stream])
 
   const inputSlot = (
-    <div className="space-y-3">
-      <div
-        className="rounded-lg border border-cyan-400/20 bg-cyan-500/5 p-3 text-sm text-[var(--text-secondary)] min-h-[3.5rem] whitespace-pre-wrap"
+    <div className="min-w-0 space-y-3">
+      <Text
+        as="div"
+        variant="bodySm"
+        className="rounded-panel border border-[var(--border-default)] bg-[var(--surface-1)] p-3 min-h-14 whitespace-pre-wrap break-words"
         aria-live="polite"
         aria-label={t('voiceMode.transcriptLabel', 'Voice transcript')}
         data-testid="ai-feature-voice-mode-transcript"
       >
-        {transcript.trim().length > 0 ? (
-          transcript
+        {transcript.trim().length > 0 || interimTranscript.length > 0 ? (
+          <>
+            {transcript}
+            {interimTranscript && (
+              <Text as="span" size="sm" color="muted">
+                {transcript ? ' ' : ''}
+                {interimTranscript}
+              </Text>
+            )}
+          </>
         ) : (
-          <span className="text-[var(--text-muted)]">
+          <HelperText as="span">
             {listening
               ? t(
                   'voiceMode.listeningHint',
@@ -428,15 +468,17 @@ function InnerSection(): JSX.Element {
                   'voiceMode.idleHint',
                   'Tap the mic and ask Helix anything about your Tesla.',
                 )}
-          </span>
+          </HelperText>
         )}
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
+      </Text>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {listening ? (
           <Button
             variant="secondary"
             size="sm"
-            icon={<MicOff className="h-4 w-4" />}
+            wrapLabel
+            className="min-h-11 min-w-11 md:min-h-9"
+            icon={<Icon icon={MicOff} aria-hidden />}
             onClick={stopListening}
             aria-label={t('voiceMode.actions.stopListening', 'Stop listening')}
             data-testid="ai-feature-voice-mode-mic-stop"
@@ -447,7 +489,9 @@ function InnerSection(): JSX.Element {
           <Button
             variant="secondary"
             size="sm"
-            icon={<Mic className="h-4 w-4" />}
+            wrapLabel
+            className="min-h-11 min-w-11 md:min-h-9"
+            icon={<Icon icon={Mic} aria-hidden />}
             onClick={startListening}
             aria-label={t('voiceMode.actions.startListening', 'Start listening')}
             disabled={!sttSupported || isBusy}
@@ -460,11 +504,13 @@ function InnerSection(): JSX.Element {
         <Button
           variant="ghost"
           size="sm"
+          wrapLabel
+          className="min-h-11 min-w-11 md:min-h-9"
           icon={
             ttsEnabled ? (
-              <Volume2 className="h-4 w-4" />
+              <Icon icon={Volume2} aria-hidden />
             ) : (
-              <VolumeX className="h-4 w-4" />
+              <Icon icon={VolumeX} aria-hidden />
             )
           }
           onClick={toggleTts}
@@ -484,7 +530,9 @@ function InnerSection(): JSX.Element {
           <Button
             variant="ghost"
             size="sm"
-            icon={<Square className="h-4 w-4" />}
+            wrapLabel
+            className="min-h-11 min-w-11 md:min-h-9"
+            icon={<Icon icon={Square} aria-hidden />}
             onClick={handleStopAll}
             aria-label={t('voiceMode.actions.stopAll', 'Stop Helix')}
             data-testid="ai-feature-voice-mode-stop"
@@ -494,21 +542,20 @@ function InnerSection(): JSX.Element {
         )}
       </div>
       {sttError && (
-        <p
-          className="text-xs text-rose-300"
+        <ErrorText
           role="status"
           data-testid="ai-feature-voice-mode-stt-error"
         >
           {sttError}
-        </p>
+        </ErrorText>
       )}
       {!sttSupported && !sttError && (
-        <p className="text-xs text-[var(--text-muted)]">
+        <HelperText>
           {t(
             'voiceMode.unsupportedHint',
             'Voice input is not available in this browser. You can still type your question into the chatbot below.',
           )}
-        </p>
+        </HelperText>
       )}
     </div>
   )
@@ -517,8 +564,8 @@ function InnerSection(): JSX.Element {
     <AIFeatureCard
       title={t('voiceMode.title', 'Voice mode')}
       description={t(
-        'voiceMode.description',
-        'Speak to Helix and hear the reply out loud. Voice input and playback both stay on this device — only the transcribed text is sent to the assistant, never the raw audio.',
+        'voiceMode.processingDisclosure',
+        "Speak to Helix and hear the reply out loud. TeslaSync sends transcribed text, not microphone audio, to the assistant. Your browser's speech recognition service may process audio remotely; on-device recognition is not guaranteed.",
       )}
       buttonLabel={t('voiceMode.button', 'Speak to Helix')}
       emptyHint={

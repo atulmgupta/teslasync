@@ -1,17 +1,20 @@
 import type React from 'react'
 import { useTranslation } from 'react-i18next'
-import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Database, ServerCrash, Radio, Zap } from 'lucide-react'
 
-import { GlassPanel, Badge, Button } from '@/components/ui'
+import { GlassPanel, Badge, Button, BUTTON_BASE, BUTTON_VARIANTS, Heading, Text, Code } from '@/components/ui'
 import { EmptyState } from '@/components/feedback'
+import { SourceContent } from '@/components/layout'
+import { deriveDataState } from '@/api/dataState'
+import { cn } from '@/lib/cn'
+import { typography } from '@/lib/tokens'
 import { type ApiError } from '@/lib/resilience'
 import { useDateFormat } from '@/hooks/useDateFormat'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting'
 import {
-  getRedisSignalKeys,
   type RedisSignalsMeta,
-  type RedisSignalKeyEntry,
 } from '@/api/devtools'
+import { useRedisSignalKeys } from '@/api/hooks/useRedisSignals'
 
 /**
  * Discriminated union for the error-aware props. The banner also speaks for
@@ -58,12 +61,7 @@ export function RedisDiagnosticEmptyState({
 }: RedisDiagnosticEmptyStateProps) {
   const { t } = useTranslation()
   const { formatDateTime } = useDateFormat()
-
-  const { data: keysData, isError: keysQueryError } = useQuery({
-    queryKey: ['redis-signal-keys'],
-    queryFn: () => getRedisSignalKeys(50),
-    staleTime: 30_000,
-  })
+  const { fmtInt } = useNumberFormatting()
 
   // Branch 0.A — Redis cache wiring missing on the API server (503 + specific msg).
   if (
@@ -150,13 +148,6 @@ export function RedisDiagnosticEmptyState({
     )
   }
 
-  // When the keys query itself is in an error state we hide the
-  // "other vehicles" sub-section rather than render misleading chips
-  // — the outer banner already tells the operator the request failed.
-  const otherKeys: RedisSignalKeyEntry[] = keysQueryError
-    ? []
-    : keysData?.keys.filter((k) => k.vehicle_id !== vehicleId && k.field_count > 0) ?? []
-
   // Branch 1 — mode=local: structural cause; banner explains the rollback switch.
   if (meta.live_signal_store_mode === 'local') {
     return (
@@ -185,9 +176,9 @@ export function RedisDiagnosticEmptyState({
         body={t(
           'redis.diagnostic.mirrorBroken.body',
           'The in-process L1 store has {{count}} signals for this vehicle but Redis is empty. The async mirror goroutine in HybridLiveSignalStore.UpdateNonBlocking may be timing out or the Redis connection may be saturated. Check pod logs for "live signal store: Redis mirror failed".',
-          { count: meta.l1_signal_count },
+          { count: meta.l1_signal_count, replace: { count: fmtInt(meta.l1_signal_count) } },
         )}
-        otherKeys={otherKeys}
+        vehicleId={vehicleId}
         onSelectVehicle={onSelectVehicle}
         meta={meta}
       />
@@ -217,7 +208,7 @@ export function RedisDiagnosticEmptyState({
                 'This vehicle has no L1 entries on this pod. Either telemetry has never streamed for it, or this pod restarted before any telemetry arrived.',
               )
         }
-        otherKeys={otherKeys}
+        vehicleId={vehicleId}
         onSelectVehicle={onSelectVehicle}
         meta={meta}
       />
@@ -234,7 +225,7 @@ export function RedisDiagnosticEmptyState({
         'redis.diagnostic.empty.body',
         'Both L1 and L2 are empty. If this vehicle is currently streaming, give the next batch a few seconds to arrive. Otherwise check the telemetry pipeline.',
       )}
-      otherKeys={otherKeys}
+      vehicleId={vehicleId}
       onSelectVehicle={onSelectVehicle}
       meta={meta}
     />
@@ -248,7 +239,7 @@ interface BannerProps {
   body: string
   cta?: string
   ctaHref?: string
-  otherKeys?: RedisSignalKeyEntry[]
+  vehicleId?: number
   onSelectVehicle?: (id: number) => void
   meta: RedisSignalsMeta | undefined
 }
@@ -260,50 +251,30 @@ function DiagnosticBanner({
   body,
   cta,
   ctaHref,
-  otherKeys,
+  vehicleId,
   onSelectVehicle,
   meta,
 }: BannerProps) {
-  const { t } = useTranslation()
-  const toneClass = {
-    danger: 'border-rose-500/30 bg-rose-500/5',
-    warning: 'border-amber-500/30 bg-amber-500/5',
-    info: 'border-cyan-500/30 bg-cyan-500/5',
-    neutral: 'border-[var(--border-subtle)] bg-[var(--surface-2)]',
-  }[tone]
   return (
-    <GlassPanel className={`border ${toneClass}`} padding="md" data-testid="redis-diagnostic-banner" data-tone={tone}>
+    <GlassPanel className="border border-[var(--border-subtle)] bg-[var(--surface-2)]" padding="md" data-testid="redis-diagnostic-banner" data-tone={tone}>
       <div className="flex items-start gap-4">
         <div className="text-[var(--text-secondary)]">{icon}</div>
         <div className="flex-1 space-y-3">
-          <h3 className="text-base font-semibold text-[var(--text-primary)]">{title}</h3>
-          <p className="text-sm text-[var(--text-secondary)]">{body}</p>
+          <Heading level="panel">{title}</Heading>
+          <Text as="p" size="sm" color="secondary">{body}</Text>
           {meta && <DiagnosticMetaList meta={meta} />}
           {cta && ctaHref && (
-            <a href={ctaHref} target="_blank" rel="noreferrer">
-              <Button variant="secondary" size="sm">{cta}</Button>
+            <a
+              href={ctaHref}
+              target="_blank"
+              rel="noreferrer"
+              className={cn(BUTTON_BASE, BUTTON_VARIANTS.secondary, 'min-h-11 min-w-11 px-3 py-2 text-sm md:min-h-9')}
+            >
+              {cta}
             </a>
           )}
-          {otherKeys && otherKeys.length > 0 && (
-            <div className="space-y-2 pt-2" data-testid="redis-diagnostic-other-vehicles">
-              <p className="text-xs uppercase tracking-wide text-[var(--text-muted)]">
-                {t('redis.diagnostic.otherVehicles', 'Other vehicles with cached signals')}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {otherKeys.slice(0, 6).map((k) => (
-                  <button
-                    key={k.vehicle_id}
-                    type="button"
-                    onClick={() => onSelectVehicle?.(k.vehicle_id)}
-                    data-testid={`redis-diagnostic-other-${k.vehicle_id}`}
-                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-2)]"
-                  >
-                    {k.display_name || k.vehicle_vin || `Vehicle ${k.vehicle_id}`}{' '}
-                    <span className="text-[var(--text-muted)]">· {k.field_count}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+          {vehicleId !== undefined && (
+            <OtherRedisVehicles vehicleId={vehicleId} onSelectVehicle={onSelectVehicle} />
           )}
         </div>
       </div>
@@ -311,21 +282,101 @@ function DiagnosticBanner({
   )
 }
 
+function OtherRedisVehicles({
+  vehicleId,
+  onSelectVehicle,
+}: Pick<BannerProps, 'onSelectVehicle'> & { vehicleId: number }) {
+  const { t } = useTranslation()
+  const { fmtInt } = useNumberFormatting()
+  const query = useRedisSignalKeys()
+  const source = deriveDataState(query)
+  const otherKeys = (source.data?.keys ?? []).filter(
+    (key) => key.vehicle_id !== vehicleId && key.field_count > 0,
+  )
+  const label = t('redis.diagnostic.otherVehicles', 'Other vehicles with cached signals')
+  const paused = source.isRefreshBlocked
+  return (
+    <div className="space-y-2 pt-2" data-testid="redis-diagnostic-key-source">
+      <Text as="p" size="xs" color="muted" className="tracking-wide">
+        {label}
+      </Text>
+      {source.refreshError && (
+        <Text as="p" variant="bodySm" role="status">
+          {t('dataSources.status.refreshFailed', 'Cached · refresh failed')}
+        </Text>
+      )}
+      {source.isRefreshing && (
+        <Text as="p" variant="bodySm" role="status">
+          {t('dataSources.status.refreshing', 'Refreshing')}
+        </Text>
+      )}
+      <SourceContent
+        state={source.fatalError ? 'error' : !source.hasData
+          ? paused ? 'empty' : 'loading'
+          : source.status === 'stale' ? 'retained' : otherKeys.length ? 'ready' : 'empty'}
+        label={label}
+        error={source.fatalError}
+        errorMessage={t('dataSources.status.failed', 'Failed')}
+        emptyMessage={t('common.noData', 'No data available')}
+        errorRecovery={{ onRetry: source.retry ?? undefined }}
+        retainedMessage={paused
+          ? t('dataSources.status.paused', 'Refresh paused')
+          : t('dataSources.staleMessage', 'Previously loaded data remains visible while affected sources recover.')}
+        emptyContent={paused ? (
+          <div className="space-y-2">
+            <Text as="p" variant="bodySm" role="status">{t('dataSources.status.paused', 'Refresh paused')}</Text>
+            <Button type="button" variant="secondary" size="sm" onClick={source.retry ?? undefined}>
+              {t('error.retry', 'Retry')}
+            </Button>
+          </div>
+        ) : undefined}
+      >
+        {otherKeys.length > 0 ? (
+          <div className="flex flex-wrap gap-2" data-testid="redis-diagnostic-other-vehicles">
+            {otherKeys.slice(0, 6).map((k) => (
+              <Button
+                key={k.vehicle_id}
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => onSelectVehicle?.(k.vehicle_id)}
+                data-testid={`redis-diagnostic-other-${k.vehicle_id}`}
+                className={cn(
+                  'h-auto rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1 hover:bg-[var(--surface-2)]',
+                  typography.size.xs,
+                  typography.color.secondary,
+                )}
+              >
+                {k.display_name || k.vehicle_vin || t('redis.vehicleFallback', 'Vehicle {{id}}', { id: k.vehicle_id })}{' '}
+                <Text color="muted">· {fmtInt(k.field_count)}</Text>
+              </Button>
+            ))}
+          </div>
+        ) : <EmptyState variant="informational"
+          message={t('redis.diagnostic.emptyTitle', 'No Redis signal keys are available yet.')}
+          description={t('redis.diagnostic.emptyHelp', 'Signal keys appear after the backend publishes vehicle telemetry to Redis.')}
+          className="py-6" />}
+      </SourceContent>
+    </div>
+  )
+}
+
 function DiagnosticMetaList({ meta }: { meta: RedisSignalsMeta }) {
   const { t } = useTranslation()
   const { formatDateTime } = useDateFormat()
+  const { fmtInt } = useNumberFormatting()
   return (
-    <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-xs text-[var(--text-secondary)] sm:grid-cols-2">
+    <dl className={cn('grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2', typography.size.xs, typography.color.secondary)}>
       <Row label={t('redis.diagnostic.meta.mode', 'Live store mode')}>
         <Badge size="sm" variant={meta.live_signal_store_mode === 'hybrid' ? 'success' : 'danger'}>
           {meta.live_signal_store_mode}
         </Badge>
       </Row>
       <Row label={t('redis.diagnostic.meta.key', 'Redis key')}>
-        <code className="font-mono text-[var(--text-primary)]">{meta.redis_key}</code>
+        <Code>{meta.redis_key}</Code>
       </Row>
-      <Row label={t('redis.diagnostic.meta.l1Count', 'L1 signals')}>{meta.l1_signal_count}</Row>
-      <Row label={t('redis.diagnostic.meta.l2Count', 'L2 fields (raw)')}>{meta.redis_field_count}</Row>
+      <Row label={t('redis.diagnostic.meta.l1Count', 'L1 signals')}>{fmtInt(meta.l1_signal_count)}</Row>
+      <Row label={t('redis.diagnostic.meta.l2Count', 'L2 fields (raw)')}>{fmtInt(meta.redis_field_count)}</Row>
       <Row label={t('redis.diagnostic.meta.l1LastSeen', 'L1 last seen')}>
         {meta.l1_last_seen_at ? formatDateTime(meta.l1_last_seen_at) : '—'}
       </Row>
@@ -334,7 +385,7 @@ function DiagnosticMetaList({ meta }: { meta: RedisSignalsMeta }) {
       </Row>
       {meta.vehicle_vin && (
         <Row label={t('redis.diagnostic.meta.vin', 'VIN')}>
-          <code className="font-mono text-[var(--text-primary)]">{meta.vehicle_vin}</code>
+          <Code>{meta.vehicle_vin}</Code>
         </Row>
       )}
     </dl>
@@ -344,8 +395,8 @@ function DiagnosticMetaList({ meta }: { meta: RedisSignalsMeta }) {
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <>
-      <dt className="text-[var(--text-muted)]">{label}</dt>
-      <dd className="text-[var(--text-secondary)]">{children}</dd>
+      <dt className={typography.color.muted}>{label}</dt>
+      <dd className={typography.color.secondary}>{children}</dd>
     </>
   )
 }

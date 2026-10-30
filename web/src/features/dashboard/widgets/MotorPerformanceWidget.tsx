@@ -1,26 +1,27 @@
-import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Zap } from 'lucide-react';
-import { RadialGauge } from '@/components/charts';
-import { StatCard } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
-import { useMotorLatest } from '@/api/hooks/useVehicles';
-import { useVehicles } from '@/api/hooks/useVehicles';
+import { Gauge } from 'lucide-react';
+import { EmptyState, Skeleton } from '@/components/feedback';
+import { useDriveDynamicsLatest, useMotorLatest, useVehicles } from '@/api/hooks/useVehicles';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+import { knownNumber } from '@/api/dataState';
 import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid } from './shared';
 import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 import { convertTempFromSI } from '@/lib/unitConversion';
+import { COLOR } from '@/lib/colors';
 
-const TORQUE_MAX = 600;
+const LIVE_REFRESH_MS = 5_000;
 
-function torqueColor(nm: number): string {
-  if (nm < 200) return '#10b981';
-  if (nm < 400) return '#f59e0b';
-  return '#ef4444';
+export function torqueColor(nm: number): string {
+  if (Math.abs(nm) < 200) return COLOR.GOOD;
+  if (Math.abs(nm) < 400) return COLOR.WARN;
+  return COLOR.BAD;
 }
 
 export default function MotorPerformanceWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
   const { unitPrefs } = useUnits();
   const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
@@ -29,30 +30,33 @@ export default function MotorPerformanceWidget({ vehicleId, size }: WidgetProps)
   const { data: vehicles } = useVehicles();
   const vid = vehicleId ?? vehicles?.[0]?.id;
 
+  const query = useMotorLatest(vid ?? 0, LIVE_REFRESH_MS);
   const {
     data, isLoading, error,
     isFetching, isStale, isError,
     dataUpdatedAt, refetch,
-  } = useMotorLatest(vid ?? 0);
+  } = query;
+  const trust = useDataState({
+    ...query,
+    data: data ?? (isLoading || isError ? undefined : null),
+  }, { provenance: 'cached', maxAgeMs: 120_000 });
 
+  const torque = knownNumber(data?.di_torque);
+  const statorTemp = knownNumber(data?.di_stator_temp ?? data?.motor_temp_c_front);
+  const gear = data?.gear ?? data?.shift_state ?? null;
+  const dynamics = useDriveDynamicsLatest(vid ?? 0, LIVE_REFRESH_MS);
+  const dynamicsData = dynamics.data;
+  const lateralG = knownNumber(dynamicsData?.lateral_acceleration);
+  const longitudinalG = knownNumber(dynamicsData?.longitudinal_acceleration);
   const isCompact = size.cols <= 1;
-  const hasData = !!data;
-
-  const torque = data?.di_torque ?? 0;
-  const statorTemp = data?.di_stator_temp ?? data?.motor_temp_c_front ?? null;
-  const gear = data?.gear ?? data?.shift_state ?? '—';
-  // lateral_accel / longitudinal_accel may be present in the API response
-  // but are not yet in the MotorSnapshot interface — access safely via unknown cast.
-  const raw = data as unknown as Record<string, number | null | undefined> | undefined;
-  const lateralG = raw?.lateral_accel ?? null;
-  const longitudinalG = raw?.longitudinal_accel ?? null;
-
-  const gaugeColor = useMemo(() => torqueColor(Math.abs(torque)), [torque]);
 
   const shellProps = {
     loading: isLoading,
-    error: error ? String(error) : null,
+    error: trust.fatalError ? String(error) : null,
+    dataState: trust,
+    loadingContent: <Skeleton className="h-24 w-full" />,
     updatedAt: dataUpdatedAt ?? 0,
+    refreshIntervalMs: LIVE_REFRESH_MS,
     isFetching,
     isStale,
     isError,
@@ -61,34 +65,15 @@ export default function MotorPerformanceWidget({ vehicleId, size }: WidgetProps)
 
   if (isCompact) {
     return (
-      <WidgetShell {...shellProps}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
-        <div className="h-full flex flex-col items-center justify-center gap-1 min-h-[44px]">
-          {hasData ? (
-            <>
-              <span className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                {t('widget.motorPerformance.gear', 'Gear')}
-              </span>
-              <span className="text-lg font-bold text-[var(--text-primary)]">{gear}</span>
-              <span className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] mt-1">
-                {t('widget.motorPerformance.torque', 'Torque')}
-              </span>
-              <span className="text-sm font-semibold text-[var(--text-primary)]">
-                {fmtInt(torque)} {t('widget.motorPerformance.nm', 'Nm')}
-              </span>
-            </>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Zap className="h-5 w-5" />}
-              message={t('widget.motorPerformance.noData', 'No motor data')}
-              className="py-2"
-            />
-          )}
+      <WidgetShell title={t('widget.motorPerformance.title', 'Motor performance')} {...shellProps}>
+        <div className="flex h-full min-h-[44px] flex-col justify-center">
+          <WidgetBigNumber
+            value={torque != null ? fmtNumber(torque, 0) : null}
+            unit={torque != null ? t('widget.motorPerformance.nm', 'Nm') : undefined}
+            label={t('widget.motorPerformance.torque', 'Torque')}
+            animated={false}
+          />
+          {!data && <p className="text-xs text-[var(--text-muted)]">{t('widget.motorPerformance.noData', 'No motor data')}</p>}
         </div>
       </WidgetShell>
     );
@@ -96,45 +81,48 @@ export default function MotorPerformanceWidget({ vehicleId, size }: WidgetProps)
 
   return (
     <WidgetShell
-      title={t('widget.motorPerformance.title', 'Motor Performance')}
-      icon={<Zap className="h-3.5 w-3.5 text-yellow-400" />}
+      title={t('widget.motorPerformance.title', 'Motor performance')}
+      icon={<Gauge className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
       {...shellProps}
     >
-      {hasData ? (
-        <div className="flex flex-col items-center gap-3">
-          <RadialGauge
-            value={Math.abs(torque)}
-            max={TORQUE_MAX}
-            label={fmtInt(torque)}
-            unit={t('widget.motorPerformance.nm', 'Nm')}
-            color={gaugeColor}
-            size={100}
+      {data ? (
+        <div className="flex min-w-0 flex-col gap-3">
+          <WidgetBigNumber
+            value={torque != null ? fmtNumber(torque, 0) : null}
+            unit={torque != null ? t('widget.motorPerformance.nm', 'Nm') : undefined}
+            label={t('widget.motorPerformance.torque', 'Torque')}
+            animated={false}
           />
-          <div className="grid grid-cols-2 gap-3 w-full">
-            <StatCard
-              label={t('widget.motorPerformance.statorTemp', 'Stator Temp')}
-              value={statorTemp != null ? fmtNumber(toTemperatureDisplay(statorTemp), 0) : '—'}
-              unit={statorTemp != null ? tempUnit : undefined}
-            />
-            <StatCard
-              label={t('widget.motorPerformance.gearState', 'Gear State')}
-              value={gear}
-            />
-            <StatCard
-              label={t('widget.motorPerformance.lateralG', 'Lateral G')}
-              value={lateralG != null ? fmtNumber(lateralG, 2) : '—'}
-              unit={lateralG != null ? 'g' : undefined}
-            />
-            <StatCard
-              label={t('widget.motorPerformance.longitudinalG', 'Longitudinal G')}
-              value={longitudinalG != null ? fmtNumber(longitudinalG, 2) : '—'}
-              unit={longitudinalG != null ? 'g' : undefined}
-            />
-          </div>
+          <WidgetStatGrid
+            stats={[
+              {
+                label: t('widget.motorPerformance.statorTemp', 'Stator temp'),
+                value: statorTemp != null ? fmtNumber(toTemperatureDisplay(statorTemp), 0) : null,
+                unit: statorTemp != null ? tempUnit : undefined,
+              },
+              {
+                label: t('widget.motorPerformance.gearState', 'Gear state'),
+                value: gear != null && String(gear).trim() ? String(gear) : null,
+              },
+              {
+                label: t('widget.motorPerformance.lateralG', 'Lateral G'),
+                value: lateralG != null ? fmtNumber(lateralG, 2) : null,
+                unit: lateralG != null ? 'g' : undefined,
+              },
+              {
+                label: t('widget.motorPerformance.longitudinalG', 'Longitudinal G'),
+                value: longitudinalG != null ? fmtNumber(longitudinalG, 2) : null,
+                unit: longitudinalG != null ? 'g' : undefined,
+              },
+            ]}
+            compact={size.cols <= 2}
+            cols={2}
+          />
         </div>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Zap className="h-5 w-5" />}
+        <EmptyState
+          variant="informational"
+          icon={<Gauge className="h-5 w-5" />}
           message={t('widget.motorPerformance.noData', 'No motor data')}
           className="py-4"
         />

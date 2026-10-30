@@ -75,6 +75,26 @@ func TestForwardFold_MergesSameTimestampEvents(t *testing.T) {
 	}
 }
 
+func TestForwardFold_KeepsLaterReceivedAtOnMergedTimestamp(t *testing.T) {
+	early := ts(10).Add(time.Second)
+	late := ts(10).Add(3 * time.Second)
+	mappings := []FieldMapping{
+		{Signal: "VehicleSpeed", Field: "speed_mph"},
+		{Signal: "BatteryLevel", Field: "battery_pct"},
+	}
+	events := []rawEvent{
+		{Ts: ts(10), Signal: "VehicleSpeed", Value: 65.0, ReceivedAt: &early},
+		{Ts: ts(10), Signal: "BatteryLevel", Value: 80.0, ReceivedAt: &late},
+	}
+	got := forwardFold(nil, events, mappings, ts(0), ts(60))
+	if len(got) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(got))
+	}
+	if got[0].ReceivedAt == nil || !got[0].ReceivedAt.Equal(late) {
+		t.Fatalf("received_at: want later ingest %v, got %v", late, got[0].ReceivedAt)
+	}
+}
+
 func TestForwardFold_CarriesForwardAcrossEvents(t *testing.T) {
 	seed := map[string]SignalValue{"VehicleSpeed": 30.0}
 	mappings := []FieldMapping{
@@ -283,5 +303,51 @@ func TestCollapseTimeline_KeepsFirstAlways(t *testing.T) {
 	gotSingle := collapseTimeline(single, []string{"title"})
 	if len(gotSingle) != 1 {
 		t.Fatalf("expected 1 row (single all-nil row kept), got %d", len(gotSingle))
+	}
+}
+
+func TestTimelineFolder_MatchesFoldThenCollapse(t *testing.T) {
+	seed := map[string]SignalValue{"Gear": "D", "VehicleSpeed": 10.0}
+	mappings := []FieldMapping{
+		{Signal: "Gear", Field: "gear"},
+		{Signal: "VehicleSpeed", Field: "speed"},
+	}
+	events := []rawEvent{
+		{Ts: ts(1), Signal: "VehicleSpeed", Value: 11.0},
+		{Ts: ts(2), Signal: "VehicleSpeed", Value: 12.0},
+		{Ts: ts(3), Signal: "Gear", Value: "P"},
+		{Ts: ts(4), Signal: "VehicleSpeed", Value: 0.0},
+	}
+	want := collapseTimeline(forwardFold(seed, events, mappings, ts(0), ts(60)), []string{"gear"})
+	folder := newTimelineFolder(seed, mappings, []string{"gear"}, 0)
+	for _, ev := range events {
+		if !folder.Add(ev) {
+			t.Fatal("folder rejected events under unlimited MaxRows")
+		}
+	}
+	got := folder.Finish()
+	if len(got) != 2 {
+		t.Fatalf("collapsed rows = %d, want 2 (Drive then Park); got %+v", len(got), got)
+	}
+	if len(want) != len(got) {
+		t.Fatalf("fold+collapse rows = %d, stream rows = %d", len(want), len(got))
+	}
+	if got[0].Fields["gear"] != "D" || got[1].Fields["gear"] != "P" {
+		t.Fatalf("gear sequence = %+v", got)
+	}
+}
+
+func TestTimelineFolder_MaxRowsStopsAfterCollapse(t *testing.T) {
+	mappings := []FieldMapping{{Signal: "Gear", Field: "gear"}}
+	folder := newTimelineFolder(nil, mappings, []string{"gear"}, 1)
+	if !folder.Add(rawEvent{Ts: ts(1), Signal: "Gear", Value: "D"}) {
+		t.Fatal("first gear change must be kept")
+	}
+	if !folder.Add(rawEvent{Ts: ts(2), Signal: "Gear", Value: "P"}) {
+		t.Fatal("second event is applied before the cap is checked on flush")
+	}
+	got := folder.Finish()
+	if !folder.truncated || len(got) != 1 || got[0].Fields["gear"] != "D" {
+		t.Fatalf("truncated=%v rows=%+v", folder.truncated, got)
 	}
 }

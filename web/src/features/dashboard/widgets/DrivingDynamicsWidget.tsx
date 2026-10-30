@@ -1,47 +1,26 @@
-import { useMemo } from 'react';
-import { useTranslation } from 'react-i18next';
-import { Gauge } from 'lucide-react';
-import { RadialGauge, BarChart, Bar, XAxis, YAxis, ResponsiveContainer, Tooltip, axisTick, axisTickSm, chartGrid, useThemeChartPalette } from '@/components/charts';
-import { Badge } from '@/components/ui';
-import { EmptyState } from '@/components/feedback';
-import { useDrivingDynamics, useAccelerationDistribution } from '@/api/hooks/useDriving';
-import { useVehicles } from '@/api/hooks/useVehicles';
-import { fmtNumber } from '@/lib/numberFormat';
-import { WidgetShell } from './WidgetShell';
-import type { WidgetProps } from './types';
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { Gauge } from "lucide-react";
+import { EmptyState } from "@/components/feedback";
+import { useDrivingDynamics, useAccelerationDistribution } from "@/api/hooks/useDriving";
+import { useVehicles } from "@/api/hooks/useVehicles";
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, EmbeddedChart, ChartTooltip, axisTickSm, chartGrid, useThemeChartPalette, useMeasuredAxisWidth } from "@/components/charts";
+import { SourceContent } from "@/components/layout";
+import { safeArray } from "@/lib/safeArray";
+import { sourceBoundaryState } from "../components/continuation-dashboard-1/sourceBoundary";
 
-const G_MAX = 1.2;
+import { WidgetShell } from "./WidgetShell";
+import { WidgetBigNumber, WidgetStatGrid, type StatGridItem } from "./shared";
+import { deriveDataState, knownNumber } from "@/api/dataState";
+import type { WidgetProps } from "./types";
+import { useNumberFormatting } from "@/hooks/useNumberFormatting";
 
-type Severity = 'calm' | 'normal' | 'sporty' | 'aggressive';
-
-function deriveSeverity(avgAccel: number, avgBrake: number): Severity {
-  const avg = (avgAccel + avgBrake) / 2;
-  if (avg < 0.15) return 'calm';
-  if (avg < 0.3) return 'normal';
-  if (avg < 0.5) return 'sporty';
-  return 'aggressive';
-}
-
-const SEVERITY_COLORS: Record<Severity, string> = {
-  calm: '#10b981',
-  normal: '#22d3ee',
-  sporty: '#f59e0b',
-  aggressive: '#ef4444',
-};
-
-function isSmooth(maxG: number): boolean {
-  return maxG < 0.4;
-}
-
-function gaugeColor(g: number): string {
-  if (g < 0.2) return '#10b981';
-  if (g < 0.4) return '#22d3ee';
-  if (g < 0.6) return '#f59e0b';
-  return '#ef4444';
-}
-
-export default function DrivingDynamicsWidget({ vehicleId, size }: WidgetProps) {
-  const { t } = useTranslation('dashboard');
+export default function DrivingDynamicsWidget({
+  vehicleId,
+  size,
+}: WidgetProps) {
+  const { fmtNumber } = useNumberFormatting();
+  const { t } = useTranslation("dashboard");
   const { data: vehicles } = useVehicles();
   const vid = vehicleId ?? vehicles?.[0]?.id;
   const vehicleIdStr = vid != null ? String(vid) : undefined;
@@ -56,178 +35,184 @@ export default function DrivingDynamicsWidget({ vehicleId, size }: WidgetProps) 
     dataUpdatedAt: dynUpdatedAt,
     refetch: dynRefetch,
   } = useDrivingDynamics(vehicleIdStr);
-
-  const {
-    data: distData,
-    isLoading: distLoading,
-    isFetching: distFetching,
-    dataUpdatedAt: distUpdatedAt,
-  } = useAccelerationDistribution(vehicleIdStr);
-
-  const isLoading = dynLoading || distLoading;
-  const updatedAt = Math.max(dynUpdatedAt ?? 0, distUpdatedAt ?? 0);
-  const isFetching = dynFetching || distFetching;
-
-  const isCompact = size.cols <= 1;
   const isWide = size.cols >= 3;
-
-  // Chart colors derive from the active theme.
+  const distribution = useAccelerationDistribution(isWide ? vehicleIdStr : undefined);
+  const distributionTrust = deriveDataState(distribution, { provenance: "historical" });
   const palette = useThemeChartPalette();
-
-  const maxG = Math.max(
-    dynamics?.maxAccelerationG ?? 0,
-    dynamics?.maxBrakingG ?? 0,
-    dynamics?.maxCorneringG ?? 0,
-  );
-  const smooth = isSmooth(maxG);
-
-  const severity = useMemo(
-    () => deriveSeverity(dynamics?.avgAccelerationG ?? 0, dynamics?.avgBrakingG ?? 0),
-    [dynamics?.avgAccelerationG, dynamics?.avgBrakingG],
-  );
-
-  const histogramData = useMemo(() => {
-    const values = distData?.values ?? [];
+  const histogram = useMemo(() => {
+    const values = safeArray(distribution.data?.values)
+      .map(knownNumber)
+      .filter((value): value is number => value != null);
     if (values.length === 0) return [];
-    const step = G_MAX / values.length;
-    return values.map((count, i) => ({
-      range: `${fmtNumber(i * step, 2)}`,
-      count: count ?? 0,
+    const bins = Array.from({ length: 12 }, (_, index) => ({
+      range: index === 11
+        ? `${fmtNumber(1.1, 1)}+`
+        : `${fmtNumber(index / 10, 1)}-${fmtNumber((index + 1) / 10, 1)}`,
+      count: 0,
     }));
-  }, [distData]);
+    // The API returns signed G readings, not pre-binned observation counts.
+    for (const value of values) bins[Math.min(11, Math.floor(Math.abs(value) * 10))].count += 1;
+    return bins;
+  }, [distribution.data, fmtNumber]);
+  const countLabels = useMemo(
+    () => [0, ...histogram.map(bin => bin.count)].map(value => fmtNumber(value, 0)),
+    [histogram, fmtNumber],
+  );
+  const axisWidth = useMeasuredAxisWidth({
+    labels: countLabels, fontSize: 10, minWidth: 40, padding: 20, enabled: isWide,
+  });
+  const timestamps = [dynUpdatedAt, isWide ? distribution.dataUpdatedAt : 0]
+    .filter(value => value > 0);
+  const updatedAt = timestamps.length ? Math.min(...timestamps) : 0;
+  const refresh = () => {
+    void dynRefetch();
+    if (isWide) void distribution.refetch();
+  };
 
-  // Compact layout: large number + badge
-  if (isCompact) {
-    return (
-      <WidgetShell
-        loading={isLoading}
-        error={dynError ? String(dynError) : null}
-        updatedAt={updatedAt}
-        isFetching={isFetching}
-        isStale={dynStale}
-        isError={dynIsError}
-        onRefresh={() => dynRefetch()}
-      >
-        {dynamics ? (
-          <div className="h-full flex flex-col items-center justify-center gap-2">
-            <span className="text-3xl font-bold text-[var(--text-primary)]">
-              {fmtNumber(maxG, 2)}
-            </span>
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {t('widget.drivingDynamics.maxG', 'Max g')}
-            </span>
-            <Badge
-              variant={smooth ? 'success' : 'warning'}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center"
-            >
-              {smooth
-                ? t('widget.drivingDynamics.smooth', 'Smooth')
-                : t('widget.drivingDynamics.aggressive', 'Aggressive')}
-            </Badge>
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-            icon={<Gauge className="h-5 w-5" />}
-            message={t('widget.drivingDynamics.noData', 'No dynamics data')}
-            className="py-2"
-          />
-        )}
-      </WidgetShell>
-    );
+  const trust = deriveDataState(
+    {
+      data:
+        dynamics ?? (isWide ? distribution.data : undefined)
+          ?? (dynLoading || dynIsError || dynError ? undefined : null),
+      error: dynError,
+      isLoading: dynLoading,
+      isFetching: dynFetching,
+      isStale: dynStale,
+      isError: dynIsError,
+      dataUpdatedAt: updatedAt,
+      refetch: refresh,
+    },
+    { provenance: "historical" },
+  );
+  const isCompact = size.cols <= 1;
+
+  const smoothness = knownNumber(dynamics?.smoothnessScore);
+  const acceleration = knownNumber(dynamics?.avgAccelerationG);
+  const braking = knownNumber(dynamics?.avgBrakingG);
+  let style: "smooth" | "normal" | "sporty" | "aggressive" | null = null;
+  if (smoothness != null) {
+    if (smoothness >= 80) style = "smooth";
+    else if (smoothness >= 60) style = "normal";
+    else if (smoothness >= 40) style = "sporty";
+    else style = "aggressive";
+  } else if (acceleration != null && braking != null) {
+    const mean = (acceleration + braking) / 2;
+    if (mean < 0.15) style = "smooth";
+    else if (mean < 0.3) style = "normal";
+    else if (mean < 0.5) style = "sporty";
+    else style = "aggressive";
   }
 
-  // Standard + Wide layout
+  const styleText =
+    style == null
+      ? null
+      : style === 'smooth'
+        ? t('widget.drivingDynamics.severity.smooth', 'Smooth')
+        : style === 'normal'
+          ? t('widget.drivingDynamics.severity.normal', 'Normal')
+          : style === 'sporty'
+            ? t('widget.drivingDynamics.severity.sporty', 'Sporty')
+            : t('widget.drivingDynamics.severity.aggressive', 'Aggressive');
+
+  const peakStats: StatGridItem[] = [
+    {
+      label: t("widget.drivingDynamics.accel", "Accel"),
+      value: knownNumber(dynamics?.maxAccelerationG),
+      unit: "g",
+      sublabel: undefined,
+    },
+    {
+      label: t("widget.drivingDynamics.brake", "Brake"),
+      value: knownNumber(dynamics?.maxBrakingG),
+      unit: "g",
+      sublabel: undefined,
+    },
+    {
+      label: t("widget.drivingDynamics.lateral", "Lateral"),
+      value: knownNumber(dynamics?.maxCorneringG),
+      unit: "g",
+      sublabel: undefined,
+    },
+  ].map((stat) => ({
+    ...stat,
+    value:
+      typeof stat.value === "number" && Number.isFinite(stat.value)
+        ? fmtNumber(stat.value, 2)
+        : null,
+  }));
+
   return (
     <WidgetShell
-      title={t('widget.drivingDynamics.title', 'Driving Dynamics')}
-      icon={<Gauge className="h-3.5 w-3.5 text-neon-cyan" />}
-      loading={isLoading}
-      error={dynError ? String(dynError) : null}
+      title={t("widget.drivingDynamics.title", "Driving dynamics")}
+      icon={<Gauge className="h-3.5 w-3.5" aria-hidden="true" />}
+      loading={dynLoading && !dynamics && !(isWide && distribution.data)}
+      dataState={trust}
       updatedAt={updatedAt}
-      isFetching={isFetching}
-      isStale={dynStale}
-      isError={dynIsError}
-      onRefresh={() => dynRefetch()}
+      isFetching={dynFetching || (isWide && distribution.isFetching)}
+      isStale={dynStale || (isWide && distribution.isStale)}
+      isError={dynIsError || (isWide && distribution.isError)}
+      onRefresh={refresh}
     >
-      {dynamics ? (
-        <div className="h-full flex flex-col gap-3">
-          {/* 3 RadialGauges */}
-          <div className="flex items-center justify-around gap-2">
-            <div className="flex flex-col items-center gap-1">
-              <RadialGauge
-                value={dynamics.avgAccelerationG ?? 0}
-                max={G_MAX}
-                label={fmtNumber(dynamics.avgAccelerationG ?? 0, 2)}
-                color={gaugeColor(dynamics.avgAccelerationG ?? 0)}
-                size={80}
-              />
-              <span className="text-[10px] text-[var(--text-muted)]">
-                {t('widget.drivingDynamics.accel', 'Accel')}
-              </span>
-            </div>
-            <div className="flex flex-col items-center gap-1">
-              <RadialGauge
-                value={dynamics.avgBrakingG ?? 0}
-                max={G_MAX}
-                label={fmtNumber(dynamics.avgBrakingG ?? 0, 2)}
-                color={gaugeColor(dynamics.avgBrakingG ?? 0)}
-                size={80}
-              />
-              <span className="text-[10px] text-[var(--text-muted)]">
-                {t('widget.drivingDynamics.brake', 'Brake')}
-              </span>
-            </div>
-            <div className="flex flex-col items-center gap-1">
-              <RadialGauge
-                value={dynamics.maxCorneringG ?? 0}
-                max={G_MAX}
-                label={fmtNumber(dynamics.maxCorneringG ?? 0, 2)}
-                color={gaugeColor(dynamics.maxCorneringG ?? 0)}
-                size={80}
-              />
-              <span className="text-[10px] text-[var(--text-muted)]">
-                {t('widget.drivingDynamics.lateral', 'Lateral')}
-              </span>
-            </div>
+      {dynamics || isWide ? (
+        <div className={isWide
+          ? "flex h-full min-h-0 min-w-0 flex-col gap-2"
+          : "flex min-h-full min-w-0 flex-col gap-4"}>
+          <div className="shrink-0">
+          {styleText != null ? (
+            <WidgetBigNumber
+              value={styleText}
+              label={t("widget.drivingDynamics.style", "Style")}
+              size={isCompact ? "secondary" : "primary"}
+              animated={false}
+            />
+          ) : (
+            <WidgetBigNumber
+              value={null}
+              label={t("widget.drivingDynamics.style", "Style")}
+              animated={false}
+            />
+          )}
           </div>
-
-          {/* Severity label */}
-          <div className="flex justify-center">
-            <Badge
-              variant={severity === 'calm' || severity === 'normal' ? 'success' : 'warning'}
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center"
-            >
-              <span style={{ color: SEVERITY_COLORS[severity] }}>
-                {t(`widget.drivingDynamics.severity.${severity}`, severity.charAt(0).toUpperCase() + severity.slice(1))}
-              </span>
-            </Badge>
-          </div>
-
-          {/* Wide: acceleration distribution histogram */}
-          {isWide && histogramData.length > 0 && (
-            <div className="flex-1 min-h-0">
-              <p className="text-[10px] text-[var(--text-muted)] mb-1">
-                {t('widget.drivingDynamics.distribution', 'G-Force Distribution')}
-              </p>
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={histogramData} margin={{ top: 4, right: 4, bottom: 0, left: -10 }}>
-                  {chartGrid}
-                  <XAxis dataKey="range" tick={axisTickSm} />
-                  <YAxis tick={axisTick} allowDecimals={false} />
-                  <Tooltip
-                    contentStyle={{ background: 'rgba(15,23,42,0.95)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, fontSize: 11 }}
-                    labelFormatter={(v) => `${v}g`}
-                  />
-                  <Bar dataKey="count" fill={palette.series[0]} radius={[2, 2, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+          {!isCompact && <div className="shrink-0"><WidgetStatGrid stats={peakStats} cols={3} /></div>}
+          {isWide && (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <SourceContent
+                state={sourceBoundaryState(distributionTrust, histogram.length > 0)}
+                label={t("widget.drivingDynamics.distribution", "G-force distribution")}
+                emptyMessage={t("widget.drivingDynamics.distributionEmpty", "No acceleration samples yet")}
+                errorMessage={t("widget.drivingDynamics.distributionError", "Acceleration distribution unavailable")}
+                error={distributionTrust.fatalError}
+                errorRecovery={{ onRetry: () => { void distribution.refetch(); } }}
+                emptyRecovery={{ action: { label: t("common.refresh", "Refresh"), onClick: () => { void distribution.refetch(); } } }}
+              >
+                <EmbeddedChart
+                  title={t("widget.drivingDynamics.distribution", "G-force distribution")}
+                  ariaLabel={t("widget.drivingDynamics.distributionAria", "Distribution of observed acceleration magnitudes")}
+                  data={histogram}
+                  dataColumns={[
+                    { key: "range", label: t("widget.drivingDynamics.gForce", "G-force") },
+                    { key: "count", label: t("widget.drivingDynamics.samples", "Samples") },
+                  ]}
+                  className="h-full min-h-0"
+                >
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={histogram} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+                      {chartGrid}
+                      <XAxis dataKey="range" tick={axisTickSm} tickLine={false} axisLine={false} />
+                      <YAxis width={axisWidth} allowDecimals={false} tick={axisTickSm} tickLine={false} axisLine={false} />
+                      <Tooltip content={<ChartTooltip />} />
+                      <Bar dataKey="count" name={t("widget.drivingDynamics.samples", "Samples")} fill={palette.primary} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </EmbeddedChart>
+              </SourceContent>
             </div>
           )}
         </div>
       ) : (
         <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
           icon={<Gauge className="h-5 w-5" />}
-          message={t('widget.drivingDynamics.noData', 'No dynamics data')}
+          message={t("widget.drivingDynamics.noData", "No dynamics data")}
           className="py-4"
         />
       )}

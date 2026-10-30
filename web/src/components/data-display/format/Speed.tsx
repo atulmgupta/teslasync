@@ -1,11 +1,11 @@
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 import { convertSpeedFromSI } from '@/lib/unitConversion';
 
 interface SpeedProps {
-  /** Canonical input in mph. */
+  /** Caller-supplied speed in mph. Normalised to SI m/s before display. */
   mph?: number | null;
-  /** Alternative input in km/h; converted to mph before display. */
+  /** Alternative caller-supplied speed in km/h. Normalised to SI m/s before display. */
   kmh?: number | null;
   precision?: number;
   className?: string;
@@ -13,28 +13,31 @@ interface SpeedProps {
 
 /**
  * Speed renderer that respects the user's metric/imperial preference.
- * Hover title shows the raw caller-supplied value with its source unit.
+ * Hover title shows the source-unit value at the requested display precision.
  */
 export function Speed({ mph, kmh, precision, className }: SpeedProps) {
+  const { fmtNumber } = useNumberFormatting();
   const { unitPrefs } = useUnits();
   const speedUnit = unitPrefs.speed;
-  const toSpeedDisplay = (value: number) => convertSpeedFromSI(value, unitPrefs.speed);
+  const toSpeedDisplay = (mps: number) => convertSpeedFromSI(mps, unitPrefs.speed);
 
-  let sourceMph: number | null = null;
+  // `sourceMps` holds the caller value normalised to SI meters-per-second — the
+  // unit `convertSpeedFromSI` expects — regardless of which input prop was used.
+  let sourceMps: number | null = null;
   let title: string | undefined;
   if (mph != null && Number.isFinite(mph)) {
-    sourceMph = mph * 0.44704;
-    title = `${mph.toFixed(1)} mph`;
+    sourceMps = mph * 0.44704;
+    title = `${fmtNumber(mph, precision)} mph`;
   } else if (kmh != null && Number.isFinite(kmh)) {
-    sourceMph = (kmh * 1000) / 3600;
-    title = `${kmh.toFixed(1)} km/h`;
+    sourceMps = (kmh * 1000) / 3600;
+    title = `${fmtNumber(kmh, precision)} km/h`;
   }
 
-  if (sourceMph == null) {
+  if (sourceMps == null) {
     return <span className={className}>—</span>;
   }
 
-  const display = fmtNumber(toSpeedDisplay(sourceMph), precision);
+  const display = fmtNumber(toSpeedDisplay(sourceMps), precision);
   return (
     <span className={className} title={title}>
       {display} {speedUnit}

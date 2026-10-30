@@ -15,7 +15,8 @@ import { useTranslation } from 'react-i18next'
 
 import { AIFeatureCard } from '@/components/ai/AIFeatureCard'
 import { withAiFeature } from '@/components/ai/withAiFeature'
-import { Button } from '@/components/ui'
+import { Button } from '@/components/ui/Button'
+import { Text } from '@/components/ui/Typography'
 import type { AiStreamEvent } from '@/hooks/useAiStream'
 import { useAiStream } from '@/hooks/useAiStream'
 
@@ -151,10 +152,29 @@ function InnerSection({
     }
   }, [])
 
+  // Stable content keys used both as the stream's scopeKey and by the
+  // local proposal-clearing cleanup below. Keyed on CONTENT, not
+  // array *reference*: parents routinely pass a freshly built array
+  // on every render (e.g. `severities={filters.severities}` or
+  // `ruleIds={selected.map(...)}`). Depending on the raw arrays would
+  // treat every unrelated parent re-render as a scope change. Mirrors
+  // the ruleIdsKey pattern in AICrossRuleConflictDetection.
+  const severitiesKey = useMemo(
+    () => (severities ?? []).join(','),
+    [severities],
+  )
+  const ruleIdsKey = useMemo(() => (ruleIds ?? []).join(','), [ruleIds])
+
   const stream = useAiStream({
     url: '/ai/alerts/inbox/categorize',
     body,
     onEvent: handleEvent,
+    // AI-01: the inbox filter scope (vehicle + window + severities +
+    // rule ids) is part of stream identity — changing any of them
+    // aborts an in-flight categorization and clears the stream's own
+    // completed output in addition to the local `proposal` state
+    // cleared below.
+    scopeKey: `${vehicleId ?? ''}:${windowDays ?? ''}:${severitiesKey}:${ruleIdsKey}`,
   })
 
   // Pull cancel out so the cleanup effect's deps stay narrow.
@@ -165,16 +185,17 @@ function InnerSection({
   // the captured proposal mid-stream.
   const { cancel: cancelStream } = stream
 
-  // Cancel + reset whenever the inbox scope changes so a stale
-  // stream from a previous filter cannot bleed proposals into the
-  // current view. Dedicated effect so the cleanup deps stay
-  // explicit and easy to audit.
+  // Reset the locally-captured proposal whenever the inbox scope
+  // changes so a stale proposal from a previous filter cannot bleed
+  // into the current view. The stream's own text/activity/usage
+  // reset is now handled by useAiStream's scopeKey above;
+  // cancelStream() here only covers unmount.
   useEffect(() => {
     return () => {
       cancelStream()
       setProposal(null)
     }
-  }, [vehicleId, windowDays, severities, ruleIds, cancelStream])
+  }, [vehicleId, windowDays, severitiesKey, ruleIdsKey, cancelStream])
 
   const isBusy = stream.state === 'streaming' || stream.state === 'paused-confirm'
 
@@ -222,7 +243,7 @@ function InnerSection({
       )}
       description={t(
         'notifications.inbox.aiCategorize.description',
-        'Bucket recent alerts into categories from your inbox history. Descriptive replay only — review before applying.',
+        'Suggest categories through a separate recent-history request using the vehicle, severity, and rule filters supplied to this panel. The inbox or archive view and exact workspace date bounds do not filter this request; it uses its own lookback window (7 days by default). Review the proposal before applying its rule IDs as an inbox filter; this does not save categories or archive notifications.',
       )}
       buttonLabel={t(
         'notifications.inbox.aiCategorize.suggestButton',
@@ -252,23 +273,25 @@ function InnerSection({
               )}
             </Button>
           </div>
-          <div className="rounded-md border border-emerald-300/30 bg-emerald-300/5 p-3 text-sm text-emerald-300">
-            <div className="font-medium">
+          <div className="min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3">
+            <Text as="p" variant="bodySm">
               {t(
                 'notifications.inbox.aiCategorize.previewLabel',
                 'Proposed categories (review before applying):',
               )}
-            </div>
+            </Text>
             <ul className="mt-2 flex flex-wrap gap-2">
               {proposal.map((bucket) => (
                 <li
                   key={bucket.category}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/30 bg-emerald-300/10 px-2.5 py-1 text-xs font-medium text-emerald-300"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1"
                   data-testid={`ai-feature-inbox-auto-categorization-bucket-${bucket.category}`}
                 >
-                  <span>{bucket.category}</span>
-                  <span className="text-emerald-300/70">·</span>
-                  <span>{bucket.count}</span>
+                  <Text variant="bodySm" className="min-w-0 break-words [overflow-wrap:anywhere]">{bucket.category}</Text>
+                  <Text variant="caption" aria-hidden="true">
+                    ·
+                  </Text>
+                  <Text variant="bodySm" className="shrink-0 tabular-nums">{bucket.count}</Text>
                 </li>
               ))}
             </ul>

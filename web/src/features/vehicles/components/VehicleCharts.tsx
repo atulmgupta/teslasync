@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ChartTooltip,
-  AREA_DEFAULTS, areaGradient,
+  AREA_DEFAULTS, areaGradient, EmbeddedChart,
 } from '@/components/charts'
 import { Navigation, Activity, Car, Settings } from 'lucide-react'
 import {
@@ -16,11 +16,13 @@ import { FadeIn } from '@/components/motion/FadeIn'
 import { MetricCard } from '@/components/data-display/MetricCard'
 import { useUnits } from '@/hooks/useUnits'
 import { cleanNil } from '@/lib/cleanNil'
-import { fmtNumber } from '@/lib/numberFormat'
+import { isFiniteNumber } from '@/lib/numberFormat'
 import { formatTime } from '@/lib/dateFormat'
 import { parseSettingEnum } from '@/lib/parseSettingEnum'
 import type { VehicleState, Position, VehicleConfigSnapshot, UserPreferenceSnapshot } from '@/api/types'
-import { convertSpeedFromSI } from '@/lib/unitConversion';
+import { convertSpeedFromSI } from '@/lib/unitConversion'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { CHART_COLORS } from '@/lib/colors';
 
 interface VehicleChartsProps {
   state: VehicleState
@@ -35,38 +37,60 @@ export function VehicleCharts({
   vehicleConfigData,
   userPrefData,
 }: VehicleChartsProps) {
+  const { fmtNumber, precision: displayPrecision, locale: displayLocale } = useNumberFormatting();
   const { t } = useTranslation()
-  const { unitPrefs } = useUnits();
-  const speedUnit = unitPrefs.speed;
-  const toSpeedDisplay = (value: number) => convertSpeedFromSI(value, unitPrefs.speed);
+  const { unitPrefs } = useUnits()
+  const speedUnit = unitPrefs.speed
+  const toSpeedDisplay = useCallback(
+    (value: number) => convertSpeedFromSI(value, speedUnit),
+    [speedUnit],
+  )
   const [mapStyle, setMapStyle] = useState<MapStyle>('dark')
 
-  const trail: LatLngExpression[] =
-    positions
-      ?.filter((p) => p.latitude && p.longitude)
-      .map((p) => [p.latitude, p.longitude] as LatLngExpression) ?? []
+  // GPS trail for the polyline. `(0, 0)` is Tesla's "no fix yet" placeholder
+  // (and any nullish / NaN coord is unusable), so both axes must be truthy.
+  const trail = useMemo<LatLngExpression[]>(
+    () =>
+      (positions ?? [])
+        .filter((p) => p.latitude && p.longitude)
+        .map((p) => [p.latitude, p.longitude] as LatLngExpression),
+    [positions],
+  )
 
-  const batteryData =
-    positions
-      ?.map((p) => ({
-        time: formatTime(p.ts),
-        speed: p.speed_mph != null ? toSpeedDisplay(p.speed_mph) : null,
-      }))
-      .reverse() ?? []
+  // Speed series for the area chart, oldest → newest (left → right). A
+  // non-finite `speed_mph` (null, NaN, ±Infinity) becomes a gap rather than a
+  // `NaN` datum that would poison the axis domain.
+  const speedSeries = useMemo(
+    () =>
+      (positions ?? [])
+        .map((p) => ({
+          time: formatTime(p.ts),
+          speed: isFiniteNumber(p.speed_mph) ? toSpeedDisplay(p.speed_mph) : null,
+        }))
+        .reverse(),
+    [positions, toSpeedDisplay, displayPrecision, displayLocale],
+  )
+
+  const hasSpeedData = useMemo(() => speedSeries.some((d) => d.speed != null), [speedSeries])
+  const hasLocation = Boolean(state.latitude && state.longitude)
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Live Map */}
-      {state.latitude && state.longitude && (
+      {hasLocation && (
         <FadeIn delay={0.15}>
           <GlassPanel className="overflow-hidden h-full">
             <div className="p-4 pb-0">
               <h3 className="section-title flex items-center gap-2 mb-3">
-                <Navigation className="h-4 w-4 text-cyan-300" />{' '}
+                <Navigation className="h-4 w-4 text-cyan-300" aria-hidden="true" />{' '}
                 {t('common.location', 'Location')}
               </h3>
             </div>
-            <div className="h-72 relative">
+            <div
+              className="h-72 relative"
+              role="region"
+              aria-label={t('vehicles.detail.locationMapLabel', 'Vehicle location map')}
+            >
               <MapLayerSwitcher current={mapStyle} onChange={setMapStyle} />
               <MapContainer
                 center={[state.latitude, state.longitude]}
@@ -80,13 +104,13 @@ export function VehicleCharts({
                 {trail.length > 1 && (
                   <Polyline
                     positions={trail}
-                    pathOptions={{ color: '#00f0ff', weight: 3, opacity: 0.6 }}
+                    pathOptions={{ color: CHART_COLORS[0], weight: 3, opacity: 0.6 }}
                   />
                 )}
               </MapContainer>
             </div>
             <div className="p-3 text-center">
-              <p className="text-[10px] text-[var(--text-muted)] font-mono">
+              <p className="text-2xs text-[var(--text-muted)] font-mono">
                 {fmtNumber(state.latitude)}, {fmtNumber(state.longitude)}
               </p>
             </div>
@@ -99,33 +123,35 @@ export function VehicleCharts({
         <FadeIn delay={0.18}>
           <GlassPanel className="p-5">
             <h3 className="section-title mb-4 flex items-center gap-2">
-              <Car className="h-4 w-4 text-neon-purple" />
-              {t('common.vehicleConfig', 'Vehicle Configuration')}
+              <Car className="h-4 w-4 text-purple-300" aria-hidden="true" />
+              {t('common.vehicleConfig', 'Vehicle configuration')}
             </h3>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {[
-                { label: 'Model', value: cleanNil(vehicleConfigData.car_type) },
-                { label: 'Trim', value: cleanNil(vehicleConfigData.trim) },
-                { label: 'Color', value: cleanNil(vehicleConfigData.exterior_color) },
-                { label: 'Roof', value: cleanNil(vehicleConfigData.roof_color) },
-                { label: 'Wheels', value: cleanNil(vehicleConfigData.wheel_type) },
-                { label: 'Firmware', value: cleanNil(vehicleConfigData.version) },
-                { label: 'Name', value: cleanNil(vehicleConfigData.vehicle_name) },
-                { label: 'Charge Port', value: cleanNil(vehicleConfigData.charge_port) },
+                { label: t('vehicles.detail.config.model', 'Model'), value: cleanNil(vehicleConfigData.car_type) },
+                { label: t('vehicles.detail.config.trim', 'Trim'), value: cleanNil(vehicleConfigData.trim) },
+                { label: t('vehicles.detail.config.color', 'Color'), value: cleanNil(vehicleConfigData.exterior_color) },
+                { label: t('vehicles.detail.config.roof', 'Roof'), value: cleanNil(vehicleConfigData.roof_color) },
+                { label: t('vehicles.detail.config.wheels', 'Wheels'), value: cleanNil(vehicleConfigData.wheel_type) },
+                { label: t('vehicles.detail.config.firmware', 'Firmware'), value: cleanNil(vehicleConfigData.version) },
+                { label: t('vehicles.detail.config.name', 'Name'), value: cleanNil(vehicleConfigData.vehicle_name) },
+                { label: t('vehicles.detail.config.chargePort', 'Charge port'), value: cleanNil(vehicleConfigData.charge_port) },
                 {
-                  label: 'Rear Heaters',
+                  label: t('vehicles.detail.config.rearHeaters', 'Rear heaters'),
                   value: cleanNil(vehicleConfigData.rear_seat_heaters),
                 },
                 {
-                  label: 'Efficiency',
+                  label: t('vehicles.detail.config.efficiency', 'Efficiency'),
                   value: cleanNil(vehicleConfigData.efficiency_package),
                 },
                 {
-                  label: 'Sunroof',
-                  value: cleanNil(vehicleConfigData.sunroof_installed) || 'Not Installed',
+                  label: t('vehicles.detail.config.sunroof', 'Sunroof'),
+                  value:
+                    cleanNil(vehicleConfigData.sunroof_installed) ||
+                    t('vehicles.detail.config.notInstalled', 'Not installed'),
                 },
                 {
-                  label: t('vehicles.detail.europeVehicle', 'Europe Vehicle'),
+                  label: t('vehicles.detail.europeVehicle', 'Europe vehicle'),
                   value:
                     vehicleConfigData.europe_vehicle != null
                       ? vehicleConfigData.europe_vehicle
@@ -134,7 +160,7 @@ export function VehicleCharts({
                       : '—',
                 },
                 {
-                  label: t('vehicles.detail.rhd', 'Right-Hand Drive'),
+                  label: t('vehicles.detail.rhd', 'Right-hand drive'),
                   value:
                     vehicleConfigData.right_hand_drive != null
                       ? vehicleConfigData.right_hand_drive
@@ -143,36 +169,38 @@ export function VehicleCharts({
                       : '—',
                 },
                 {
-                  label: 'Remote Start',
+                  label: t('vehicles.detail.config.remoteStart', 'Remote start'),
                   value:
                     vehicleConfigData.remote_start_enabled != null
                       ? vehicleConfigData.remote_start_enabled
-                        ? 'Active'
-                        : 'Off'
+                        ? t('vehicles.detail.config.active', 'Active')
+                        : t('vehicles.detail.config.off', 'Off')
                       : '—',
                 },
                 {
-                  label: 'Offroad Lightbar',
+                  label: t('vehicles.detail.config.offroadLightbar', 'Offroad lightbar'),
                   value:
                     vehicleConfigData.offroad_lightbar_present != null
                       ? vehicleConfigData.offroad_lightbar_present
-                        ? 'Present'
-                        : 'No'
+                        ? t('vehicles.detail.config.present', 'Present')
+                        : t('common.no', 'No')
                       : '—',
                 },
                 {
-                  label: 'SW Update',
-                  value: cleanNil(vehicleConfigData.software_update_version) || 'None',
+                  label: t('vehicles.detail.config.swUpdate', 'SW update'),
+                  value:
+                    cleanNil(vehicleConfigData.software_update_version) ||
+                    t('vehicles.detail.config.none', 'None'),
                 },
                 {
-                  label: 'SW Download',
+                  label: t('vehicles.detail.config.swDownload', 'SW download'),
                   value:
                     vehicleConfigData.software_update_download_pct != null
                       ? `${vehicleConfigData.software_update_download_pct}%`
                       : '—',
                 },
                 {
-                  label: 'SW Install',
+                  label: t('vehicles.detail.config.swInstall', 'SW install'),
                   value:
                     vehicleConfigData.software_update_install_pct != null
                       ? `${vehicleConfigData.software_update_install_pct}%`
@@ -191,44 +219,46 @@ export function VehicleCharts({
         <FadeIn delay={0.19}>
           <GlassPanel className="p-5">
             <h3 className="section-title mb-4 flex items-center gap-2">
-              <Settings className="h-4 w-4 text-neon-amber" />
-              {t('common.carPreferences', 'Car Display Preferences')}
+              <Settings className="h-4 w-4 text-amber-300" aria-hidden="true" />
+              {t('common.carPreferences', 'Car display preferences')}
             </h3>
-            <p className="text-[10px] text-[var(--text-muted)] mb-3">
-              These are your vehicle&apos;s display settings — you can sync your app to match
-              them from the Settings page.
+            <p className="text-2xs text-[var(--text-muted)] mb-3">
+              {t(
+                'vehicles.detail.prefs.intro',
+                "These are your vehicle's display settings — you can sync your app to match them from the settings page.",
+              )}
             </p>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
               {[
                 {
-                  label: 'Distance',
+                  label: t('vehicles.detail.prefs.distance', 'Distance'),
                   value: parseSettingEnum(userPrefData.setting_distance_unit, 'distance'),
                 },
                 {
-                  label: 'Temperature',
+                  label: t('vehicles.detail.prefs.temperature', 'Temperature'),
                   value: parseSettingEnum(
                     userPrefData.setting_temperature_unit,
                     'temperature',
                   ),
                 },
                 {
-                  label: 'Charge Unit',
+                  label: t('vehicles.detail.prefs.chargeUnit', 'Charge unit'),
                   value: parseSettingEnum(userPrefData.setting_charge_unit, 'charge'),
                 },
                 {
-                  label: 'Tire Pressure',
+                  label: t('vehicles.detail.prefs.tirePressure', 'Tire pressure'),
                   value: parseSettingEnum(
                     userPrefData.setting_tire_pressure_unit,
                     'pressure',
                   ),
                 },
                 {
-                  label: '24h Time',
+                  label: t('vehicles.detail.prefs.time24h', '24h time'),
                   value:
                     userPrefData.setting_24hr_time != null
                       ? userPrefData.setting_24hr_time
-                        ? 'Yes'
-                        : 'No'
+                        ? t('common.yes', 'Yes')
+                        : t('common.no', 'No')
                       : '—',
                 },
               ].map((item) => (
@@ -243,34 +273,41 @@ export function VehicleCharts({
       <FadeIn delay={0.2}>
         <GlassPanel className="p-6 h-full">
           <h3 className="section-title mb-4 flex items-center gap-2">
-            <Activity className="h-4 w-4 text-neon-cyan" />
-            {t('common.speedHistory', 'Speed History')}
+            <Activity className="h-4 w-4 text-cyan-300" aria-hidden="true" />
+            {t('common.speedHistory', 'Speed history')}
           </h3>
-          {batteryData.length > 0 ? (
+          {hasSpeedData ? (
             <div className="h-64">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={batteryData}>
-                  {areaGradient('vehicleSpeedGrad', '#00f0ff', 0.1)}
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    stroke="var(--glass-border)"
-                    strokeOpacity={0.4}
-                  />
-                  <XAxis
-                    dataKey="time"
-                    tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
-                  />
-                  <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 11 }} />
-                  <Tooltip content={<ChartTooltip />} />
-                  <Area
-                    {...AREA_DEFAULTS}
-                    dataKey="speed"
-                    stroke="#00f0ff"
-                    fill="url(#vehicleSpeedGrad)"
-                    name={`Speed ${speedUnit}`}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+              {/* chart-a11y:no-table live telemetry speed series — variable-length continuous signal, not tabular */}
+              <EmbeddedChart
+                title={t('common.speedHistory', 'Speed history')}
+                ariaLabel={t('vehicles.detail.speedHistoryAria', 'Vehicle speed history area chart')}
+                fluid
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={speedSeries}>
+                    {areaGradient('vehicleSpeedGrad', CHART_COLORS[0], 0.1)}
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      stroke="var(--glass-border)"
+                      strokeOpacity={0.4}
+                    />
+                    <XAxis
+                      dataKey="time"
+                      tick={{ fill: 'var(--text-muted)', fontSize: 11 }}
+                    />
+                    <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 11 }} />
+                    <Tooltip content={<ChartTooltip />} />
+                    <Area
+                      {...AREA_DEFAULTS}
+                      dataKey="speed"
+                      stroke={CHART_COLORS[0]}
+                      fill="url(#vehicleSpeedGrad)"
+                      name={t('vehicles.detail.speedSeries', 'Speed {{unit}}', { unit: speedUnit })}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
             </div>
           ) : (
             <div className="h-64 flex items-center justify-center">

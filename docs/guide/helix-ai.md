@@ -30,11 +30,11 @@ walks every feature in the registry and asserts each off-mode contract.
 
 | Surface | Route | Description |
 |---|---|---|
-| Helix Chat | `/chatbot` | Conversational assistant with tool-use over your fleet data |
-| AI Settings | `/settings/ai` | Per-feature toggles, provider config, usage card, redaction controls, restore panel |
+| Helix Chat | `/chatbot` | Evidence-first fleet agent with cross-domain tool use, app knowledge retrieval, and visible provenance |
+| AI Settings | `/settings/ai` | Per-feature toggles, provider config, today's usage and seven-day per-feature spend, restore panel |
 | Inline widgets | various pages | 55+ `AI*.tsx` widgets, each gated by `withAiFeature` |
 
-## The 54 user features
+## The 56 user features
 
 Grouped by intent. Every feature has a stable kebab-case ID; toggle each in
 Settings → AI.
@@ -108,6 +108,8 @@ Settings → AI.
 | `suggest-new-geofences` | Suggest new geofences from clusters |
 | `auto-name-unnamed-locations` | Name locations from context |
 | `auto-trip-naming` | Name trips from route + endpoints |
+| `alert-message-template-suggestion` | Propose a notification message template for Alert Studio |
+| `alert-pack-builder` | Propose a goal-based custom Alert Pack |
 
 ### Multimodal & misc
 
@@ -143,9 +145,55 @@ plus a `mock` adapter for tests:
 | Adapter | Use cases |
 |---|---|
 | `openai` | OpenAI hosted models (gpt-4o, gpt-4o-mini, gpt-4.1, …) |
-| `azure` | Azure OpenAI deployments (same protocol, different auth + URLs) |
+| `azure` | Microsoft Foundry **OpenAI v1 only** (`{resource}.services.ai.azure.com/openai/v1` or `{resource}.openai.azure.com/openai/v1`). Select Auto, Chat Completions, or Responses. No model-name routing or older API surfaces. |
 | `anthropic` | Claude models (Sonnet, Opus, Haiku, …) |
 | `ollama` | Self-hosted models via [Ollama](https://ollama.com) — fully local |
+
+Set **Deployment name** to the exact portal deployment name. The optional
+**Embedding deployment name** is independent of the chat deployment. Both use
+the same Foundry v1 base URL and API key; the persisted provider key remains
+`azure`, so existing credentials and feature-provider selections are preserved.
+Resource-root URLs automatically receive `/openai/v1`; `/models`, deployment-path
+URLs, queries, and other API paths are rejected rather than routed elsewhere.
+
+**API protocol** defaults to **Auto**: Chat Completions first, then one Responses
+attempt only on structured operation-not-supported / not-found errors.
+**Chat Completions** and **Responses** call only the selected API, without fallback.
+The selection is persisted as `api_protocol` (`auto`, `chat_completions`, or
+`responses`) and is used by validation and Helix Chat/Stream identically.
+Embeddings always call `/openai/v1/embeddings`, regardless of chat protocol.
+
+**Existing configuration migration:** obsolete `flavor`, `api_version`,
+`deployment`, and `embedding_deployment` fields are not part of the adapter.
+For entries without `api_protocol`, the configuration-read boundary promotes a previously effective chat deployment
+override into `model` (a stale override from a Foundry-flavor entry
+is ignored, preserving its existing model identity). An embedding override is
+promoted into `embedding_model`. The settings form displays these effective
+names and removes obsolete keys on Save. Modern entries with `api_protocol`
+ignore obsolete override keys. No legacy routes or model-specific
+heuristics remain. Review the visible names and endpoint before saving.
+
+Validate uses a 30-second timeout and an explicit
+1,024-output-token Azure probe budget (including reasoning tokens). Normal
+requests keep their caller-supplied token budget.
+
+Auto makes at most two attempts and never changes the configured API base.
+Authentication, rate-limit, server, and token-budget failures do not
+trigger fallback; if both protocols fail, both errors are retained.
+The dispatcher does not replay a finalized Azure failure as another Chat call.
+Responses requests send `store: false` and replay tool calls/results, encrypted
+reasoning items, and assistant message phases explicitly between tool turns.
+Opaque continuation state is kept only in memory, not serialized into saved
+history or client responses. Existing content redaction still applies.
+Responses fallback streaming is **buffered**, not token-by-token SSE: Helix
+receives text/tool chunks followed by one terminal event after completion.
+Failed, incomplete, refused, and empty Responses results are errors, not success.
+Chat Completions also rejects malformed/empty completions and unfinished streams;
+truncated or filtered tool calls are never executed. Cancellation closes the
+upstream stream, including when the downstream client stops accepting output.
+
+Protocol references: [Azure Responses API](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses)
+and [Azure OpenAI v1 lifecycle](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle).
 
 ### Per-feature provider selection
 
@@ -157,6 +205,14 @@ Provider choice resolves with this precedence (highest wins):
 3. **No provider** — the feature stays off.
 
 See `ResolveProviderName` in `internal/ai/provider/config.go`.
+
+Settings → AI shows audited per-feature calls, input/output tokens, and estimated
+cost over the last seven days, ordered by cost. The daily cost cap, when set,
+applies to **all** Helix calls combined; feature toggles are opt-ins, not
+individual cost caps. Provider/model labels come from the latest matching call
+among the 50 most recent audited calls, not from the seven-day aggregates.
+Features without such a recent call have no provider/model attribution in
+this view. Usage queries are disabled while Helix is off.
 
 ### Decorator chain
 
@@ -186,6 +242,77 @@ Features marked `NeedsRAG=true` in the registry retrieve relevant chunks from
 the `pgvector` index before calling the provider. The chunk store and the
 embedding model are configurable; see `internal/ai/rag/`.
 
+Helix Chat uses an embedded corpus of maintained TeslaSync documentation. A
+local BM25-style retriever ranks that corpus in process, so product questions
+remain grounded without provider embeddings, a populated `pgvector` index, or
+the separate `rag-help` feature toggle. Retrieved passages include source
+paths that Chat can cite in its answer.
+
+## Grounding and evidence
+
+Every strategy runs under the shared Helix intelligence contract. It requires
+fleet-specific factual claims to come from tool results or context supplied in
+the current run, while preserving the output format requested by each feature.
+Helix calls out missing, stale, sparse, or conflicting evidence instead of
+filling gaps from model priors. It provides concise rationale, not hidden
+chain-of-thought.
+
+The shared streaming UI retains a privacy-safe execution trail: tool name,
+running/succeeded/unavailable status, successful source count, and terminal
+token usage. Tool arguments and raw result payloads are deliberately excluded
+from this shared metadata because they can contain locations, VINs, or other
+fleet details.
+
+Helix Chat can discover safe vehicle summaries and use all twelve core
+read-only fleet tools: vehicle state and location, battery status, drives and
+drive detail, charging sessions and charge detail, active and recent alerts,
+geofences, and period efficiency. It can chain these sources for cross-domain
+analysis. Questions about TeslaSync itself use the chatbot-scoped application
+knowledge retriever and cite only sources returned by retrieval.
+
+## Response voice and evaluations
+
+Every language-producing Helix surface follows one voice contract: warm,
+observant, and precise. Responses lead with the most useful supported
+observation, fit their shape to the question, and stay honest about what
+TeslaSync knows. Grounded semantics always win over style — a pretty sentence
+with an invented fact fails review, and so does technically valid monotony.
+
+Severity and surface set the tone, never the other way around:
+
+- Informational moments may be memorable and specific to the event.
+- Warnings stay sharp and restrained; critical conditions stay urgent but calm,
+  with the condition unmistakable and a safe next step where one exists.
+- Safety, compact (voice/watch), and privacy-control surfaces keep their exact
+  meaning and length contracts; no jokes soften warnings and no desktop
+  narrative formatting leaks into glanceable surfaces.
+- Builders and other proposal surfaces put personality in the explanation only:
+  the structured draft the user reviews stays exact.
+
+When AI is off or a feature is disabled, the deterministic baseline remains the
+product: template digests, manual Alert Studio forms, typed search filters, and
+the existing CRUD pages. AI panels are absent from the DOM; AI routes return
+404; background jobs and push fan-out stay gated.
+
+Response quality is verified two ways. Deterministic checks (always runnable
+offline) assert tool sequencing, schema/placeholder validity, scope bindings,
+redaction, and that each `goldens.yaml` evaluates the production prompt it is
+pinned to (see `TestGoldenPromptMatchesProduction` in every strategy test):
+
+```bash
+go test ./internal/ai/... ./cmd/ai-eval/...
+go run ./cmd/ai-eval --all            # canned mock provider, zero network egress
+go run ./cmd/ai-eval --feature digest-narration
+go run ./tools/aivet                  # registry / route / guard coverage
+```
+
+Editorial quality (grounding, relevance, tone, concision, creative variety) is
+scored per-feature by the `judge_rubric` blocks in each `goldens.yaml`, either
+by the LLM judge (`ai-eval --all --judge`, needs `JUDGE_PROVIDER` +
+`JUDGE_API_KEY`) or by human review of before/after outputs on the same
+fixture. Canned fixtures prove deterministic contracts only — hand-authored
+fixture prose is never evidence that a live model writes well.
+
 ## Tools (function calling)
 
 Features marked `NeedsTools=true` can invoke functions on the server. The tool
@@ -199,12 +326,16 @@ registry lives at `internal/ai/tools/`:
 - Multiple tool calls per assistant turn are supported (OpenAI, Azure, and
   Anthropic all allow it). Every call is round-tripped through the
   conversation history so the next turn sees the result.
+- Provider-specific streaming fragments are assembled into complete,
+  schema-valid tool calls before execution. Partial JSON never reaches a tool.
 
 ## Streaming
 
 Features marked `NeedsStream=true` deliver tokens through SSE via the
-provider's streaming endpoint. The shared streaming layer lives at
-`internal/ai/stream/`.
+provider's streaming endpoint. Deltas are forwarded as they arrive rather than
+materializing a complete response and replaying it as one chunk. A stream that
+closes without a terminal frame is reported as incomplete. The shared
+streaming layer lives at `internal/ai/stream/`.
 
 ## Audit, usage, cost
 
@@ -242,8 +373,10 @@ The contract is:
 2. Implement the backend strategy under
    `internal/ai/strategies/<feature-id>/strategy.go` with a `goldens.yaml`
    fixture set.
-3. Wire the handler under `internal/api/ai_<feature_id>_handler.go` and
-   mount it inside `internal/api/ai_routes.go` using
+3. Wire the handler in its carved subpackage at
+   `internal/api/ai<slug>/handler.go` (one directory per feature, e.g.
+   `internal/api/aialerttune/handler.go`) and mount it inside
+   `internal/api/ai_routes.go` using
    `g.Wrap("<feature-id>", handler)`.
 4. Add the React component under `web/src/components/ai/AI<FeatureName>.tsx`
    wrapped with `withAiFeature('<feature-id>')`.

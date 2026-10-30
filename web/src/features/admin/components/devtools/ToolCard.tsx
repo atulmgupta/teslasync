@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { GlassPanel } from '@/components/ui'
+import { GlassPanel, PanelTitle, HelperText } from '@/components/ui'
 import { cn } from '@/lib/cn'
 import { ICON_COLOR_MAP } from './constants'
 
@@ -15,12 +15,15 @@ export function ToolCard({ icon: Icon, color, title, description, children }: To
   return (
     <GlassPanel className="p-5">
       <div className="mb-4 flex items-start gap-3">
-        <div className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', ICON_COLOR_MAP[color] ?? ICON_COLOR_MAP.cyan)}>
+        <div
+          aria-hidden="true"
+          className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', ICON_COLOR_MAP[color] ?? ICON_COLOR_MAP.cyan)}
+        >
           <Icon className="h-5 w-5" />
         </div>
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-white">{title}</h3>
-          <p className="text-xs text-[var(--text-secondary)]">{description}</p>
+          <PanelTitle>{title}</PanelTitle>
+          <HelperText>{description}</HelperText>
         </div>
       </div>
       {children}

@@ -1,25 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { IconButton } from '@/components/ui/IconButton';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Moon, Plus, Trash2, Pencil, X, Check } from 'lucide-react'
 import {
   GlassPanel,
   IconBox,
   Button,
+  ConfirmDialog,
+  ErrorText,
+  PanelTitle,
+  Heading,
+  HelperText,
+  Text,
   Toggle,
   Badge,
   Input,
   Select,
   type SelectOption,
 } from '@/components/ui'
-import { Spinner, EmptyState } from '@/components/feedback'
+import { ListSkeleton, EmptyState } from '@/components/feedback'
+import { VisuallyHidden } from '@/components/a11y'
 import { FadeIn } from '@/components/motion'
-import { useToast } from '@/components/feedback/Toast'
+import { SourceContent } from '@/components/layout'
+import { deriveDataState } from '@/api/dataState'
+import { useConfirm } from '@/hooks/useConfirm'
+import { useDiscardChangesGuard } from '@/hooks/useDiscardChangesGuard'
 import {
   useQuietHours,
   useSaveQuietHours,
   useDeleteQuietHours,
 } from '@/api/hooks/useNotifications'
 import type { QuietHoursWindow, QuietHoursWindowInput } from '@/api/hooks/useNotifications'
+import {browserTimeZone} from '@/lib/dateFormat'
+import {supportedTimeZones} from '@/lib/dateConvert'
 
 // Quiet hours / Do-Not-Disturb settings panel.
 //
@@ -71,17 +84,11 @@ function makeDraft(initial?: QuietHoursWindow): DraftWindow {
       bypass_severities: initial.bypass_severities ?? [],
     }
   }
-  let tz = 'UTC'
-  try {
-    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-  } catch {
-    tz = 'UTC'
-  }
   return {
     enabled: true,
     start_local: '23:00',
     end_local: '07:00',
-    timezone: tz,
+    timezone: browserTimeZone(),
     weekdays: ALL_WEEKDAYS,
     bypass_severities: [...DEFAULT_BYPASS],
   }
@@ -105,13 +112,9 @@ function listTimezones(currentTz: string): SelectOption[] {
     'Australia/Sydney',
   ]
   let zones: string[] = fallback
-  const intlAny = Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
-  if (typeof intlAny.supportedValuesOf === 'function') {
-    try {
-      zones = intlAny.supportedValuesOf('timeZone')
-    } catch {
-      zones = fallback
-    }
+  const runtimeZones = supportedTimeZones()
+  if (runtimeZones.length > 0) {
+    zones = runtimeZones
   }
   if (currentTz && !zones.includes(currentTz)) {
     zones = [currentTz, ...zones]
@@ -193,15 +196,28 @@ export interface QuietHoursPanelProps {
 export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
   const { seedDraft, onSeedConsumed } = props
   const { t } = useTranslation('settings')
-  const toast = useToast()
-  const { data: rawWindows, isLoading } = useQuietHours()
+  const { t: tCommon } = useTranslation()
+  const windowsQuery = useQuietHours()
+  const windowsState = deriveDataState(windowsQuery)
+  const { data: rawWindows } = windowsQuery
   const save = useSaveQuietHours()
   const remove = useDeleteQuietHours()
+  const { confirm: confirmDelete, dialogProps: deleteDialogProps } = useConfirm()
+  const { confirm: confirmReplace, dialogProps: replacementDialogProps } = useConfirm()
   const windows = useMemo(() => rawWindows ?? [], [rawWindows])
 
   const [draft, setDraft] = useState<DraftWindow | null>(null)
+  const [initialDraft, setInitialDraft] = useState<DraftWindow | null>(null)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [validationError, setValidationError] = useState<string | null>(null)
+  const [validationField, setValidationField] = useState<ValidationResult['field']>(undefined)
+  const currentDraft = useRef(draft)
+  const savingDraft = useRef<DraftWindow | null>(null)
+  const [saveInFlight, setSaveInFlight] = useState(false)
+  const setCurrentDraft = useCallback((next: DraftWindow | null) => {
+    currentDraft.current = next
+    setDraft(next)
+  }, [])
 
   // Apply a seedDraft from the AI advisor exactly once per
   // identity. The "Apply to form" handler in
@@ -212,49 +228,102 @@ export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
   // button. The Save button is the sole write path; the AI
   // surface never persists state directly.
   const lastConsumedSeed = useRef<QuietHoursWindowInput | null>(null)
-  useEffect(() => {
-    if (!seedDraft) return
-    if (lastConsumedSeed.current === seedDraft) return
-    lastConsumedSeed.current = seedDraft
-    setEditingId(null)
-    const base = makeDraft()
-    setDraft({
-      enabled: seedDraft.enabled ?? true,
-      start_local: seedDraft.start_local ?? base.start_local,
-      end_local: seedDraft.end_local ?? base.end_local,
-      timezone: seedDraft.timezone ?? base.timezone,
-      weekdays: seedDraft.weekdays ?? ALL_WEEKDAYS,
-      bypass_severities: [...(seedDraft.bypass_severities ?? DEFAULT_BYPASS)],
-    })
-    setValidationError(null)
-    onSeedConsumed?.()
-  }, [seedDraft, onSeedConsumed])
-
+  const latestSeed = useRef(seedDraft)
   const tzOptions = useMemo(
     () => listTimezones(draft?.timezone ?? 'UTC'),
     [draft?.timezone],
   )
 
-  const startEdit = (w: QuietHoursWindow) => {
+  const startEdit = async (w: QuietHoursWindow) => {
+    if (savingDraft.current || save.isPending) return
+    if (draftIsDirty && !await requestReplacement()) return
+    if (savingDraft.current || save.isPending) return
+    const nextDraft = makeDraft(w)
     setEditingId(w.id)
-    setDraft(makeDraft(w))
+    setCurrentDraft(nextDraft)
+    setInitialDraft(nextDraft)
     setValidationError(null)
+    setValidationField(undefined)
   }
 
   const startCreate = () => {
+    const nextDraft = makeDraft()
     setEditingId(null)
-    setDraft(makeDraft())
+    setCurrentDraft(nextDraft)
+    setInitialDraft(nextDraft)
     setValidationError(null)
+    setValidationField(undefined)
   }
 
-  const cancel = () => {
-    setDraft(null)
+  const discardDraft = useCallback(() => {
+    setCurrentDraft(null)
+    setInitialDraft(null)
     setEditingId(null)
     setValidationError(null)
-  }
+    setValidationField(undefined)
+  }, [setCurrentDraft])
+  const draftIsDirty = draft != null
+    && initialDraft != null
+    && JSON.stringify(draft) !== JSON.stringify(initialDraft)
+  const requestReplacement = useCallback(async () => {
+    if (!draftIsDirty) return true
+    return confirmReplace({
+      title: tCommon('forms.unsavedTitle', 'Unsaved changes'),
+      message: t('quietHours.form.unsaved', 'You have unsaved quiet-hours changes. Discard them?'),
+      variant: 'warning',
+      confirmLabel: tCommon('forms.discard', 'Discard changes'),
+      cancelLabel: tCommon('forms.keepEditing', 'Keep editing'),
+    })
+  }, [confirmReplace, draftIsDirty, t, tCommon])
+  const { requestClose, dialogProps: discardDialogProps } = useDiscardChangesGuard(
+    draftIsDirty,
+    discardDraft,
+    {
+      message: t(
+        'quietHours.form.unsaved',
+        'You have unsaved quiet-hours changes. Discard them?',
+      ),
+    },
+  )
 
-  const submit = () => {
-    if (!draft) return
+  useEffect(() => {
+    latestSeed.current = seedDraft
+    if (!seedDraft || saveInFlight || save.isPending) return
+    if (lastConsumedSeed.current === seedDraft) return
+    lastConsumedSeed.current = seedDraft
+    const applySeed = async () => {
+      if (draftIsDirty && !await requestReplacement()) {
+        if (latestSeed.current === seedDraft) onSeedConsumed?.()
+        return
+      }
+      if (latestSeed.current !== seedDraft || savingDraft.current || save.isPending) return
+      const base = makeDraft()
+      const seededDraft = {
+        enabled: seedDraft.enabled ?? true,
+        start_local: seedDraft.start_local ?? base.start_local,
+        end_local: seedDraft.end_local ?? base.end_local,
+        timezone: seedDraft.timezone ?? base.timezone,
+        weekdays: seedDraft.weekdays ?? ALL_WEEKDAYS,
+        bypass_severities: [...(seedDraft.bypass_severities ?? DEFAULT_BYPASS)],
+      }
+      setEditingId(null)
+      setCurrentDraft(seededDraft)
+      setInitialDraft(seededDraft)
+      setValidationError(null)
+      setValidationField(undefined)
+      onSeedConsumed?.()
+    }
+    void applySeed()
+  }, [seedDraft, onSeedConsumed, saveInFlight, save.isPending, draftIsDirty, requestReplacement, setCurrentDraft])
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (savingDraft.current || save.isPending) return
+    if (!draft) {
+      setValidationError(t('quietHours.error.missingDraft', 'The quiet-hours draft is unavailable. Reopen the editor.'))
+      setValidationField(undefined)
+      return
+    }
     const v = validateDraft(draft)
     if (!v.ok) {
       const messages: Record<string, string> = {
@@ -267,9 +336,11 @@ export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
         bypass_severities: t('quietHours.error.bypassRequired', 'Pick at least one severity.'),
       }
       setValidationError(messages[v.field ?? 'start_local'] ?? messages.start_local)
+      setValidationField(v.field)
       return
     }
     setValidationError(null)
+    setValidationField(undefined)
     const payload: QuietHoursWindowInput & { id?: number } = {
       enabled: draft.enabled,
       start_local: draft.start_local,
@@ -279,41 +350,57 @@ export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
       bypass_severities: draft.bypass_severities,
     }
     if (draft.id) payload.id = draft.id
+    const submittedDraft = draft
+    savingDraft.current = submittedDraft
+    setSaveInFlight(true)
     save.mutate(payload, {
-      onSuccess: () => {
-        toast.success(
-          payload.id
-            ? t('toast.quietHours.updated', 'Quiet hours window updated')
-            : t('toast.quietHours.created', 'Quiet hours window created'),
-        )
-        cancel()
+      onSuccess: (savedWindow) => {
+        savingDraft.current = null
+        setSaveInFlight(false)
+        if (currentDraft.current === submittedDraft) discardDraft()
+        else if (currentDraft.current) {
+          const savedDraft = { ...submittedDraft, id: savedWindow.id }
+          setCurrentDraft({ ...currentDraft.current, id: savedWindow.id })
+          setInitialDraft(savedDraft)
+          setEditingId(savedWindow.id)
+        }
       },
-      onError: (err: Error) => {
-        toast.error(t('toast.quietHours.saveError', 'Failed to save quiet hours window'), err.message)
+      onError: () => {
+        savingDraft.current = null
+        setSaveInFlight(false)
+        setValidationError(t('toast.quietHours.save.error', 'Failed to save quiet hours window'))
+        setValidationField(undefined)
       },
     })
   }
 
-  const removeWindow = (w: QuietHoursWindow) => {
-    remove.mutate(w.id, {
-      onSuccess: () => {
-        toast.success(t('toast.quietHours.deleted', 'Quiet hours window removed'))
-      },
-      onError: (err: Error) => {
-        toast.error(t('toast.quietHours.deleteError', 'Failed to delete quiet hours window'), err.message)
-      },
+  const removeWindow = async (w: QuietHoursWindow) => {
+    const ok = await confirmDelete({
+      title: t('quietHours.deleteConfirm.title', 'Delete this quiet-hours window?'),
+      message: t(
+        'quietHours.deleteConfirm.message',
+        'Notifications will no longer be deferred during this window. This cannot be undone.',
+      ),
+      variant: 'danger',
+      confirmLabel: t('quietHours.delete', 'Delete'),
     })
+    if (!ok) return
+    remove.mutate(w.id)
   }
 
   const toggleWeekday = (bit: number) => {
     if (!draft) return
-    setDraft({ ...draft, weekdays: draft.weekdays ^ bit })
+    setCurrentDraft({ ...draft, weekdays: draft.weekdays ^ bit })
+    if (validationField === 'weekdays') {
+      setValidationError(null)
+      setValidationField(undefined)
+    }
   }
 
   const toggleSeverity = (sev: string) => {
     if (!draft) return
     const has = draft.bypass_severities.includes(sev)
-    setDraft({
+    setCurrentDraft({
       ...draft,
       bypass_severities: has
         ? draft.bypass_severities.filter((s) => s !== sev)
@@ -322,28 +409,37 @@ export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
   }
 
   const now = new Date()
+  const emptyWindowsContent = (
+    <EmptyState
+      /* no-action: the primary Add window action remains in the panel header */
+      icon={<Moon className="h-10 w-10" />}
+      message={t('quietHours.empty', 'No quiet-hours windows yet. Add one to defer non-critical notifications during sleep or meetings.')}
+    />
+  )
 
   return (
     <FadeIn delay={0.135}>
-      <GlassPanel className="p-6 space-y-5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+      <GlassPanel className="min-w-0 space-y-5 p-4 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <IconBox color="purple">
               <Moon className="h-5 w-5" />
             </IconBox>
-            <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                {t('quietHours.title', 'Quiet hours / Do-Not-Disturb')}
-              </h2>
-              <p className="text-xs text-[var(--text-muted)]">
+            <div className="min-w-0">
+              <Heading level="section">
+                {t('quietHours.title', 'Quiet hours / do-not-disturb')}
+              </Heading>
+              <HelperText>
                 {t('quietHours.subtitle', 'Defer non-critical notifications during sleep, meetings, or other time-of-day windows.')}
-              </p>
+              </HelperText>
             </div>
           </div>
           {!draft && (
             <Button
               variant="primary"
+              wrapLabel
               size="sm"
+              className="min-h-11 min-w-11 md:min-h-9 md:min-w-0"
               icon={<Plus className="h-4 w-4" />}
               onClick={startCreate}
               data-testid="quiet-hours-add"
@@ -353,229 +449,264 @@ export function QuietHoursPanel(props: QuietHoursPanelProps = {}) {
           )}
         </div>
 
-        {isLoading ? (
-          <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-            <Spinner size="sm" />
-            <span>{t('quietHours.loading', 'Loading quiet-hours windows…')}</span>
-          </div>
-        ) : windows.length === 0 && !draft ? (
-          <EmptyState
-            /* no-action: empty inbox state — primary CTA already lives in the panel header */
-            icon={<Moon className="h-10 w-10" />}
-            message={t('quietHours.empty', 'No quiet-hours windows yet. Add one to defer non-critical notifications during sleep or meetings.')}
-          />
-        ) : (
-          <ul className="space-y-3" data-testid="quiet-hours-list">
+        <SourceContent
+          state={windowsState.fatalError ? 'error' : windowsState.status === 'initial' ? 'loading' : windowsState.status === 'stale' ? 'retained' : windows.length === 0 && !draft ? 'empty' : 'ready'}
+          label={t('quietHours.title', 'Quiet hours / do-not-disturb')}
+          emptyMessage={t('quietHours.empty', 'No quiet-hours windows yet. Add one to defer non-critical notifications during sleep or meetings.')}
+          errorMessage={t('quietHours.unavailable', 'Quiet-hours windows unavailable.')}
+          error={windowsState.fatalError}
+          errorRecovery={{ onRetry: () => void windowsQuery.refetch() }}
+          loadingContent={
+            <ListSkeleton
+              rows={2}
+              label={t('quietHours.loading', "Loading quiet-hours windows…")}
+              testId="quiet-hours-loading"
+            />
+          }
+          emptyContent={emptyWindowsContent}
+        >
+        {windows.length === 0 && !draft ? emptyWindowsContent : (
+          <ul className="min-w-0 space-y-3" data-testid="quiet-hours-list">
             {windows.map((w) => {
               const nextLabel = nextWindowChangeLabel(w, now)
               return (
                 <li
                   key={w.id}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-white/[0.02] p-4 space-y-2"
+                  className="min-w-0 space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4"
                   data-testid={`quiet-hours-row-${w.id}`}
                 >
                   <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div className="flex items-center gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-3">
                       <Badge variant={w.enabled ? 'success' : 'neutral'}>
                         {w.enabled ? t('quietHours.enabled', 'Enabled') : t('quietHours.disabled', 'Disabled')}
                       </Badge>
-                      <span className="text-sm font-medium text-[var(--text-primary)]">
+                      <Text as="span" size="sm" weight="medium" color="primary" className="min-w-0 break-words [overflow-wrap:anywhere]">
                         {summarizeWindow(w)}
-                      </span>
+                      </Text>
                       {nextLabel && (
-                        <span className="text-xs text-[var(--text-muted)]">{nextLabel}</span>
+                        <Text as="span" variant="caption" className="min-w-0 break-words">{nextLabel}</Text>
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        icon={<Pencil className="h-3.5 w-3.5" />}
-                        onClick={() => startEdit(w)}
-                      >
-                        {t('quietHours.edit', 'Edit')}
-                      </Button>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                        onClick={() => removeWindow(w)}
-                        disabled={remove.isPending}
-                      >
-                        {t('quietHours.delete', 'Delete')}
-                      </Button>
+                      <IconButton icon={<Pencil className="h-3.5 w-3.5" />} label={t('quietHours.edit', 'Edit')} onClick={() => void startEdit(w)} disabled={saveInFlight || save.isPending} className="min-h-11 min-w-11 md:min-h-9 md:min-w-0" />
+                      {/* confirm-step: removeWindow asks in the shared ConfirmDialog before deleting */}
+                      <IconButton icon={<Trash2 className="h-3.5 w-3.5" />} label={t('quietHours.delete', 'Delete')} onClick={() => void removeWindow(w)} busy={remove.isPending && remove.variables === w.id} className="min-h-11 min-w-11 md:min-h-9 md:min-w-0" />
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {WEEKDAYS.map(({ bit, key, fallback }) => {
                       const on = (w.weekdays & bit) !== 0
                       return (
-                        <span
+                        <Text
+                          as="span"
+                          size="xs"
                           key={bit}
                           className={
                             on
-                              ? 'inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-purple-300/10 text-purple-300 ring-1 ring-purple-300/30'
-                              : 'inline-flex items-center px-2 py-0.5 rounded-md text-[11px] text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)]'
+                              ? 'inline-flex items-center rounded-md bg-[var(--surface-3)] px-2 py-0.5 text-[var(--text-primary)] ring-1 ring-[var(--border-strong)] forced-colors:outline forced-colors:outline-1 forced-colors:outline-[CanvasText]'
+                              : 'inline-flex items-center rounded-md px-2 py-0.5 text-[var(--text-muted)] ring-1 ring-[var(--border-subtle)]'
                           }
+                          weight={on ? 'medium' : undefined}
                         >
-                          {t(key, fallback)}
-                        </span>
+                          <span aria-hidden="true">{t(key, fallback)}</span>
+                          <VisuallyHidden>
+                            {t(key, fallback)}: {on ? t('quietHours.enabled', 'Enabled') : t('quietHours.disabled', 'Disabled')}
+                          </VisuallyHidden>
+                        </Text>
                       )
                     })}
                   </div>
-                  {w.bypass_severities.length > 0 && (
-                    <div className="text-xs text-[var(--text-muted)]">
+                  {(w.bypass_severities ?? []).length > 0 && (
+                    <Text as="div" variant="caption">
                       {t('quietHours.bypassLabel', 'Always allow:')}{' '}
-                      {w.bypass_severities.map((s) => (
-                        <Badge key={s} variant="warning" className="ml-1">
-                          {s}
-                        </Badge>
-                      ))}
-                    </div>
+                      {(w.bypass_severities ?? []).map((s) => {
+                        const choice = SEVERITY_CHOICES.find(({ value }) => value === s)
+                        return (
+                          <Badge key={s} variant="warning" className="ms-1">
+                            {choice ? t(choice.labelKey, choice.fallback) : s}
+                          </Badge>
+                        )
+                      })}
+                    </Text>
                   )}
                 </li>
               )
             })}
           </ul>
         )}
+        </SourceContent>
 
         {draft && (
-          <div
-            className="rounded-lg border border-[var(--border-subtle)] bg-white/[0.03] p-4 space-y-4"
+          <form
+            onSubmit={submit}
+            className="min-w-0 space-y-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4"
             data-testid="quiet-hours-form"
           >
-            <div className="flex items-center justify-between gap-3">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+              <PanelTitle>
                 {editingId
                   ? t('quietHours.form.editTitle', 'Edit window')
                   : t('quietHours.form.addTitle', 'New quiet-hours window')}
-              </h3>
+              </PanelTitle>
               <Toggle
                 checked={draft.enabled}
-                onChange={(v) => setDraft({ ...draft, enabled: v })}
+                onChange={(v) => setCurrentDraft({ ...draft, enabled: v })}
                 label={t('quietHours.form.enabled', 'Enabled')}
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="qh-start" className="block text-xs text-[var(--text-muted)] mb-1">
-                  {t('quietHours.form.start', 'Start')}
-                </label>
-                <Input
-                  id="qh-start"
-                  type="time"
-                  value={draft.start_local}
-                  onChange={(e) => setDraft({ ...draft, start_local: e.target.value })}
-                />
-              </div>
-              <div>
-                <label htmlFor="qh-end" className="block text-xs text-[var(--text-muted)] mb-1">
-                  {t('quietHours.form.end', 'End')}
-                </label>
-                <Input
-                  id="qh-end"
-                  type="time"
-                  value={draft.end_local}
-                  onChange={(e) => setDraft({ ...draft, end_local: e.target.value })}
-                />
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="qh-tz" className="block text-xs text-[var(--text-muted)] mb-1">
-                {t('quietHours.form.timezone', 'Timezone (IANA)')}
-              </label>
-              <Select
-                id="qh-tz"
-                value={draft.timezone}
-                onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
-                options={tzOptions}
+              <Input
+                label={t('quietHours.form.start', 'Start')}
+                type="time"
+                value={draft.start_local}
+                onChange={(e) => {
+                  setCurrentDraft({ ...draft, start_local: e.target.value })
+                  if (validationField === 'start_local') {
+                    setValidationError(null)
+                    setValidationField(undefined)
+                  }
+                }}
+                error={validationField === 'start_local' ? validationError ?? undefined : undefined}
+              />
+              <Input
+                label={t('quietHours.form.end', 'End')}
+                type="time"
+                value={draft.end_local}
+                onChange={(e) => {
+                  setCurrentDraft({ ...draft, end_local: e.target.value })
+                  if (validationField === 'end_local') {
+                    setValidationError(null)
+                    setValidationField(undefined)
+                  }
+                }}
+                error={validationField === 'end_local' ? validationError ?? undefined : undefined}
               />
             </div>
 
-            <div>
-              <span className="block text-xs text-[var(--text-muted)] mb-2">
+            <Select
+              label={t('quietHours.form.timezone', 'Timezone (IANA)')}
+              value={draft.timezone}
+              onChange={(e) => {
+                setCurrentDraft({ ...draft, timezone: e.target.value })
+                if (validationField === 'timezone') {
+                  setValidationError(null)
+                  setValidationField(undefined)
+                }
+              }}
+              error={validationField === 'timezone' ? validationError ?? undefined : undefined}
+              options={tzOptions}
+            />
+
+            <fieldset
+              aria-describedby={validationField === 'weekdays' ? 'quiet-hours-weekdays-error' : undefined}
+            >
+              <Text as="legend" variant="caption" className="mb-2">
                 {t('quietHours.form.weekdays', 'Weekdays')}
-              </span>
+              </Text>
               <div className="flex flex-wrap gap-1.5">
                 {WEEKDAYS.map(({ bit, key, fallback }) => {
                   const on = (draft.weekdays & bit) !== 0
                   return (
-                    <button
+                    <Button
                       key={bit}
                       type="button"
                       onClick={() => toggleWeekday(bit)}
-                      className={
-                        on
-                          ? 'inline-flex items-center px-3 py-1 rounded-md text-xs font-medium bg-purple-300/15 text-purple-300 ring-1 ring-purple-300/40 transition-colors'
-                          : 'inline-flex items-center px-3 py-1 rounded-md text-xs text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)] hover:ring-purple-300/40 transition-colors'
-                      }
+                      variant={on ? 'primary' : 'outline'}
+                      size="sm"
+                      wrapLabel
+                      className="min-h-11 min-w-11"
                       aria-pressed={on}
                       data-testid={`qh-weekday-${bit}`}
                     >
                       {t(key, fallback)}
-                    </button>
+                    </Button>
                   )
                 })}
               </div>
-            </div>
+              {validationField === 'weekdays' && validationError && (
+                <ErrorText id="quiet-hours-weekdays-error" className="mt-2">
+                  {validationError}
+                </ErrorText>
+              )}
+            </fieldset>
 
-            <div>
-              <span className="block text-xs text-[var(--text-muted)] mb-2">
+            <fieldset>
+              <Text as="legend" variant="caption" className="mb-2">
                 {t('quietHours.form.bypass', 'Always allow these severities through')}
-              </span>
+              </Text>
               <div className="flex flex-wrap gap-1.5">
                 {SEVERITY_CHOICES.map(({ value, labelKey, fallback }) => {
                   const on = draft.bypass_severities.includes(value)
                   return (
-                    <button
+                    <Button
                       key={value}
                       type="button"
                       onClick={() => toggleSeverity(value)}
-                      className={
-                        on
-                          ? 'inline-flex items-center px-3 py-1 rounded-md text-xs font-medium bg-amber-300/15 text-amber-300 ring-1 ring-amber-300/40 transition-colors'
-                          : 'inline-flex items-center px-3 py-1 rounded-md text-xs text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)] hover:ring-amber-300/40 transition-colors'
-                      }
+                      variant={on ? 'primary' : 'outline'}
+                      size="sm"
+                      wrapLabel
+                      className="min-h-11 min-w-11"
                       aria-pressed={on}
                       data-testid={`qh-severity-${value}`}
                     >
                       {t(labelKey, fallback)}
-                    </button>
+                    </Button>
                   )
                 })}
               </div>
-            </div>
+            </fieldset>
 
-            {validationError && (
-              <p className="text-xs text-rose-300" role="alert" data-testid="quiet-hours-error">
+            {validationError && validationField == null && (
+              <ErrorText data-testid="quiet-hours-error">
                 {validationError}
-              </p>
+              </ErrorText>
+            )}
+            {validationError && validationField != null && (
+              <VisuallyHidden
+                liveRegion
+                priority="assertive"
+                data-testid="quiet-hours-error"
+              >
+                {validationError}
+              </VisuallyHidden>
             )}
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-2">
               <Button
                 variant="secondary"
                 size="sm"
+                className="min-h-11 min-w-11 md:min-h-9 md:min-w-0"
+                wrapLabel
                 icon={<X className="h-4 w-4" />}
-                onClick={cancel}
+                type="button"
+                onClick={requestClose}
+                disabled={saveInFlight || save.isPending}
               >
                 {t('quietHours.form.cancel', 'Cancel')}
               </Button>
               <Button
                 variant="primary"
                 size="sm"
+                className="min-h-11 min-w-11 md:min-h-9 md:min-w-0"
+                wrapLabel
                 icon={<Check className="h-4 w-4" />}
-                onClick={submit}
-                disabled={save.isPending}
+                type="submit"
+                loading={saveInFlight || save.isPending}
                 data-testid="quiet-hours-save"
               >
-                {editingId ? t('quietHours.form.update', 'Update') : t('quietHours.form.create', 'Create')}
+                {saveInFlight || save.isPending
+                  ? t('quietHours.form.saving', 'Saving…')
+                  : editingId
+                    ? t('quietHours.form.update', 'Update')
+                    : t('quietHours.form.create', 'Create')}
               </Button>
             </div>
-          </div>
+          </form>
         )}
+        {replacementDialogProps && <ConfirmDialog {...replacementDialogProps} />}
+        {discardDialogProps && <ConfirmDialog {...discardDialogProps} />}
+        {deleteDialogProps && <ConfirmDialog {...deleteDialogProps} />}
       </GlassPanel>
     </FadeIn>
   )

@@ -3,6 +3,7 @@ package alerts
 import "time"
 
 type createAlertRuleRequest struct {
+	ChannelIDs  []int64 `json:"channel_ids"`
 	Name        *string `json:"name"`
 	Description *string `json:"description"`
 	Enabled     *bool   `json:"enabled"`
@@ -27,6 +28,9 @@ type createAlertRuleRequest struct {
 
 	// Computed-metric fields (kind='computed_metric'). NULL when kind='signal'.
 	Kind            *string  `json:"kind"`
+	ComponentName   *string  `json:"component_name"`
+	Transition      *string  `json:"transition"`
+	PlaceID         *int64   `json:"place_id"`
 	MetricID        *string  `json:"metric_id"`
 	MetricWindow    *string  `json:"metric_window"`
 	MetricThreshold *float64 `json:"metric_threshold"`
@@ -60,6 +64,7 @@ type createAlertRuleRequest struct {
 }
 
 type updateAlertRuleRequest struct {
+	ChannelIDs  []int64 `json:"channel_ids"`
 	Name        *string `json:"name"`
 	Description *string `json:"description"`
 	Enabled     *bool   `json:"enabled"`
@@ -86,6 +91,9 @@ type updateAlertRuleRequest struct {
 	// new operands; legacy signal_* fields are cleared when Kind transitions
 	// to 'computed_metric' (and vice versa) — see normalizeAlertRuleByKind.
 	Kind            *string  `json:"kind"`
+	ComponentName   *string  `json:"component_name"`
+	Transition      *string  `json:"transition"`
+	PlaceID         *int64   `json:"place_id"`
 	MetricID        *string  `json:"metric_id"`
 	MetricWindow    *string  `json:"metric_window"`
 	MetricThreshold *float64 `json:"metric_threshold"`
@@ -126,8 +134,18 @@ type snoozeAlertRuleRequest struct {
 }
 
 type alertTestRequest struct {
-	Message string                  `json:"message"`
-	Target  *alertTestTargetRequest `json:"target"`
+	Name            string                  `json:"name"`
+	SignalName      string                  `json:"signal_name"`
+	Op              string                  `json:"op"`
+	ValueNum        *float64                `json:"value_num"`
+	ValueText       *string                 `json:"value_text"`
+	ValueBool       *bool                   `json:"value_bool"`
+	ValueMinimum    *float64                `json:"value_minimum"`
+	ValueMax        *float64                `json:"value_max"`
+	VehicleName     string                  `json:"vehicle_name"`
+	VehicleTimezone string                  `json:"vehicle_timezone"`
+	Message         string                  `json:"message"`
+	Target          *alertTestTargetRequest `json:"target"`
 
 	// When Kind == 'computed_metric' and the metric_* fields are set, the
 	// handler computes the metric value and returns a preview instead of

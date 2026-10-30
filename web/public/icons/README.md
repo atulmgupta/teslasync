@@ -24,11 +24,11 @@ artwork inside an inner safe zone — roughly the central 80% of the canvas (the
 outer ~10% on each side may be cropped). See https://web.dev/maskable-icon/ for
 the visual spec.
 
-Both maskable files are referenced twice in the manifest:
-1. Once with `purpose: 'any'` so they also serve as a fallback on browsers that
-   don't request a separate maskable asset.
-2. Once with `purpose: 'maskable'` so adaptive-icon-aware browsers (Chrome on
-   Android, Edge on Windows) pick them up explicitly.
+The manifest references the full-bleed standard icons with `purpose: 'any'`
+and the safe-zone variants with `purpose: 'maskable'`. This keeps the regular
+launcher and desktop presentation visually full-size while allowing
+adaptive-icon-aware browsers (Chrome on Android, Edge on Windows) to crop the
+maskable artwork safely.
 
 ## Why no notification `icon`?
 
@@ -70,18 +70,28 @@ longer being doubled before merging.
 ## Theme colors
 
 The manifest uses:
-- `theme_color: '#00f0ff'` — neon cyan, used by the browser chrome (URL bar)
-- `background_color: '#0a0a0f'` — near-black, used during the splash screen
+- `theme_color: '#0b0d12'` — low-chroma canvas used by browser chrome
+- `background_color: '#0b0d12'` — startup canvas used during the splash screen
 
-Keep new icons consistent with the dark UI palette in
-`web/src/lib/tokens.ts`.
+Keep launcher/splash icons full-bleed (solid `#f5f6f8` canvas + red
+`#e31937` bolt), matching the Windows, Android, and iOS launcher artwork.
+Do **not** draw an inner rounded frame or accent stroke — Android and iOS
+apply their own squircle/circle masks, and a pre-drawn frame gets clipped
+into visible border arcs on the splash screen. Favicon (`favicon.svg`) may
+use a rounded canvas for browser tabs only.
 
 ## Regenerating PNGs from SVG
 
-If you change the SVG sources, regenerate the PNGs at the listed sizes (any
-SVG-to-PNG tool works — ImageMagick, `sharp`, `svgexport`, Figma export). For
-the maskable variants, ensure the artwork is centered with the 10% safe-zone
-padding applied before export.
+If you change the SVG sources, regenerate the PNGs, Windows `.ico`, and
+Capacitor source PNG from the same artwork. Maskable SVGs already include
+the 10% safe-zone padding.
+
+```bash
+cd web
+node scripts/generate-app-icons.mjs
+cd ../apps/mobile
+npx @capacitor/assets generate --android --ios
+```
 
 `badge-72.png` is generated from `badge.svg` via `sharp`. To regenerate after
 editing the SVG:

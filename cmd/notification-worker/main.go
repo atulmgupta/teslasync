@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +14,7 @@ import (
 
 	alertmodel "github.com/ev-dev-labs/teslasync/internal/models/alert"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel"
@@ -29,8 +29,11 @@ import (
 	dbalert "github.com/ev-dev-labs/teslasync/internal/database/alert"
 	dbnotif "github.com/ev-dev-labs/teslasync/internal/database/notification"
 	quiethoursdb "github.com/ev-dev-labs/teslasync/internal/database/quiethours"
+	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
 	systemdb "github.com/ev-dev-labs/teslasync/internal/database/system"
 	vehicledb "github.com/ev-dev-labs/teslasync/internal/database/vehicle"
+	"github.com/ev-dev-labs/teslasync/internal/fsdweekly"
+	healthprobe "github.com/ev-dev-labs/teslasync/internal/health"
 	"github.com/ev-dev-labs/teslasync/internal/notification"
 	"github.com/ev-dev-labs/teslasync/internal/notification/computed"
 	"github.com/ev-dev-labs/teslasync/internal/resilience"
@@ -48,6 +51,42 @@ var Version = "dev"
 const tracerName = "cmd/notification-worker"
 
 func workerTracer() oteltrace.Tracer { return otel.Tracer(tracerName) }
+
+// ── Ports ────────────────────────────────────────────────────────────
+// Small consumer-defined interfaces keep the computed-metric tick loop and
+// the health endpoint unit-testable without a live database: production
+// wires the concrete pgx-backed repositories (which satisfy these) while
+// tests pass in-memory fakes. The compile-time assertions below guarantee
+// the real repos never drift out of conformance.
+
+// computedRuleLister loads the enabled computed-metric alert rules.
+type computedRuleLister interface {
+	GetEnabledByKind(ctx context.Context, kind string) ([]*alertmodel.AlertRule, error)
+}
+
+// fleetVehicleLister enumerates every vehicle in the fleet.
+type fleetVehicleLister interface {
+	GetAll(ctx context.Context) ([]*vehiclemodel.Vehicle, error)
+}
+
+// channelLister loads all configured notification channels.
+type channelLister interface {
+	GetAllChannels(ctx context.Context) ([]*notificationmodel.NotificationChannel, error)
+	notification.EventRecorder
+}
+
+// computedMetricEvaluator evaluates one (rule, vehicle) pair on a tick.
+type computedMetricEvaluator interface {
+	Evaluate(ctx context.Context, rule *alertmodel.AlertRule, vehicleID int64) (computed.Result, error)
+}
+
+var (
+	_ computedRuleLister      = (*dbalert.AlertRuleRepo)(nil)
+	_ fleetVehicleLister      = (*vehicledb.VehicleRepo)(nil)
+	_ channelLister           = (*dbnotif.NotificationRepo)(nil)
+	_ computedMetricEvaluator = (*computed.Evaluator)(nil)
+	_ titleDeduper            = (*dbnotif.NotificationRepo)(nil)
+)
 
 func main() {
 	// Built-in healthcheck for distroless containers
@@ -266,8 +305,30 @@ func main() {
 						Title:       s.Title,
 						Message:     s.Message,
 						ChannelID:   ch.ID,
+						TriggerID:   notification.NewTriggerID(),
+						EventType:   "schedule.due",
 					}
-					if pubErr := notification.PublishCtx(tickCtx, mqttClient, req); pubErr != nil {
+					if _, err := notification.RecordTrigger(tickCtx, dbnotif.NewNotificationRepo(db), req); err != nil {
+						span.RecordError(err)
+						log.Error().Err(err).Str("trace_id", span.SpanContext().TraceID().String()).
+							Int64("schedule_id", s.ID).Msg("schedule: event persistence failed")
+						continue
+					}
+					pubErr := notification.PublishCtx(tickCtx, mqttClient, req)
+					if mqttClient == nil || !mqttClient.IsConnected() {
+						status, errText := "sent", ""
+						if pubErr != nil {
+							status, errText = "failed", pubErr.Error()
+						}
+						eventType := req.EventType
+						if err := dbnotif.NewNotificationRepo(db).CreateLog(tickCtx, &notificationmodel.NotificationLog{
+							ChannelID: ch.ID, Title: s.Title, Message: s.Message, Status: status,
+							Error: errText, TriggerID: &req.TriggerID, EventType: &eventType,
+						}); err != nil {
+							log.Error().Err(err).Str("trace_id", span.SpanContext().TraceID().String()).Int64("schedule_id", s.ID).Msg("schedule: direct-delivery log failed")
+						}
+					}
+					if pubErr != nil {
 						span.RecordError(pubErr)
 						log.Error().Err(pubErr).Int64("schedule_id", s.ID).Msg("schedule: failed to publish")
 					} else {
@@ -306,13 +367,42 @@ func main() {
 			case <-ticker.C:
 				tickCtx, span := workerTracer().Start(ctx, "notification.computed_metric_tick",
 					oteltrace.WithSpanKind(oteltrace.SpanKindInternal))
-				runComputedMetricTick(tickCtx, alertRuleRepo, vehicleRepo, notifRepoForCM, computedEval, mqttClient, span)
+				prefs, err := alertmsg.LoadPreferences(tickCtx, settingsdb.NewSettingsRepo(db))
+				if err != nil {
+					log.Warn().Err(err).Msg("computed-metric: formatting settings unavailable; using defaults")
+				}
+				runComputedMetricTick(tickCtx, alertRuleRepo, vehicleRepo, notifRepoForCM, computedEval, mqttClient, span, prefs)
 				span.End()
 			}
 		}
 	}()
 
-	log.Info().Msg("notification worker running (MQTT consumer + schedule processor + computed-metric evaluator)")
+	fsdRepo := fsdweekly.NewLoader(db)
+	fsdDigestDeduper := newFsdDigestDeduper(notifRepoForCM)
+	go func() {
+		first := time.NewTimer(30 * time.Second)
+		ticker := time.NewTicker(fsdWeeklyDigestInterval)
+		defer first.Stop()
+		defer ticker.Stop()
+		run := func() {
+			tickCtx, span := workerTracer().Start(ctx, "notification.fsd_weekly_tick",
+				oteltrace.WithSpanKind(oteltrace.SpanKindInternal))
+			runFsdWeeklyDigestTick(tickCtx, vehicleRepo, fsdRepo, fsdDigestDeduper, mqttClient, time.Time{}, span)
+			span.End()
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-first.C:
+				run()
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+
+	log.Info().Msg("notification worker running (MQTT consumer + schedule processor + computed-metric evaluator + fsd weekly digest)")
 
 	// Health endpoint for k8s probes
 	healthPort := os.Getenv("HEALTH_PORT")
@@ -320,15 +410,9 @@ func main() {
 		healthPort = "8081"
 	}
 	healthMux := http.NewServeMux()
-	healthMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.Health(r.Context()); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			fmt.Fprintf(w, `{"status":"unhealthy","error":"%s"}`, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"status":"ok"}`)
-	})
+	healthMux.Handle("/healthz", healthprobe.LivenessHandler())
+	healthMux.Handle("/readyz", healthprobe.ReadinessHandler(db))
+	healthMux.Handle("/metrics", promhttp.Handler())
 	go func() {
 		log.Info().Str("port", healthPort).Msg("health endpoint listening")
 		if err := http.ListenAndServe(":"+healthPort, healthMux); err != nil && err != http.ErrServerClosed {
@@ -396,12 +480,13 @@ func setupLogger(level string) {
 // "fan out across all vehicles in the fleet".
 func runComputedMetricTick(
 	ctx context.Context,
-	alertRuleRepo *dbalert.AlertRuleRepo,
-	vehicleRepo *vehicledb.VehicleRepo,
-	notifRepo *dbnotif.NotificationRepo,
-	evaluator *computed.Evaluator,
+	alertRuleRepo computedRuleLister,
+	vehicleRepo fleetVehicleLister,
+	notifRepo channelLister,
+	evaluator computedMetricEvaluator,
 	mqttClient pahomqtt.Client,
 	span oteltrace.Span,
+	preferences ...alertmsg.Preferences,
 ) {
 	rules, err := alertRuleRepo.GetEnabledByKind(ctx, "computed_metric")
 	if err != nil {
@@ -429,9 +514,9 @@ func runComputedMetricTick(
 	channels, err := notifRepo.GetAllChannels(ctx)
 	if err != nil {
 		span.RecordError(err)
-		span.SetStatus(codes.Error, "load channels failed")
+		span.SetStatus(codes.Error, "load channels failed; recording events without deliveries")
 		log.Error().Err(err).Msg("computed-metric: failed to load channels")
-		return
+		channels = nil
 	}
 
 	triggered := 0
@@ -456,8 +541,13 @@ func runComputedMetricTick(
 			// falling back silently when the vehicle is missing — the
 			// renderer is tolerant of an empty VehicleName.
 			vehicleName := ""
+			prefs := alertmsg.PreferencesFromSettings(nil)
+			if len(preferences) > 0 {
+				prefs = preferences[0]
+			}
 			for _, v := range allVehicles {
 				if v != nil && v.ID == vid {
+					prefs = prefs.WithVehicleTimezone(v.Timezone)
 					if v.DisplayName != "" {
 						vehicleName = v.DisplayName
 					} else {
@@ -466,18 +556,29 @@ func runComputedMetricTick(
 					break
 				}
 			}
-			dispatchComputedMetricNotification(ctx, rule, vid, vehicleName, result, channels, mqttClient)
+			dispatchComputedMetricNotification(ctx, rule, vid, vehicleName, result, channels, mqttClient, notifRepo, prefs)
 		}
 	}
 	span.SetAttributes(attribute.Int("notification.computed_metric.triggered", triggered))
 }
 
 func vehiclesForRule(rule *alertmodel.AlertRule, all []*vehiclemodel.Vehicle) []int64 {
+	// A nil rule targets nothing — defends the standalone helper against a
+	// malformed caller (the tick loop only passes repo-hydrated rules).
+	if rule == nil {
+		return nil
+	}
 	// Honor the sticky-all flag and the explicit vehicle subset hydrated by the
 	// repo.
 	if rule.AllVehicles {
 		out := make([]int64, 0, len(all))
 		for _, v := range all {
+			// Skip nil entries defensively — the name-resolution loop in
+			// runComputedMetricTick already guards against them, so this
+			// helper must not panic on the same malformed input.
+			if v == nil {
+				continue
+			}
 			out = append(out, v.ID)
 		}
 		return out
@@ -503,23 +604,37 @@ func dispatchComputedMetricNotification(
 	result computed.Result,
 	channels []*notificationmodel.NotificationChannel,
 	mqttClient pahomqtt.Client,
+	logStore notification.EventRecorder,
+	preferences ...alertmsg.Preferences,
 ) {
 	// Route computed-metric dispatch through the shared alertmsg package so it
 	// renders identically to telemetry alerts. Without this, custom msg_template
 	// and IncludeTitle settings would not reach the transports.
+	prefs := alertmsg.PreferencesFromSettings(nil)
+	if len(preferences) > 0 {
+		prefs = preferences[0]
+	}
+	prefs = computed.MessagePreferences(prefs, rule)
 	msgCtx := alertmsg.BuildContext(rule, vehicleName, nil, map[string]any{
 		"Severity":        rule.Severity,
 		"MetricValue":     result.Value,
 		"MetricPrevValue": result.PreviousValue,
 		"MetricChangePct": result.PercentChange,
-	})
+	}, prefs)
 	title := alertmsg.RenderTitle(rule, msgCtx)
 	body := alertmsg.RenderBody(rule, msgCtx)
 	if !rule.IncludeTitle && body == "" {
 		body = rule.Name
 	}
 	suppressTransportTitle := !rule.IncludeTitle
-
+	triggerID := notification.NewTriggerID()
+	if _, err := notification.RecordTrigger(ctx, logStore, &notification.Request{
+		Title: title, Message: body, AlertID: rule.ID,
+		Severity: rule.Severity, EventType: "alert.computed_metric", TriggerID: triggerID,
+	}); err != nil {
+		log.Error().Err(err).Str("trace_id", oteltrace.SpanFromContext(ctx).SpanContext().TraceID().String()).
+			Int64("rule_id", rule.ID).Msg("computed-metric: event persistence failed")
+	}
 	dispatched := 0
 	for _, ch := range channels {
 		if ch == nil || !ch.Enabled {
@@ -532,10 +647,31 @@ func dispatchComputedMetricNotification(
 			Message:                body,
 			ChannelID:              ch.ID,
 			AlertID:                rule.ID,
+			TriggerID:              triggerID,
+			EventType:              "alert.computed_metric",
 			Severity:               rule.Severity,
 			SuppressTransportTitle: suppressTransportTitle,
 		}
-		if pubErr := notification.PublishCtx(ctx, mqttClient, req); pubErr != nil {
+		pubErr := notification.PublishCtx(ctx, mqttClient, req)
+		if mqttClient == nil || !mqttClient.IsConnected() {
+			if logs, ok := logStore.(interface {
+				CreateLog(context.Context, *notificationmodel.NotificationLog) error
+			}); ok {
+				status, errText := "sent", ""
+				if pubErr != nil {
+					status, errText = "failed", pubErr.Error()
+				}
+				eventType, id := req.EventType, rule.ID
+				if err := logs.CreateLog(ctx, &notificationmodel.NotificationLog{
+					ChannelID: ch.ID, AlertID: &id, Title: title, Message: body,
+					Status: status, Error: errText, Severity: rule.Severity,
+					TriggerID: &triggerID, EventType: &eventType,
+				}); err != nil {
+					log.Error().Err(err).Str("trace_id", oteltrace.SpanFromContext(ctx).SpanContext().TraceID().String()).Int64("rule_id", rule.ID).Msg("computed-metric: direct-delivery log failed")
+				}
+			}
+		}
+		if pubErr != nil {
 			log.Error().
 				Err(pubErr).
 				Int64("rule_id", rule.ID).

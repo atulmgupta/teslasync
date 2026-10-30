@@ -1,8 +1,8 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Clock, FileJson, Zap } from 'lucide-react';
 
-import { Modal, Button, Select, Textarea } from '@/components/ui';
+import { Modal, Button, Select, Textarea, Text, HelperText, ErrorText, Icon } from '@/components/ui';
 import { Tabs } from '@/components/ui';
 import { useUpdateTOUSettings, useRefreshTeslaEnergySiteInfo } from '@/api/hooks/useEnergy';
 import type { TOUSettingsPayload, TOUPreset } from '@/types/energy';
@@ -217,17 +217,25 @@ export function TOUSettingsModal({ open, onClose, siteId }: TOUSettingsModalProp
     }
   }
 
+  // Clear any stale validation error when the user moves between the
+  // preset/custom tabs — otherwise a preset error keeps shouting at the
+  // user after they've switched to the custom-JSON editor (and vice versa).
+  const handleTabChange = useCallback((key: string) => {
+    setActiveTab(key);
+    setError('');
+  }, []);
+
   return (
     <Modal open={open} onClose={handleClose} title={t('energy.tou.title', 'Update Rate Plan')} size="lg">
       <div className="space-y-4">
-        <p className="text-sm text-[var(--text-secondary)]">
+        <Text as="p" size="sm" color="secondary">
           {t(
             'energy.tou.description',
             'Configure your utility rate plan so the Powerwall can optimize charging and discharging based on electricity pricing.',
           )}
-        </p>
+        </Text>
 
-        <Tabs tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
+        <Tabs tabs={tabs} activeTab={activeTab} onChange={handleTabChange} />
 
         {activeTab === 'preset' ? (
           <div className="space-y-3">
@@ -239,13 +247,13 @@ export function TOUSettingsModal({ open, onClose, siteId }: TOUSettingsModalProp
               onChange={(e) => setSelectedPreset(e.target.value)}
             />
             {selectedPreset && (
-              <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-3">
-                <p className="text-xs text-[var(--text-secondary)] mb-1">
+              <div className="rounded-lg bg-[var(--surface-2)] border border-[var(--border-subtle)] p-3">
+                <Text as="p" variant="bodySm" className="mb-1">
                   {t('energy.tou.previewLabel', 'Preview')}
-                </p>
-                <pre className="text-xs text-[var(--text-secondary)] overflow-auto max-h-48">
+                </Text>
+                <Text as="pre" size="xs" color="secondary" mono className="overflow-auto max-h-48">
                   {JSON.stringify(PRESETS.find((p) => p.id === selectedPreset)?.settings, null, 2)}
-                </pre>
+                </Text>
               </div>
             )}
           </div>
@@ -259,36 +267,40 @@ export function TOUSettingsModal({ open, onClose, siteId }: TOUSettingsModalProp
               rows={12}
               className="font-mono text-xs"
             />
-            <p className="text-xs text-[var(--text-muted)] flex items-center gap-1">
+            <HelperText className="flex items-center gap-1">
               <FileJson className="h-3 w-3" />
               {t(
                 'energy.tou.customHint',
                 'Paste the full tou_settings payload or just the inner object. See Tesla Fleet API docs for the schema.',
               )}
-            </p>
+            </HelperText>
           </div>
         )}
 
         {error && (
-          <p className="text-xs text-red-400 flex items-center gap-1">
+          <ErrorText className="flex items-center gap-1">
             <Zap className="h-3 w-3" /> {error}
-          </p>
+          </ErrorText>
         )}
 
-        <div className="flex justify-end gap-2 pt-2">
+        <div className="flex flex-wrap justify-end gap-2 pt-2">
           <Button
             variant="ghost"
+            wrapLabel
+            className="min-h-11 min-w-11 md:min-h-10"
             onClick={handleClose}
             disabled={updateMutation.isPending}
           >
             {t('common.cancel', 'Cancel')}
           </Button>
           <Button
+            wrapLabel
+            className="min-h-11 min-w-11 md:min-h-10"
+            icon={<Icon icon={Clock} />}
             onClick={handleSubmit}
             loading={updateMutation.isPending}
             disabled={updateMutation.isPending}
           >
-            <Clock className="h-4 w-4 mr-1.5" />
             {t('energy.tou.submit', 'Update Rate Plan')}
           </Button>
         </div>

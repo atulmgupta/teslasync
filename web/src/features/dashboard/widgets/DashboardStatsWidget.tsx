@@ -1,147 +1,133 @@
-import { useMemo } from 'react';
+import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { LayoutDashboard } from 'lucide-react';
-import { StatusBadge } from '@/components/data-display';
-import { Badge } from '@/components/ui';
 import { EmptyState } from '@/components/feedback';
-import { useDashboardStats } from '@/api/hooks/useDashboard';
-import { useVehicleStateMachine, useStateTimeline } from '@/api/hooks/useAdmin';
+import { useVehicleStateMachine } from '@/api/hooks/useAdmin';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { formatRelative } from '@/lib/dateFormat';
-import { fmtInt } from '@/lib/numberFormat';
+import { useDashboardLayouts, type DashboardLayoutsPayload } from '@/api/hooks/useSettings';
+import { combineDataStates } from '@/api/dataState';
+import { useDataState } from '@/hooks/useDataState';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { safeArray } from '@/lib/safeArray';
 import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
+import { WidgetBigNumber, WidgetStatGrid, type StatGridItem } from './shared';
 import type { WidgetProps } from './types';
 
 export default function DashboardStatsWidget({ vehicleId, size }: WidgetProps) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const id = vehicleId ?? vehicles?.[0]?.id ?? null;
-  const idStr = id != null ? String(id) : '';
+  const vehiclesQuery = useVehicles();
+  const id = vehicleId ?? safeArray(vehiclesQuery.data)[0]?.id;
+  const idStr = Number.isSafeInteger(id) && Number(id) > 0 ? String(id) : '';
 
-  const stats = useDashboardStats();
+  const layouts = useDashboardLayouts();
   const fsm = useVehicleStateMachine(idStr);
-  const timeline = useStateTimeline(idStr);
-
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 3;
 
-  const dashStats = stats.data;
-  const fsmState = fsm.data?.state ?? '—';
-  const transitions = timeline.data?.transitions ?? [];
+  const layoutData = layouts.data as DashboardLayoutsPayload | undefined;
+  const dashboards = Array.isArray(layoutData?.dashboards) ? layoutData.dashboards : [];
+  const activeDashboard = dashboards.find((dashboard) => {
+    if (dashboard == null || typeof dashboard !== 'object') return false;
+    return (dashboard as { id?: unknown }).id === layoutData?.active_id;
+  }) as { widgets?: unknown } | undefined;
+  const activeWidgets = Array.isArray(activeDashboard?.widgets) ? activeDashboard.widgets : null;
+  const widgetsPlaced = activeWidgets?.length ?? null;
+  const dashboardCount = dashboards.length > 0 ? dashboards.length : null;
 
-  const statItems = useMemo<StatGridItem[]>(() => [
+  const rawState: unknown = fsm.data?.state;
+  const carState = knownVehicleState(rawState, idStr);
+
+  const statItems: StatGridItem[] = [
     {
-      label: t('widget.dashboardStats.vehicles', 'Vehicles'),
-      value: fmtInt(dashStats?.totalVehicles ?? 0),
+      label: t('widget.dashboardStats.widgetsPlaced', 'Widgets placed'),
+      value: widgetsPlaced == null ? null : fmtInt(widgetsPlaced),
     },
     {
-      label: t('widget.dashboardStats.trips', 'Trips'),
-      value: fmtInt(dashStats?.totalTrips ?? 0),
+      label: t('widget.dashboardStats.dashboards', 'Dashboards'),
+      value: dashboardCount == null ? null : fmtInt(dashboardCount),
     },
     {
-      label: t('widget.dashboardStats.sessions', 'Charge Sessions'),
-      value: fmtInt(dashStats?.totalChargingSessions ?? 0),
+      label: t('widget.dashboardStats.carState', 'Car state'),
+      value: carState,
     },
-    {
-      label: t('widget.dashboardStats.fsmState', 'FSM State'),
-      value: fsmState,
-    },
-  ], [dashStats, fsmState, t]);
+  ];
 
-  const recentTransitions = useMemo(
-    () => (isWide ? transitions.slice(0, 5) : []),
-    [transitions, isWide],
-  );
+  const handleRefresh = useCallback(() => {
+    void layouts.refetch();
+    if (idStr) void fsm.refetch();
+    if (vehicleId == null) void vehiclesQuery.refetch?.();
+  }, [fsm, idStr, layouts, vehicleId, vehiclesQuery]);
 
-  /* Freshness: merge from all queries */
-  const updatedAt = Math.max(
-    stats.dataUpdatedAt ?? 0,
-    fsm.dataUpdatedAt ?? 0,
-    timeline.dataUpdatedAt ?? 0,
-  );
-  const isFetching = stats.isFetching || fsm.isFetching || timeline.isFetching;
-  const isStale = stats.isStale || fsm.isStale || timeline.isStale;
-  const isError = stats.isError || fsm.isError || timeline.isError;
-  const isLoading = stats.isLoading || fsm.isLoading;
+  const layoutsState = useDataState(layouts);
+  const fsmState = useDataState(fsm);
+  const discoveryState = useDataState(vehiclesQuery);
+  const states = [
+    layoutsState,
+    ...(idStr
+      ? [fsmState]
+      : vehicleId == null && !discoveryState.hasData
+        ? [discoveryState]
+        : []),
+  ];
+  if (idStr && vehicleId == null && (layoutsState.hasData || fsmState.hasData)) {
+    states.push(discoveryState);
+  }
 
-  const hasData = stats.data != null;
+  const dataState = {
+    ...combineDataStates(states),
+    data: { layouts: layouts.data, fsm: idStr ? fsm.data : undefined },
+    hasData: states.some((state) => state.hasData),
+    retry: handleRefresh,
+  };
+  const hasData = layoutData != null || (idStr && fsm.data != null);
+  const isFetching = layouts.isFetching || fsm.isFetching;
+  const isStale = layouts.isStale || fsm.isStale;
+  const isError = layouts.isError || fsm.isError;
 
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.dashboardStats.title', 'Dashboard Stats')}
-      icon={isCompact ? undefined : <LayoutDashboard className="h-3.5 w-3.5 text-indigo-400" />}
-      loading={isLoading}
-      updatedAt={updatedAt}
+      title={t('widget.dashboardStats.title', 'Dashboard stats')}
+      icon={isCompact ? undefined : <LayoutDashboard aria-hidden="true" className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
+      dataState={dataState}
+      updatedAt={Math.max(layouts.dataUpdatedAt ?? 0, fsm.dataUpdatedAt ?? 0)}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
-      onRefresh={() => {
-        stats.refetch();
-        fsm.refetch();
-        timeline.refetch();
-      }}
+      onRefresh={handleRefresh}
     >
       {hasData ? (
-        <div className="flex flex-col gap-3 h-full">
-          {isCompact ? (
-            <div className="flex flex-col items-center justify-center h-full gap-1 min-h-[44px]">
-              <span className="text-2xl font-bold tabular-nums text-[var(--text-primary)]">
-                {fmtInt(dashStats?.totalTrips ?? 0)}
-              </span>
-              <span className="text-xs text-[var(--text-secondary)]">
-                {t('widget.dashboardStats.active', 'active')}
-              </span>
-            </div>
-          ) : (
-            <>
-              <WidgetStatGrid stats={statItems} compact={false} cols={2} />
-
-              {/* FSM badge row */}
-              <div className="flex items-center gap-2 min-h-[44px]">
-                <span className="text-xs text-[var(--text-secondary)]">
-                  {t('widget.dashboardStats.currentState', 'Current State')}
-                </span>
-                <StatusBadge status={fsmState} size="sm" />
-              </div>
-            </>
-          )}
-
-          {/* Wide: recent state transitions */}
-          {isWide && recentTransitions.length > 0 && (
-            <div className="space-y-1.5 overflow-y-auto">
-              <span className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                {t('widget.dashboardStats.recentTransitions', 'Recent Transitions')}
-              </span>
-              <div className="flex flex-col gap-1">
-                {recentTransitions.map((tr, i) => (
-                  <div
-                    key={`${tr.state}-${tr.startedAt}-${i}`}
-                    className="flex items-center justify-between min-h-[44px]"
-                  >
-                    <div className="flex items-center gap-2">
-                      <Badge variant="neutral" className="text-[10px] capitalize truncate">
-                        {tr.state ?? '—'}
-                      </Badge>
-                    </div>
-                    <span className="text-xs text-[var(--text-secondary)] tabular-nums truncate">
-                      {tr.startedAt
-                        ? formatRelative(tr.startedAt)
-                        : '—'}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
+        isCompact ? (
+          <WidgetBigNumber
+            value={widgetsPlaced == null ? null : fmtInt(widgetsPlaced)}
+            label={t('widget.dashboardStats.widgetsPlaced', 'Widgets placed')}
+            align="center"
+          />
+        ) : (
+          <WidgetStatGrid
+            stats={statItems}
+            cols={size.cols >= 3 ? 3 : 2}
+            maxPerRow={3}
+          />
+        )
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<LayoutDashboard className="h-5 w-5" />}
+        <EmptyState
+          icon={<LayoutDashboard aria-hidden="true" className="h-5 w-5" />}
           message={t('widget.dashboardStats.noData', 'No dashboard stats available')}
           className="py-4"
+          action={{ label: t('common.refresh', 'Refresh'), onClick: handleRefresh }}
+          actionTo={!idStr ? { label: t('nav.vehicles', 'Fleet'), to: '/vehicles' } : undefined}
         />
       )}
     </WidgetShell>
   );
+}
+
+function knownVehicleState(value: unknown, vehicleId: string): string | null {
+  if (!vehicleId) return null;
+  if (typeof value === 'string') return value.trim() || null;
+  if (value != null && typeof value === 'object' && 'state' in value) {
+    const nested = (value as { state?: unknown }).state;
+    if (typeof nested === 'string') return nested.trim() || null;
+  }
+  return null;
 }

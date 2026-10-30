@@ -1,213 +1,169 @@
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { GuardedNavLink } from '../feedback/GuardedLink'
 import InstallPrompt from '../feedback/InstallPrompt'
-import { OfflineBanner } from '../feedback/OfflineBanner'
 import { NewVersionBanner } from '../feedback/NewVersionBanner'
 import { TeslaReauthBanner } from '../feedback/TeslaReauthBanner'
 import { RateLimitBanner } from '../feedback/RateLimitBanner'
 import { MaintenanceBanner } from '../feedback/MaintenanceBanner'
 import { ImpersonationBanner } from '../feedback/ImpersonationBanner'
 import { TopProgress } from '../feedback/TopProgress'
-import { SessionExpiringModal } from '../feedback/SessionExpiringModal'
 import { SessionExpiredModal } from '../feedback/SessionExpiredModal'
 import { AnnouncerRegion } from '@/components/a11y'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
 import { GlobalShortcuts } from '@/lib/globalShortcuts'
 import { useTour } from '@/hooks/useTour'
-import { GotoIndicator } from '../feedback/GotoIndicator'
-import { KeyboardShortcutsModal } from '../feedback/KeyboardShortcutsModal'
-import { FeedbackModal } from '../feedback/FeedbackModal'
-import { TourOverlay } from '../feedback/TourOverlay'
-import { ChangelogModal } from '../feedback/ChangelogModal'
 import { DraftRestorePrompt } from '../feedback/DraftRestorePrompt'
+import { TourLauncherHost } from './TourLauncherHost'
+import { LayoutBreadcrumbs } from './LayoutBreadcrumbs'
 import { SkipToContent } from '../feedback/SkipToContent'
 import { BrowserCompatBanner } from '../feedback/BrowserCompatBanner'
 import { TimeMachineBanner } from '../feedback/TimeMachineBanner'
 import { CookieConsentBanner } from '../feedback/CookieConsentBanner'
-import { TourLauncher } from '@/features/onboarding/TourLauncher'
 import {
   TOUR_START_EVENT,
   TOURS,
   dispatchTourStart,
-  isTourCompleted as isTourCompletedById,
+  completedTourToken,
+  seedCompletedFromServer,
+  markTourCompleted,
   type TourStartEventDetail,
 } from '@/lib/tourRegistry'
 import { subscribe as subscribeToBroadcast } from '@/lib/broadcast'
-import { useQuery } from '@tanstack/react-query'
-import { motion, AnimatePresence } from 'framer-motion'
+import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/cn'
-import { RouteTransition } from '@/components/motion'
-import { BottomTabBar, BOTTOM_TAB_PATHS } from './BottomTabBar'
-import { LinearSidebar } from './sidebar/LinearSidebar'
-import { NotionSidebar } from './sidebar/NotionSidebar'
-import { useSidebarStyle } from '@/hooks/useSidebarStyle'
+import { RouteTransition } from '@/components/motion/runtime'
+import {
+  findMostSpecificNavEntry,
+  isExclusiveActivePath,
+  prioritizeCanonicalNavSections,
+} from './sidebar/compactNav'
+import { collectionGroups, collectionPrimaryPath, collectionSidebarSections } from './sidebar/collections'
+import { suggestSidebarPages } from './sidebar/sidebarSuggest'
+import { SIDEBAR_ROUTE_ICONS } from './sidebar/sidebarRouteIcons'
 import { StatusBar, useStatusBarPrefs } from './StatusBar'
-import { CommandPalette, CommandPaletteTrigger } from '../ui/CommandPalette'
 import { ServiceStatusBanner } from '../data-display/ServiceStatus'
-import Logo from '../ui/Logo'
-import { Button, ThemePicker } from '@/components/ui'
+import { DemoDataNotice, RuntimeHealthBanner, Skeleton } from '@/components/feedback/runtime'
+import {
+  Button,
+  Logo,
+} from '@/components/ui/runtime'
 import {
   BreadcrumbOverridesProvider,
 } from './BreadcrumbOverridesContext'
-import { LayoutBreadcrumbs } from './LayoutBreadcrumbs'
-import { VehiclePicker } from './VehiclePicker'
-import { NavSectionHeader } from './sidebar/NavSectionHeader'
+import { CommandPaletteHost } from './CommandPaletteHost'
+import { NotificationBellPopover } from './NotificationBellPopover'
 import { request } from '@/api/client'
 import { useIsForwardAuth } from '@/api/hooks/useAuthMode'
-import type { Alert, Vehicle, StaleSessionsResponse } from '@/api/types'
+import { useAlerts } from '@/api/hooks/useNotifications'
+import { useRepairCaseStats } from '@/api/hooks/useRepairCaseStats'
+import { useSettings, settingsKeys } from '@/api/hooks/useSettings'
+import { useNavigationPins } from '@/api/hooks/useNavigationPins'
+import { getRecentPages, subscribeRecentPages } from '@/lib/recentPages'
+import { useVehicles, useVehicleState } from '@/api/hooks/useVehicles'
+import { deriveVehicleStatus, type Alert } from '@/api/types'
+import { useSelectedVehicleStore } from '@/store/selectedVehicle'
 import { useRealtimeEvents } from '../../hooks/useRealtimeEvents'
 import { useNotificationListener } from '../../hooks/useNotificationListener'
 import { useTitleBadge } from '../../hooks/useTitleBadge'
 import { useFaviconBadge } from '../../hooks/useFaviconBadge'
+import { useAppBadge } from '../../hooks/useAppBadge'
 import { useDynamicAppIcon } from '../../hooks/useDynamicAppIcon'
 import { useCriticalAlertFlash } from '../../hooks/useCriticalAlertFlash'
 import { useToast } from '../feedback/Toast'
-import { NotificationBellPopover } from './NotificationBellPopover'
 import { getAlertDrillthroughHref } from '@/lib/alertDrillthrough'
 import { Icons } from '@/lib/icons';
+import { navRouteIcons } from '@/lib/navRouteIcons';
 import { HelixMark } from '@/components/branding/HelixMark';
+import { usePresentationMode } from '@/hooks/usePresentationMode';
+import { useProductPreferences } from '@/hooks/useProductPreferences';
+import { WorkspaceScopeProvider } from '@/hooks/useWorkspaceScope';
+import { getWorkspaceRouteScope } from '@/lib/workspaceScope';
 
-const navI18nKeys: Record<string, string> = {
-  // Sidebar nav labels are rendered verbatim from `navSections` below. The
-  // legacy i18n key map (`'Charging Overview' → 'nav.charging'`, etc.)
-  // accidentally rewrote the descriptive labels back to their short legacy
-  // strings (`"Charging"`, `"Fleet"`, `"Energy"`, `"Inbox"`, `"Channels"`,
-  // ...), creating duplicate section/item names like the CHARGING header
-  // with a "Charging" item directly under it. Keep the map empty so the
-  // `label` field is always shown as authored.
-}
+import {
+  MAX_RECENT_NAV_ITEMS,
+  getPinnedNavPaths,
+  getRecentNavPaths,
+  navPathsEqual,
+  pinnedNavPathsNeedRewrite,
+  recentNavPathsNeedRewrite,
+  setPinnedNavPaths,
+  setRecentNavPaths,
+  subscribeNavPins,
+} from '@/lib/navPins';
+const PresentationOverlay = lazy(async () => {
+  const module = await import('./presentation/PresentationOverlay')
+  return { default: module.PresentationOverlay }
+})
 
-export const navSearchKeywords: Record<string, string[]> = {
-  '/': ['home', 'overview', 'start', 'summary'],
-  '/live': ['map', 'location', 'tracking', 'realtime', 'vehicle position'],
-  '/vehicles': ['cars', 'fleet', 'garage', 'vehicle list'],
-  '/period-compare': ['comparison', 'period', 'time', 'this month vs last month', 'trends'],
-  '/weekly-digest': ['digest', 'weekly', 'summary', 'report'],
-  '/navigation': ['route', 'directions', 'map', 'nav'],
-  '/drives': ['drive history', 'sessions', 'trips'],
-  '/trips': ['trip history', 'journeys', 'routes'],
-  '/trip-planner': ['plan trip', 'route planner', 'range planning'],
-  '/drive-score': ['score', 'driving score', 'safe driving'],
-  '/speed-profile': ['speed', 'profile', 'velocity'],
-  '/driving-dynamics': ['dynamics', 'handling', 'performance', 'acceleration'],
-  '/regen-efficiency': ['regen', 'regenerative', 'braking', 'recovery'],
-  '/battery': ['battery', 'health', 'range', 'capacity', 'soh'],
-  '/battery-cells': ['cells', 'cell voltage', 'battery module'],
-  '/battery-degradation': ['degradation', 'battery loss', 'range loss', 'aging'],
-  '/charging': ['charge', 'charging sessions', 'plug', 'charger'],
-  '/tesla-charging-history': ['supercharger', 'tesla charging', 'charge cost', 'invoice', 'receipt'],
-  '/charging-heatmap': ['charging patterns', 'heatmap', 'schedule', 'when charging'],
-  '/charging-curve': ['curve', 'charging speed', 'kw', 'power curve'],
-  '/smart-charge': ['smart charging', 'schedule', 'automation'],
-  '/powershare': ['power share', 'home backup', 'v2h'],
-  '/energy': ['energy usage', 'consumption', 'kwh'],
-  '/energy-flow': ['flow', 'energy graph', 'power path'],
-  '/power-flow': ['power', 'flow', 'dashboard'],
-  '/energy-products': ['powerwall', 'solar', 'home energy'],
-  '/efficiency': ['efficiency', 'wh per mile', 'consumption'],
-  '/route-efficiency': ['route', 'efficiency', 'trip energy'],
-  '/projected-range': ['range', 'forecast', 'projection'],
-  '/mileage': ['odometer', 'miles', 'distance'],
-  '/temperature-impact': ['temperature', 'weather', 'climate impact'],
-  '/cost-analysis': ['cost', 'money', 'expense', 'savings'],
-  '/tco': ['ownership', 'total cost', 'tco'],
-  '/digital-twin': ['digital twin', 'vehicle state', 'doors', 'windows', 'lights'],
-  '/tire-pressure': ['tires', 'tpms', 'pressure'],
-  '/climate-control': ['climate', 'temperature', 'hvac', 'ac', 'heat'],
-  '/drivetrain-health': ['motor', 'drive unit', 'health'],
-  '/vampire-drain': ['vampire', 'phantom drain', 'idle drain'],
-  '/sleep-efficiency': ['sleep', 'standby', 'idle'],
-  '/software-updates': ['software', 'firmware', 'ota'],
-  '/maintenance': ['service', 'maintenance', 'repairs'],
-  '/analytics': ['analytics', 'insights', 'charts'],
-  '/statistics': ['stats', 'numbers', 'metrics'],
-  '/lifetime-stats': ['lifetime', 'all time', 'totals'],
-  '/vehicle-comparison': ['compare vehicles', 'fleet comparison', 'side by side', 'two vehicles'],
-  '/timeline': ['timeline', 'events', 'history'],
-  '/locations': ['places', 'locations', 'visited'],
-  '/commands': ['commands', 'control', 'remote'],
-  '/command-history': ['command log', 'remote history'],
-  '/automations': ['automation', 'rules', 'workflows'],
-  '/notifications': ['notifications', 'messages', 'inbox'],
-  '/notifications/inbox': ['inbox', 'notifications', 'messages'],
-  '/notifications/archived': ['archived', 'notifications'],
-  '/notifications/alerts': ['alerts', 'warnings', 'critical'],
-  '/notifications/channels': ['channels', 'discord', 'slack', 'telegram', 'email', 'ntfy', 'pushover', 'webhook'],
-  '/notifications/webhooks': ['webhooks', 'hmac', 'http endpoint'],
-  '/notifications/browser': ['browser notifications', 'desktop push', 'permission'],
-  '/notifications/quiet-hours': ['quiet hours', 'do not disturb', 'dnd', 'schedule'],
-  '/notifications/rules': ['alert rules', 'rules', 'conditions'],
-  '/notifications/studio': ['alert studio', 'studio', 'rule builder'],
-  '/geofences': ['geofence', 'zones', 'places'],
-  '/guard-mode': ['guard', 'sentry', 'security'],
-  '/chatbot': ['ai', 'assistant', 'chat'],
-  '/media-player': ['media', 'music', 'player'],
-  '/tesla-account': ['account', 'tesla login', 'oauth'],
-  '/system-status': ['system', 'status', 'health', 'admin', 'administration', 'overview'],
-  '/api-logs': ['api logs', 'requests', 'debug'],
-  '/fleet-api': ['fleet api', 'tesla api'],
-  '/tesla-features': ['feature flags', 'tesla features', 'feature config', 'flags'],
-  '/tesla-region': ['region', 'tesla region', 'fleet api endpoint', 'api region'],
-  '/tesla-orders': ['orders', 'tesla orders', 'active orders', 'delivery', 'vehicle delivery'],
-  '/gas-price': ['gas price', 'fuel', 'eia', 'gasoline', 'auto poll', 'comparison'],
-  '/settings': ['settings', 'preferences', 'configuration'],
-  '/api-keys': ['keys', 'tokens', 'api key'],
-  '/notifications/audit': ['audit', 'audit log', 'activity log', 'admin'],
-  '/data-export': ['export', 'download', 'csv'],
-  '/backup': ['backup', 'restore'],
-  '/data-repair': ['repair', 'data repair', 'fix sessions'],
-  '/dev-tools': ['developer', 'tools', 'debug'],
-  '/api-playground': ['playground', 'api test'],
-  '/roadmap': ['roadmap', 'plans'],
-  '/signals': ['signals', 'live monitor', 'signal log', 'signal explorer', 'signal diff', 'gap detector', 'telemetry workspace'],
-  '/account/2fa': ['2fa', 'two factor', 'two-factor', 'mfa', 'totp', 'authenticator', 'security', 'account', 'verify', 'enroll'],
-  '/account/sessions': ['sessions', 'devices', 'sign out', 'logout', 'revoke', 'active sessions', 'security', 'account'],
-  '/account/privacy': ['privacy', 'recent pages', 'recently viewed', 'cookies', 'consent', 'gdpr', 'analytics', 'tracking', 'account'],
-  '/integrations/helix': ['helix', 'ai', 'assistant', 'llm', 'gpt', 'openai', 'anthropic', 'integration', 'provider', 'cost cap', 'api key'],
-  '/live-monitor': ['live signals', 'monitor', 'telemetry'],
-  '/signal-log': ['signals', 'signal log', 'telemetry log'],
-  '/signal-explorer': ['explore signals', 'signal explorer'],
-  '/signal-diff': ['diff', 'signal compare'],
-  '/signal-gaps': ['gaps', 'missing signals'],
-  '/state-debugger': ['state machine', 'debugger', 'fsm'],
-  '/mqtt-inspector': ['mqtt', 'broker', 'telemetry stream'],
-  '/redis-signals': ['redis', 'cache', 'signals'],
-  '/db-health': ['database', 'db', 'postgres'],
-  '/anomaly-detection': ['anomaly', 'outliers', 'analytics', 'detection'],
-}
+const ReportMasthead = lazy(async () => {
+  const module = await import('./presentation/ReportMasthead')
+  return { default: module.ReportMasthead }
+})
 
-const DEFAULT_PINNED_NAV_PATHS = ['/', '/digital-twin', '/vehicles', '/charging', '/live']
-const MAX_PINNED_NAV_ITEMS = 8
-const MAX_RECENT_NAV_ITEMS = 3
-const EXPANDED_NAV_STORAGE_KEY = 'teslasync-expanded-nav-sections'
-const RECENT_NAV_STORAGE_KEY = 'teslasync-recent-nav-paths'
-const PINNED_NAV_STORAGE_KEY = 'teslasync-pinned-nav-paths'
+const LazyFeedbackModal = lazy(async () => {
+  const module = await import('../feedback/FeedbackModal')
+  return { default: module.FeedbackModal }
+})
 
-const SECTION_ICON_STYLES: Record<string, { accent: string; surface: string; ring: string; dot: string; icon: typeof Icons.home; gradient: string }> = {
-  Home:           { accent: 'text-sky-700 dark:text-sky-300',         surface: 'bg-sky-400/10',     ring: 'ring-sky-400/20',     dot: 'bg-sky-400',     icon: Icons.home,            gradient: 'from-sky-500/20 via-sky-400/5 to-transparent' },
-  Vehicles:       { accent: 'text-cyan-700 dark:text-cyan-300',       surface: 'bg-cyan-400/10',    ring: 'ring-cyan-400/20',    dot: 'bg-cyan-400',    icon: Icons.vehicle,         gradient: 'from-cyan-500/20 via-cyan-400/5 to-transparent' },
-  Driving:        { accent: 'text-violet-700 dark:text-violet-300',   surface: 'bg-violet-400/10',  ring: 'ring-violet-400/20',  dot: 'bg-violet-400',  icon: Icons.drive,           gradient: 'from-violet-500/25 via-violet-400/8 to-transparent' },
-  Charging:       { accent: 'text-emerald-700 dark:text-emerald-300', surface: 'bg-emerald-400/10', ring: 'ring-emerald-400/20', dot: 'bg-emerald-400', icon: Icons.batteryCharging, gradient: 'from-emerald-500/20 via-emerald-400/5 to-transparent' },
-  Battery:        { accent: 'text-amber-700 dark:text-amber-300',     surface: 'bg-amber-400/10',   ring: 'ring-amber-400/20',   dot: 'bg-amber-400',   icon: Icons.battery,         gradient: 'from-amber-500/20 via-amber-400/5 to-transparent' },
-  Energy:         { accent: 'text-lime-700 dark:text-lime-300',       surface: 'bg-lime-400/10',    ring: 'ring-lime-400/20',    dot: 'bg-lime-400',    icon: Icons.bolt,            gradient: 'from-lime-500/20 via-lime-400/5 to-transparent' },
-  Service:        { accent: 'text-rose-700 dark:text-rose-300',       surface: 'bg-rose-400/10',    ring: 'ring-rose-400/20',    dot: 'bg-rose-400',    icon: Icons.maintenance,     gradient: 'from-rose-500/20 via-rose-400/5 to-transparent' },
-  Reports:        { accent: 'text-green-700 dark:text-green-300',     surface: 'bg-green-400/10',   ring: 'ring-green-400/20',   dot: 'bg-green-400',   icon: Icons.analytics,       gradient: 'from-green-500/20 via-green-400/5 to-transparent' },
-  Cabin:          { accent: 'text-sky-700 dark:text-sky-300',         surface: 'bg-sky-400/10',     ring: 'ring-sky-400/20',     dot: 'bg-sky-400',     icon: Icons.cabin,           gradient: 'from-sky-500/20 via-sky-400/5 to-transparent' },
-  Commands:       { accent: 'text-fuchsia-700 dark:text-fuchsia-300', surface: 'bg-fuchsia-400/10', ring: 'ring-fuchsia-400/20', dot: 'bg-fuchsia-400', icon: Icons.gamepad,         gradient: 'from-fuchsia-500/20 via-fuchsia-400/5 to-transparent' },
-  Controls:       { accent: 'text-fuchsia-700 dark:text-fuchsia-300', surface: 'bg-fuchsia-400/10', ring: 'ring-fuchsia-400/20', dot: 'bg-fuchsia-400', icon: Icons.gamepad,         gradient: 'from-fuchsia-500/20 via-fuchsia-400/5 to-transparent' },
-  Automation:     { accent: 'text-purple-700 dark:text-purple-300',   surface: 'bg-purple-400/10',  ring: 'ring-purple-400/20',  dot: 'bg-purple-400',  icon: Icons.workflow,        gradient: 'from-purple-500/25 via-purple-400/8 to-transparent' },
-  Notifications:  { accent: 'text-orange-700 dark:text-orange-300',   surface: 'bg-orange-400/10',  ring: 'ring-orange-400/20',  dot: 'bg-orange-400',  icon: Icons.notifications,   gradient: 'from-orange-500/20 via-orange-400/5 to-transparent' },
-  Security:       { accent: 'text-yellow-700 dark:text-yellow-300',   surface: 'bg-yellow-400/10',  ring: 'ring-yellow-400/20',  dot: 'bg-yellow-400',  icon: Icons.security,        gradient: 'from-yellow-500/20 via-yellow-400/5 to-transparent' },
-  Account:        { accent: 'text-blue-700 dark:text-blue-300',       surface: 'bg-blue-400/10',    ring: 'ring-blue-400/20',    dot: 'bg-blue-400',    icon: Icons.user,            gradient: 'from-blue-500/20 via-blue-400/5 to-transparent' },
-  Integrations:   { accent: 'text-pink-700 dark:text-pink-300',       surface: 'bg-pink-400/10',    ring: 'ring-pink-400/20',    dot: 'bg-pink-400',    icon: Icons.link,            gradient: 'from-pink-500/20 via-pink-400/5 to-transparent' },
-  Settings:       { accent: 'text-slate-700 dark:text-slate-300',     surface: 'bg-slate-400/10',   ring: 'ring-slate-400/20',   dot: 'bg-slate-400',   icon: Icons.settings,        gradient: 'from-slate-500/20 via-slate-400/5 to-transparent' },
-  Data:           { accent: 'text-teal-700 dark:text-teal-300',       surface: 'bg-teal-400/10',    ring: 'ring-teal-400/20',    dot: 'bg-teal-400',    icon: Icons.database,        gradient: 'from-teal-500/20 via-teal-400/5 to-transparent' },
-  Diagnostics:    { accent: 'text-cyan-700 dark:text-neon-cyan',      surface: 'bg-cyan-400/10',    ring: 'ring-cyan-400/20',    dot: 'bg-neon-cyan',   icon: Icons.activity,        gradient: 'from-cyan-500/25 via-cyan-400/8 to-transparent' },
-  About:          { accent: 'text-slate-600 dark:text-[var(--text-secondary)]', surface: 'bg-[var(--surface-2)]', ring: 'ring-white/10', dot: 'bg-[var(--surface-2)]', icon: Icons.info, gradient: 'from-white/[0.06] via-white/[0.02] to-transparent' },
-}
+const LazyChangelogModal = lazy(async () => {
+  const module = await import('../feedback/ChangelogModal')
+  return { default: module.ChangelogModal }
+})
+
+const LazySessionExpiringModal = lazy(async () => {
+  const module = await import('../feedback/SessionExpiringModal')
+  return { default: module.SessionExpiringModal }
+})
+
+const LazyReauthDialogRoot = lazy(async () => {
+  const module = await import('../feedback/ReauthDialog')
+  return { default: module.ReauthDialogRoot }
+})
+
+const LazyGotoIndicator = lazy(async () => {
+  const module = await import('../feedback/GotoIndicator')
+  return { default: module.GotoIndicator }
+})
+
+const MobileWorkspaceControls = lazy(() => import('./MobileWorkspaceControls'))
+const WorkspaceHeader = lazy(async () => {
+  const module = await import('./WorkspaceHeader')
+  return { default: module.WorkspaceHeader }
+})
+
+
+const TourOverlay = lazy(async () => {
+  const module = await import('../feedback/TourOverlay')
+  return { default: module.TourOverlay }
+})
+
+const CommandDeck = lazy(async () => {
+  const module = await import('./sidebar/CommandDeck')
+  return { default: module.CommandDeck }
+})
+
+const LazyKeyboardShortcutsModal = lazy(async () => {
+  const module = await import('../feedback/KeyboardShortcutsModal')
+  return { default: module.KeyboardShortcutsModal }
+})
+
+const ThemeQuickSwitcherPopover = lazy(async () => {
+  const module = await import('./ThemeQuickSwitcherPopover')
+  return { default: module.ThemeQuickSwitcherPopover }
+})
+
+// Sidebar nav labels resolve per-item: every entry in `navSections` carries a
+// stable `labelKey` (`nav.items.<route-slug>`, catalogued in en.json) with the
+// authored `label` as the fallback, so translations can never rewrite a label
+// back to a lossy legacy string (the failure mode that emptied the old
+// label→key map). Section titles work the same way via `titleKey`
+// (`nav.groups.<slug>`). Render through `navLabel(item)` / `navSectionTitle()`
+// below — never the raw fields.
+
+// Pinned / recent nav persistence lives in `lib/navPins.ts` so the command
+// palette can surface the same Quick-access list the sidebar renders.
+
 
 // NOTE: The legacy `SSEStatusDot` component lived here and rendered a bare
 // colored dot tied to the SSE wire state. It was replaced by the shared
@@ -215,229 +171,347 @@ const SECTION_ICON_STYLES: Record<string, { accent: string; surface: string; rin
 // dot, page-level badges, and stale-data banner all derive from a single
 // `useLiveConnection` source of truth.
 
-/**
- * Feature switch for the sidebar "Recently Used" surface — disabled per
- * UX review on 2026-05-26 (duplicated items across Pinned + Recently
- * Used + canonical section added noise). Code is kept in place so we
- * can re-enable it by flipping this flag back to `true` without a diff.
- * Recent-page tracking itself still runs (it's wired into the command
- * palette + the dashboard widget) — only the sidebar render is muted.
- */
-const SHOW_RECENTLY_USED_NAV = false;
 
-/**
- * Sidebar style is now a user preference (Settings → Appearance →
- * Sidebar style). Backed by localStorage via `useSidebarStyle`, with
- * cross-tab sync via the `storage` event. Default is 'linear'.
- *
- * The legacy `<nav>` block below is preserved verbatim so users can
- * choose 'legacy' at any time and get a byte-identical sidebar.
- */
-// Trial flag retained for cmd+line debugging — uncomment to force a
-// specific style regardless of the user's saved preference.
-// const FORCE_SIDEBAR_STYLE: SidebarStyle | null = null;
 
 export const navSections = [
   {
     title: 'Home',
+    titleKey: 'nav.groups.home',
     items: [
-      { to: '/', icon: Icons.layoutDashboard, label: 'Dashboard', color: 'text-blue-400' },
-      { to: '/explore', icon: Icons.sparkles, label: 'Explore Features', color: 'text-amber-400' },
-      { to: '/live', icon: Icons.radar, label: 'Live Map', color: 'text-emerald-400' },
-      { to: '/timeline', icon: Icons.clock, label: 'Timeline', color: 'text-sky-400' },
-      { to: '/weekly-digest', icon: Icons.calendarCheck, label: 'Weekly Digest', color: 'text-purple-400' },
+      { to: '/', icon: navRouteIcons['/'], label: 'Dashboard', labelKey: 'nav.items.dashboard', color: 'text-blue-400' },
+      { to: '/action-center', icon: Icons.notificationsActive, label: 'Action center', labelKey: 'nav.items.action-center', color: 'text-cyan-400' },
+      { to: '/explore', icon: Icons.sparkles, label: 'Explore features', labelKey: 'nav.items.explore', color: 'text-amber-400' },
+      { to: '/live', icon: navRouteIcons['/live'], label: 'Live map', labelKey: 'nav.items.live', color: 'text-emerald-400' },
+      { to: '/timeline', icon: navRouteIcons['/timeline'], label: 'Timeline', labelKey: 'nav.items.timeline', color: 'text-sky-400' },
+      { to: '/activity', icon: Icons.activity, label: 'Activity timeline', labelKey: 'nav.items.activity', color: 'text-teal-400' },
+      { to: '/weekly-digest', icon: navRouteIcons['/weekly-digest'], label: 'Weekly digest', labelKey: 'nav.items.weekly-digest', color: 'text-purple-400' },
     ],
   },
   {
     title: 'Vehicles',
+    titleKey: 'nav.groups.vehicles',
     items: [
-      { to: '/vehicles', icon: Icons.vehicle, label: 'My Vehicles', color: 'text-sky-400', dataTour: 'vehicle-section' },
-      { to: '/digital-twin', icon: Icons.monitor, label: 'Vehicle Live View', color: 'text-cyan-400' },
-      { to: '/vehicle-comparison', icon: Icons.arrowLeftRight, label: 'Compare Vehicles', color: 'text-orange-400', minVehicles: 2 },
-      { to: '/locations', icon: Icons.location, label: 'Saved Locations', color: 'text-emerald-400' },
+      { to: '/vehicles', icon: Icons.vehicle, label: 'My vehicles', labelKey: 'nav.items.vehicles', color: 'text-sky-400', dataTour: 'vehicle-section' },
+      { to: '/vehicle-management', icon: Icons.database, label: 'Vehicle management', labelKey: 'nav.items.vehicle-management', color: 'text-violet-400' },
+      { to: '/digital-twin', icon: Icons.monitor, label: 'Vehicle live view', labelKey: 'nav.items.digital-twin', color: 'text-cyan-400' },
+      { to: '/day-log', icon: Icons.fileText, label: 'Day log', labelKey: 'nav.items.day-log', color: 'text-teal-400' },
+      { to: '/vehicle-comparison', icon: Icons.arrowLeftRight, label: 'Compare vehicles', labelKey: 'nav.items.vehicle-comparison', color: 'text-orange-400', minVehicles: 2 },
+      { to: '/locations', icon: Icons.location, label: 'Saved locations', labelKey: 'nav.items.locations', color: 'text-emerald-400' },
+      { to: '/parking', icon: Icons.parking, label: 'Parking analytics', labelKey: 'nav.items.parking', color: 'text-cyan-400' },
+      { to: '/utilization', icon: Icons.efficiency, label: 'Utilization', labelKey: 'nav.items.utilization', color: 'text-rose-400' },
+      { to: '/time-machine', icon: Icons.history, label: 'Time machine', labelKey: 'nav.items.time-machine', color: 'text-indigo-400' },
+      { to: '/physics-cockpit', icon: Icons.cpu, label: 'Physics cockpit', labelKey: 'nav.items.physics-cockpit', color: 'text-cyan-400' },
+      { to: '/fleet-operations', icon: Icons.users, label: 'Fleet operations', labelKey: 'nav.items.fleet-operations', color: 'text-violet-400' },
+      { to: '/resale-vault', icon: Icons.securityCheck, label: 'Warranty & resale vault', labelKey: 'nav.items.resale-vault', color: 'text-emerald-400' },
     ],
   },
   {
     title: 'Driving',
+    titleKey: 'nav.groups.driving',
     items: [
-      { to: '/drives', icon: Icons.drive, label: 'Drives', color: 'text-violet-400' },
-      { to: '/trips', icon: Icons.trip, label: 'Trips', color: 'text-teal-400' },
-      { to: '/trip-planner', icon: Icons.mapPinned, label: 'Trip Planner', color: 'text-emerald-400' },
-      { to: '/navigation', icon: Icons.signpost, label: 'Navigation', color: 'text-teal-400' },
-      { to: '/geofences', icon: Icons.fence, label: 'Geofences', color: 'text-lime-400' },
-      { to: '/mileage', icon: Icons.trip, label: 'Mileage Log', color: 'text-teal-400' },
-      { to: '/lifetime-stats', icon: Icons.award, label: 'Lifetime Stats', color: 'text-yellow-400' },
-      { to: '/drive-score', icon: Icons.trophy, label: 'Drive Score', color: 'text-yellow-400' },
-      { to: '/speed-profile', icon: Icons.speed, label: 'Speed Profile', color: 'text-rose-400' },
-      { to: '/driving-dynamics', icon: Icons.efficiency, label: 'Driving Dynamics', color: 'text-red-400' },
-      { to: '/regen-efficiency', icon: Icons.recycle, label: 'Regen Braking', color: 'text-green-400' },
-      { to: '/route-efficiency', icon: Icons.navigationAlt, label: 'Route Efficiency', color: 'text-emerald-400' },
+      { to: '/drives', icon: navRouteIcons['/drives'], label: 'Drives', labelKey: 'nav.items.drives', color: 'text-violet-400' },
+      { to: '/trips', icon: Icons.trip, label: 'Trips', labelKey: 'nav.items.trips', color: 'text-teal-400' },
+      { to: '/journeys', icon: Icons.compass, label: 'Journeys', labelKey: 'nav.items.journeys', color: 'text-sky-400' },
+      { to: '/trip-planner', icon: Icons.mapPinned, label: 'Trip planner', labelKey: 'nav.items.trip-planner', color: 'text-emerald-400' },
+      { to: '/navigation', icon: Icons.signpost, label: 'Navigation', labelKey: 'nav.items.navigation', color: 'text-teal-400' },
+      { to: '/geofences', icon: Icons.fence, label: 'Geofences', labelKey: 'nav.items.geofences', color: 'text-lime-400' },
+      { to: '/mileage', icon: navRouteIcons['/mileage'], label: 'Mileage log', labelKey: 'nav.items.mileage', color: 'text-teal-400' },
+      { to: '/logbook', icon: Icons.wallet, label: 'Trip logbook', labelKey: 'nav.items.logbook', color: 'text-amber-400' },
+      { to: '/mileage-budget', icon: Icons.trendUp, label: 'Mileage budget', labelKey: 'nav.items.mileage-budget', color: 'text-orange-400' },
+      { to: '/driving-rhythm', icon: Icons.calendarClock, label: 'Driving rhythm', labelKey: 'nav.items.driving-rhythm', color: 'text-violet-400' },
+      { to: '/speed-sweetspot', icon: Icons.target, label: 'Speed sweet spot', labelKey: 'nav.items.speed-sweetspot', color: 'text-emerald-400' },
+      { to: '/efficiency-target', icon: Icons.award, label: 'Efficiency target', labelKey: 'nav.items.efficiency-target', color: 'text-lime-400' },
+      { to: '/cold-start', icon: Icons.cooling, label: 'Cold start cost', labelKey: 'nav.items.cold-start', color: 'text-sky-400' },
+      { to: '/drive-compare', icon: Icons.gitCompare, label: 'Drive compare', labelKey: 'nav.items.drive-compare', color: 'text-orange-400' },
+      { to: '/explorer', icon: Icons.compass, label: 'Explorer', labelKey: 'nav.items.explorer', color: 'text-teal-400' },
+      { to: '/drive-calendar', icon: Icons.calendarClock, label: 'Drive calendar', labelKey: 'nav.items.drive-calendar', color: 'text-fuchsia-400' },
+      { to: '/milestones', icon: Icons.trip, label: 'Milestones', labelKey: 'nav.items.milestones', color: 'text-yellow-400' },
+      { to: '/lifetime-stats', icon: Icons.trends, label: 'Lifetime stats', labelKey: 'nav.items.lifetime-stats', color: 'text-yellow-400' },
+      { to: '/drive-score', icon: Icons.trophy, label: 'Drive score', labelKey: 'nav.items.drive-score', color: 'text-yellow-400' },
+      { to: '/fsd', icon: Icons.cpu, label: 'FSD insights', labelKey: 'nav.items.fsd', color: 'text-cyan-400' },
+      { to: '/speed-profile', icon: Icons.speed, label: 'Speed profile', labelKey: 'nav.items.speed-profile', color: 'text-rose-400' },
+      { to: '/driving-dynamics', icon: Icons.efficiency, label: 'Driving dynamics', labelKey: 'nav.items.driving-dynamics', color: 'text-red-400' },
+      { to: '/regen-efficiency', icon: Icons.recycle, label: 'Regen braking', labelKey: 'nav.items.regen-efficiency', color: 'text-green-400' },
+      { to: '/route-efficiency', icon: Icons.navigationAlt, label: 'Route efficiency', labelKey: 'nav.items.route-efficiency', color: 'text-emerald-400' },
+      { to: '/drive-dna', icon: Icons.palette, label: 'Drive DNA', labelKey: 'nav.items.drive-dna', color: 'text-fuchsia-400' },
+      { to: '/what-if', icon: Icons.preferences, label: 'What-if simulator', labelKey: 'nav.items.what-if', color: 'text-cyan-400' },
+      { to: '/departure-forecast', icon: Icons.calendarClock, label: 'Departure forecast', labelKey: 'nav.items.departure-forecast', color: 'text-sky-400' },
+      { to: '/arrival-reliability', icon: Icons.timer, label: 'Arrival reliability', labelKey: 'nav.items.arrival-reliability', color: 'text-cyan-400' },
+      { to: '/destination-transitions', icon: Icons.network, label: 'Destination transitions', labelKey: 'nav.items.destination-transitions', color: 'text-violet-400' },
+      { to: '/journey-fragmentation', icon: Icons.workflow, label: 'Journey fragmentation', labelKey: 'nav.items.journey-fragmentation', color: 'text-orange-400' },
+      { to: '/seasonal-efficiency', icon: Icons.calendar, label: 'Seasonal efficiency', labelKey: 'nav.items.seasonal-efficiency', color: 'text-emerald-400' },
+      { to: '/segments', icon: Icons.flag, label: 'Ghost racing', labelKey: 'nav.items.segments', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Charging',
+    titleKey: 'nav.groups.charging',
     items: [
-      { to: '/charging', icon: Icons.batteryCharging, label: 'Charging Overview', color: 'text-green-400' },
-      { to: '/tesla-charging-history', icon: Icons.receipt, label: 'Charge History', color: 'text-emerald-400' },
-      { to: '/charging-curve', icon: Icons.trendUp, label: 'Charging Curve', color: 'text-lime-400' },
-      { to: '/charging-heatmap', icon: Icons.calendarClock, label: 'Charging Patterns', color: 'text-cyan-400' },
-      { to: '/smart-charge', icon: Icons.calendarClock, label: 'Smart Charging', color: 'text-cyan-400' },
-      { to: '/powershare', icon: Icons.charging, label: 'Powershare', color: 'text-amber-400' },
+      { to: '/charging', icon: navRouteIcons['/charging'], label: 'Charging overview', labelKey: 'nav.items.charging', color: 'text-green-400' },
+      { to: '/tesla-charging-history', icon: Icons.receipt, label: 'Charge history', labelKey: 'nav.items.tesla-charging-history', color: 'text-emerald-400' },
+      { to: '/charging-curve', icon: Icons.trendUp, label: 'Charging curve', labelKey: 'nav.items.charging-curve', color: 'text-lime-400' },
+      { to: '/charging-heatmap', icon: Icons.calendarClock, label: 'Charging patterns', labelKey: 'nav.items.charging-heatmap', color: 'text-cyan-400' },
+      { to: '/smart-charge', icon: Icons.calendarClock, label: 'Smart charging', labelKey: 'nav.items.smart-charge', color: 'text-cyan-400' },
+      { to: '/charger-health', icon: Icons.activity, label: 'Charger health', labelKey: 'nav.items.charger-health', color: 'text-rose-400' },
+      { to: '/charge-interruption', icon: Icons.securityAlert, label: 'Charge interruption', labelKey: 'nav.items.charge-interruption', color: 'text-rose-400' },
+      { to: '/charger-resilience', icon: Icons.network, label: 'Charger resilience', labelKey: 'nav.items.charger-resilience', color: 'text-sky-400' },
+      { to: '/charge-departure-alignment', icon: Icons.calendarCheck, label: 'Charge alignment', labelKey: 'nav.items.charge-departure-alignment', color: 'text-emerald-400' },
+      { to: '/charging-thermal-tax', icon: Icons.climateHot, label: 'Charging thermal tax', labelKey: 'nav.items.charging-thermal-tax', color: 'text-orange-400' },
+      { to: '/powershare', icon: Icons.charging, label: 'Powershare', labelKey: 'nav.items.powershare', color: 'text-amber-400' },
     ],
   },
   {
     title: 'Battery',
+    titleKey: 'nav.groups.battery',
     items: [
-      { to: '/battery', icon: Icons.heartPulse, label: 'Battery Health', color: 'text-rose-400' },
-      { to: '/battery-cells', icon: Icons.battery, label: 'Battery Cells', color: 'text-purple-400' },
-      { to: '/battery-degradation', icon: Icons.trendDown, label: 'Battery Degradation', color: 'text-orange-400' },
-      { to: '/projected-range', icon: Icons.target, label: 'Projected Range', color: 'text-pink-400' },
-      { to: '/vampire-drain', icon: Icons.moon, label: 'Vampire Drain', color: 'text-indigo-400' },
-      { to: '/sleep-efficiency', icon: Icons.bedDouble, label: 'Sleep Efficiency', color: 'text-purple-400' },
+      { to: '/battery', icon: navRouteIcons['/battery'], label: 'Battery health', labelKey: 'nav.items.battery', color: 'text-rose-400' },
+      { to: '/battery-cells', icon: Icons.battery, label: 'Battery cells', labelKey: 'nav.items.battery-cells', color: 'text-purple-400' },
+      { to: '/battery-degradation', icon: Icons.trendDown, label: 'Battery degradation', labelKey: 'nav.items.battery-degradation', color: 'text-orange-400' },
+      { to: '/projected-range', icon: Icons.target, label: 'Projected range', labelKey: 'nav.items.projected-range', color: 'text-pink-400' },
+      { to: '/vampire-drain', icon: Icons.moon, label: 'Vampire drain', labelKey: 'nav.items.vampire-drain', color: 'text-indigo-400' },
+      { to: '/sleep-efficiency', icon: Icons.bedDouble, label: 'Sleep efficiency', labelKey: 'nav.items.sleep-efficiency', color: 'text-purple-400' },
+      { to: '/battery-passport', icon: Icons.securityCheck, label: 'Battery passport', labelKey: 'nav.items.battery-passport', color: 'text-emerald-400' },
+      { to: '/pack-capacity', icon: Icons.batteryFull, label: 'Pack capacity', labelKey: 'nav.items.pack-capacity', color: 'text-lime-400' },
+      { to: '/cycle-stress', icon: Icons.recycle, label: 'Battery cycle stress', labelKey: 'nav.items.cycle-stress', color: 'text-orange-400' },
+      { to: '/range-buffer', icon: Icons.battery, label: 'Range buffer', labelKey: 'nav.items.range-buffer', color: 'text-teal-400' },
+      { to: '/battery-care', icon: Icons.heart, label: 'Battery care', labelKey: 'nav.items.battery-care', color: 'text-emerald-400' },
+      { to: '/charge-advisor', icon: Icons.batteryCharging, label: 'Charge advisor', labelKey: 'nav.items.charge-advisor', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Energy',
+    titleKey: 'nav.groups.energy',
     items: [
-      { to: '/energy', icon: Icons.bolt, label: 'Energy Usage', color: 'text-yellow-400' },
-      { to: '/energy-flow', icon: Icons.arrowRightLeft, label: 'Energy Flow', color: 'text-yellow-400' },
-      { to: '/power-flow', icon: Icons.charging, label: 'Power Flow', color: 'text-orange-400' },
-      { to: '/energy-products', icon: Icons.home, label: 'Solar & Powerwall', color: 'text-lime-400' },
-    ],
-  },
-  {
-    title: 'Service',
-    items: [
-      { to: '/tire-pressure', icon: Icons.tirePressure, label: 'Tire Pressure', color: 'text-orange-400' },
-      { to: '/drivetrain-health', icon: Icons.cpu, label: 'Drivetrain Health', color: 'text-red-400' },
-      { to: '/software-updates', icon: Icons.download, label: 'Software Updates', color: 'text-teal-400' },
-      { to: '/maintenance', icon: Icons.maintenance, label: 'Maintenance', color: 'text-amber-400' },
+      { to: '/energy', icon: Icons.bolt, label: 'Energy usage', labelKey: 'nav.items.energy', color: 'text-yellow-400' },
+      { to: '/energy-flow', icon: Icons.arrowRightLeft, label: 'Energy flow', labelKey: 'nav.items.energy-flow', color: 'text-yellow-400' },
+      { to: '/power-flow', icon: Icons.charging, label: 'Power flow', labelKey: 'nav.items.power-flow', color: 'text-orange-400' },
+      { to: '/energy-products', icon: Icons.home, label: 'Solar & Powerwall', labelKey: 'nav.items.energy-products', color: 'text-lime-400' },
+      { to: '/energy-ledger', icon: Icons.receipt, label: 'Energy ledger', labelKey: 'nav.items.energy-ledger', color: 'text-emerald-400' },
+      { to: '/energy-orchestrator', icon: Icons.workflow, label: 'Energy orchestrator', labelKey: 'nav.items.energy-orchestrator', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Cabin',
+    titleKey: 'nav.groups.cabin',
     items: [
-      { to: '/climate-control', icon: Icons.climate, label: 'Climate Control', color: 'text-sky-400' },
-      { to: '/media-player', icon: Icons.headphones, label: 'Media Player', color: 'text-pink-400' },
+      { to: '/climate-control', icon: navRouteIcons['/climate-control'], label: 'Climate control', labelKey: 'nav.items.climate-control', color: 'text-sky-400' },
+      { to: '/cabin-thermal', icon: Icons.climateHot, label: 'Cabin thermal Model', labelKey: 'nav.items.cabin-thermal', color: 'text-orange-400' },
+      { to: '/hvac-cycling', icon: Icons.recycle, label: 'HVAC Cycling', labelKey: 'nav.items.hvac-cycling', color: 'text-cyan-400' },
+      { to: '/comfort-consistency', icon: Icons.speedCircle, label: 'Comfort consistency', labelKey: 'nav.items.comfort-consistency', color: 'text-violet-400' },
+      { to: '/preconditioning-effectiveness', icon: Icons.calendarClock, label: 'Preconditioning effectiveness', labelKey: 'nav.items.preconditioning-effectiveness', color: 'text-emerald-400' },
+      { to: '/media-player', icon: Icons.headphones, label: 'Media player', labelKey: 'nav.items.media-player', color: 'text-pink-400' },
+    ],
+  },
+  {
+    title: 'Service',
+    titleKey: 'nav.groups.service',
+    items: [
+      { to: '/tire-pressure', icon: Icons.tirePressure, label: 'Tire pressure', labelKey: 'nav.items.tire-pressure', color: 'text-orange-400' },
+      { to: '/tire-differential-drift', icon: Icons.trendDown, label: 'Tire differential drift', labelKey: 'nav.items.tire-differential-drift', color: 'text-rose-400' },
+      { to: '/drivetrain-health', icon: Icons.cpu, label: 'Drivetrain health', labelKey: 'nav.items.drivetrain-health', color: 'text-red-400' },
+      { to: '/software-updates', icon: Icons.download, label: 'Software updates', labelKey: 'nav.items.software-updates', color: 'text-teal-400' },
+      { to: '/firmware-impact', icon: Icons.gitCompare, label: 'Firmware impact', labelKey: 'nav.items.firmware-impact', color: 'text-violet-400' },
+      { to: '/maintenance', icon: Icons.maintenance, label: 'Maintenance', labelKey: 'nav.items.maintenance', color: 'text-amber-400' },
+      { to: '/service-intelligence', icon: Icons.stethoscope, label: 'Recall & service intelligence', labelKey: 'nav.items.service-intelligence', color: 'text-rose-400' },
+      { to: '/diagnostics/service-evidence', icon: Icons.fileJson, label: 'Service evidence pack', labelKey: 'nav.items.diagnostics_service-evidence', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Reports',
+    titleKey: 'nav.groups.reports',
     items: [
-      { to: '/statistics', icon: Icons.pieChart, label: 'Statistics', color: 'text-cyan-400' },
-      { to: '/analytics', icon: Icons.analytics, label: 'Analytics', color: 'text-indigo-400' },
-      { to: '/period-compare', icon: Icons.calendar, label: 'Period Comparison', color: 'text-orange-400' },
-      { to: '/efficiency', icon: Icons.leaf, label: 'Efficiency', color: 'text-amber-400' },
-      { to: '/temperature-impact', icon: Icons.climateHot, label: 'Temperature Impact', color: 'text-blue-400' },
-      { to: '/cost-analysis', icon: Icons.dollarSign, label: 'Cost Analysis', color: 'text-emerald-400' },
-      { to: '/tco', icon: Icons.wallet, label: 'Cost of Ownership', color: 'text-green-400' },
+      { to: '/statistics', icon: navRouteIcons['/statistics'], label: 'Statistics', labelKey: 'nav.items.statistics', color: 'text-cyan-400' },
+      { to: '/analytics', icon: navRouteIcons['/analytics'], label: 'Analytics', labelKey: 'nav.items.analytics', color: 'text-indigo-400' },
+      { to: '/period-compare', icon: navRouteIcons['/period-compare'], label: 'Period comparison', labelKey: 'nav.items.period-compare', color: 'text-orange-400' },
+      { to: '/efficiency', icon: navRouteIcons['/efficiency'], label: 'Efficiency', labelKey: 'nav.items.efficiency', color: 'text-amber-400' },
+      { to: '/temperature-impact', icon: Icons.climateHot, label: 'Temperature impact', labelKey: 'nav.items.temperature-impact', color: 'text-blue-400' },
+      { to: '/cost-analysis', icon: Icons.dollarSign, label: 'Cost analysis', labelKey: 'nav.items.cost-analysis', color: 'text-emerald-400' },
+      { to: '/tco', icon: Icons.wallet, label: 'Cost of ownership', labelKey: 'nav.items.tco', color: 'text-green-400' },
+      { to: '/share-card', icon: Icons.share, label: 'Share card studio', labelKey: 'nav.items.share-card', color: 'text-pink-400' },
+      { to: '/analytics/carbon', icon: Icons.leaf, label: 'Carbon intelligence', labelKey: 'nav.items.analytics_carbon', color: 'text-green-400' },
+      { to: '/drive-archetypes', icon: Icons.radar, label: 'Drive archetypes', labelKey: 'nav.items.drive-archetypes', color: 'text-fuchsia-400' },
+      { to: '/benchmarks/privacy', icon: Icons.securityCheck, label: 'Private benchmarks', labelKey: 'nav.items.benchmarks_privacy', color: 'text-emerald-400' },
     ],
   },
   {
     title: 'Commands',
+    titleKey: 'nav.groups.commands',
     items: [
-      { to: '/commands', icon: Icons.gamepad, label: 'Send Commands', color: 'text-fuchsia-400', dataTour: 'commands-section' },
-      { to: '/command-history', icon: Icons.history, label: 'Command History', color: 'text-violet-400' },
+      { to: '/commands', icon: Icons.gamepad, label: 'Send commands', labelKey: 'nav.items.commands', color: 'text-fuchsia-400', dataTour: 'commands-section' },
+      { to: '/command-history', icon: Icons.history, label: 'Command history', labelKey: 'nav.items.command-history', color: 'text-violet-400' },
+      { to: '/command-reliability', icon: Icons.securityCheck, label: 'Command reliability', labelKey: 'nav.items.command-reliability', color: 'text-emerald-400' },
     ],
   },
   {
     title: 'Automation',
+    titleKey: 'nav.groups.automation',
     items: [
-      { to: '/automations', icon: Icons.workflow, label: 'Automations', color: 'text-purple-400' },
-      { to: '/notifications/studio', icon: Icons.notificationsAdd, label: 'Alert Studio', color: 'text-fuchsia-400' },
-      { to: '/notifications/rules', icon: Icons.filter, label: 'Alert Rules', color: 'text-amber-400' },
+      { to: '/automations', icon: Icons.workflow, label: 'Automations', labelKey: 'nav.items.automations', color: 'text-purple-400' },
+      { to: '/automations/history', icon: Icons.calendarMinus, label: 'Automation history', labelKey: 'nav.items.automation-history', color: 'text-emerald-400' },
+      { to: '/notifications/studio', icon: Icons.notificationsAdd, label: 'Alert studio', labelKey: 'nav.items.notifications_studio', color: 'text-fuchsia-400' },
+      { to: '/notifications/rules', icon: Icons.filter, label: 'Alert rules', labelKey: 'nav.items.notifications_rules', color: 'text-amber-400' },
+      { to: '/notifications/packs', icon: Icons.package, label: 'Alert packs', labelKey: 'nav.items.notifications_packs', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Notifications',
+    titleKey: 'nav.groups.notifications',
     items: [
-      { to: '/notifications/inbox', icon: Icons.notifications, label: 'Notification Inbox', color: 'text-purple-400' },
-      { to: '/notifications/alerts', icon: Icons.notificationsActive, label: 'Alert Center', color: 'text-red-400' },
-      { to: '/notifications/channels', icon: Icons.send, label: 'Notification Channels', color: 'text-cyan-400' },
-      { to: '/notifications/webhooks', icon: Icons.cloud, label: 'Webhooks', color: 'text-sky-400' },
-      { to: '/notifications/browser', icon: Icons.notificationsActive, label: 'Browser Notifications', color: 'text-fuchsia-400' },
-      { to: '/notifications/quiet-hours', icon: Icons.clock, label: 'Quiet Hours', color: 'text-indigo-400' },
+      { to: '/notifications/inbox', icon: Icons.notifications, label: 'All notifications', labelKey: 'nav.items.notifications_inbox', color: 'text-purple-400' },
+      { to: '/notifications/channels', icon: Icons.send, label: 'Notification channels', labelKey: 'nav.items.notifications_channels', color: 'text-cyan-400' },
+      { to: '/notifications/browser', icon: Icons.notificationsActive, label: 'Browser notifications', labelKey: 'nav.items.notifications_browser', color: 'text-fuchsia-400' },
+      { to: '/notifications/quiet-hours', icon: Icons.clock, label: 'Quiet hours', labelKey: 'nav.items.notifications_quiet-hours', color: 'text-indigo-400' },
+      { to: '/notifications/health', icon: Icons.securityCheck, label: 'Notification health', labelKey: 'nav.items.notifications_health', color: 'text-emerald-400' },
+    ],
+  },
+  {
+    title: 'Advanced intelligence',
+    titleKey: 'nav.groups.advanced_intelligence',
+    items: [
+      { to: '/intelligence/twin-lab', icon: Icons.network, label: 'Vehicle twin lab', labelKey: 'nav.items.intelligence_twin-lab', color: 'text-cyan-400' },
+      { to: '/intelligence/firmware-canary', icon: Icons.flag, label: 'Firmware canary', labelKey: 'nav.items.intelligence_firmware-canary', color: 'text-violet-400' },
+      { to: '/intelligence/component-survival', icon: Icons.timer, label: 'Component survival', labelKey: 'nav.items.intelligence_component-survival', color: 'text-amber-400' },
+      { to: '/intelligence/road-hazards', icon: Icons.mapPinned, label: 'Road hazard mesh', labelKey: 'nav.items.intelligence_road-hazards', color: 'text-orange-400' },
+      { to: '/intelligence/behavioral-sentinel', icon: Icons.securityAlert, label: 'Behavioral sentinel', labelKey: 'nav.items.intelligence_behavioral-sentinel', color: 'text-rose-400' },
+      { to: '/intelligence/charging-forensics', icon: Icons.receipt, label: 'Charging forensics', labelKey: 'nav.items.intelligence_charging-forensics', color: 'text-emerald-400' },
+      { to: '/intelligence/journey-assurance', icon: Icons.navigationAlt, label: 'Journey assurance', labelKey: 'nav.items.intelligence_journey-assurance', color: 'text-sky-400' },
+      { to: '/intelligence/charging-site-twin', icon: Icons.charging, label: 'Charging site twin', labelKey: 'nav.items.intelligence_charging-site-twin', color: 'text-lime-400' },
+      { to: '/intelligence/federated-learning', icon: Icons.users, label: 'Federated learning', labelKey: 'nav.items.intelligence_federated-learning', color: 'text-purple-400' },
+      { to: '/intelligence/emergency-resilience', icon: Icons.home, label: 'Emergency resilience', labelKey: 'nav.items.intelligence_emergency-resilience', color: 'text-red-400' },
+      { to: '/intelligence/causal-lab', icon: Icons.scanSearch, label: 'Causal experiment lab', labelKey: 'nav.items.intelligence_causal-lab', color: 'text-fuchsia-400' },
+      { to: '/intelligence/tco-optimizer', icon: Icons.target, label: 'TCO optimizer', labelKey: 'nav.items.intelligence_tco-optimizer', color: 'text-green-400' },
+    ],
+  },
+  {
+    title: 'Ownership intelligence',
+    titleKey: 'nav.groups.ownership_intelligence',
+    items: [
+      { to: '/ownership/insurance-telematics', icon: Icons.securityCheck, label: 'Insurance telematics', labelKey: 'nav.items.ownership_insurance-telematics', color: 'text-teal-400' },
+      { to: '/ownership/tariff-lab', icon: Icons.bolt, label: 'Utility tariff lab', labelKey: 'nav.items.ownership_tariff-lab', color: 'text-lime-400' },
+      { to: '/ownership/charging-reconciliation', icon: Icons.receipt, label: 'Invoice reconciliation', labelKey: 'nav.items.ownership_charging-reconciliation', color: 'text-amber-400' },
+      { to: '/ownership/driver-attribution', icon: Icons.fingerprint, label: 'Driver attribution', labelKey: 'nav.items.ownership_driver-attribution', color: 'text-violet-400' },
+      { to: '/ownership/warranty-command', icon: Icons.award, label: 'Warranty command', labelKey: 'nav.items.ownership_warranty-command', color: 'text-cyan-400' },
+      { to: '/ownership/data-governance', icon: Icons.database, label: 'Data governance', labelKey: 'nav.items.ownership_data-governance', color: 'text-slate-400' },
+      { to: '/ownership/model-trust', icon: Icons.target, label: 'Model trust lab', labelKey: 'nav.items.ownership_model-trust', color: 'text-sky-400' },
+      { to: '/ownership/jurisdiction-compliance', icon: Icons.globe, label: 'Jurisdiction compliance', labelKey: 'nav.items.ownership_jurisdiction-compliance', color: 'text-indigo-400' },
+      { to: '/ownership/consumables-lifecycle', icon: Icons.package, label: 'Consumables lifecycle', labelKey: 'nav.items.ownership_consumables-lifecycle', color: 'text-rose-400' },
+      { to: '/ownership/subscription-roi', icon: Icons.wallet, label: 'Subscription ROI', labelKey: 'nav.items.ownership_subscription-roi', color: 'text-emerald-400' },
+    ],
+  },
+  {
+    title: 'Tesla physics',
+    titleKey: 'nav.groups.tesla_physics',
+    items: [
+      { to: '/tesla-physics', icon: Icons.sparkles, label: 'Physics overview', labelKey: 'nav.items.tesla-physics', color: 'text-cyan-400' },
+      { to: '/science', icon: Icons.analytics, label: 'Science lab', labelKey: 'nav.items.science', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Security',
+    titleKey: 'nav.groups.security',
     items: [
-      { to: '/security-access', icon: Icons.locked, label: 'Security & Access', color: 'text-emerald-400' },
-      { to: '/safety-settings', icon: Icons.securityCheck, label: 'Safety Settings', color: 'text-amber-400' },
-      { to: '/guard-mode', icon: Icons.securityAlert, label: 'Guard Mode', color: 'text-red-400' },
+      { to: '/security-access', icon: Icons.locked, label: 'Security & access', labelKey: 'nav.items.security-access', color: 'text-emerald-400' },
+      { to: '/safety-settings', icon: Icons.securityCheck, label: 'Safety settings', labelKey: 'nav.items.safety-settings', color: 'text-amber-400' },
+      { to: '/guard-mode', icon: Icons.securityAlert, label: 'Guard mode', labelKey: 'nav.items.guard-mode', color: 'text-red-400' },
     ],
   },
   {
     title: 'Account',
+    titleKey: 'nav.groups.account',
     items: [
-      { to: '/tesla-account', icon: Icons.user, label: 'Tesla Account', color: 'text-blue-400' },
-      { to: '/tesla-orders', icon: Icons.shoppingCart, label: 'Active Orders', color: 'text-teal-400' },
-      { to: '/fleet-api', icon: Icons.cloud, label: 'Fleet API', color: 'text-sky-400' },
-      { to: '/tesla-region', icon: Icons.globe, label: 'Region & API', color: 'text-emerald-400' },
-      { to: '/tesla-features', icon: Icons.flag, label: 'Feature Flags', color: 'text-purple-400' },
-      { to: '/account/2fa',      icon: Icons.securityCheck, label: 'Two-Factor Auth',  color: 'text-yellow-400', requiresAuth: true },
-      { to: '/account/sessions', icon: Icons.monitor,       label: 'Active Sessions',  color: 'text-cyan-400',   requiresAuth: true },
-      { to: '/account/privacy',  icon: Icons.security,      label: 'Privacy',          color: 'text-emerald-400' },
-      { to: '/me/activity',      icon: Icons.history,       label: 'My Activity',      color: 'text-cyan-400',   requiresAuth: true },
+      { to: '/tesla-account', icon: Icons.user, label: 'Tesla account', labelKey: 'nav.items.tesla-account', color: 'text-blue-400' },
+      { to: '/tesla-orders', icon: Icons.shoppingCart, label: 'Active orders', labelKey: 'nav.items.tesla-orders', color: 'text-teal-400' },
+      { to: '/fleet-api', icon: Icons.cloud, label: 'Fleet API', labelKey: 'nav.items.fleet-api', color: 'text-sky-400' },
+      { to: '/tesla-region', icon: Icons.globe, label: 'Region & API', labelKey: 'nav.items.tesla-region', color: 'text-emerald-400' },
+      { to: '/tesla-features', icon: Icons.flag, label: 'Feature flags', labelKey: 'nav.items.tesla-features', color: 'text-purple-400' },
+      { to: '/account/2fa',      icon: Icons.securityCheck, label: 'Two-factor auth', labelKey: 'nav.items.account_2fa',  color: 'text-yellow-400', requiresAuth: true },
+      { to: '/account/sessions', icon: Icons.monitor,       label: 'Active sessions', labelKey: 'nav.items.account_sessions',  color: 'text-cyan-400',   requiresAuth: true },
+      { to: '/account/privacy',  icon: Icons.security,      label: 'Privacy', labelKey: 'nav.items.account_privacy',          color: 'text-emerald-400' },
+      { to: '/me/activity',      icon: Icons.history,       label: 'My activity', labelKey: 'nav.items.me_activity',      color: 'text-cyan-400',   requiresAuth: true },
     ],
   },
   {
     title: 'Settings',
+    titleKey: 'nav.groups.settings',
     items: [
-      { to: '/settings', icon: Icons.settings, label: 'General Settings', color: 'text-[var(--text-muted)]' },
-      { to: '/chatbot', icon: HelixMark, label: 'Helix Chat', color: 'text-purple-400' },
-      { to: '/dev-tools', icon: Icons.hammer, label: 'Developer Tools', color: 'text-cyan-400' },
+      { to: '/settings', icon: navRouteIcons['/settings'], label: 'General settings', labelKey: 'nav.items.settings', color: 'text-[var(--text-muted)]' },
+      { to: '/settings/fleet-setup', icon: Icons.radio, label: 'Fleet setup', labelKey: 'nav.items.settings_fleet-setup', color: 'text-cyan-400' },
+      { to: '/chatbot', icon: HelixMark, label: 'Helix chat', labelKey: 'nav.items.chatbot', color: 'text-purple-400' },
+      { to: '/dev-tools', icon: Icons.hammer, label: 'Developer tools', labelKey: 'nav.items.dev-tools', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Integrations',
+    titleKey: 'nav.groups.integrations',
     items: [
-      { to: '/integrations/helix', icon: HelixMark, label: 'Helix', color: 'text-purple-400' },
-      { to: '/api-keys', icon: Icons.key, label: 'API Keys', color: 'text-amber-400' },
-      { to: '/gas-price', icon: Icons.fuel, label: 'Gas Prices', color: 'text-orange-400' },
+      { to: '/integrations/helix', icon: Icons.link, label: 'Helix', labelKey: 'nav.items.integrations_helix', color: 'text-purple-400' },
+      { to: '/api-keys', icon: Icons.key, label: 'API keys', labelKey: 'nav.items.api-keys', color: 'text-amber-400' },
+      { to: '/gas-price', icon: Icons.fuel, label: 'Gas prices', labelKey: 'nav.items.gas-price', color: 'text-orange-400' },
+      { to: '/intelligence-packs', icon: Icons.package, label: 'Intelligence packs', labelKey: 'nav.items.intelligence-packs', color: 'text-cyan-400' },
     ],
   },
   {
     title: 'Data',
+    titleKey: 'nav.groups.data',
     items: [
-      { to: '/data-export', icon: Icons.hardDriveDownload, label: 'Data Export', color: 'text-lime-400' },
-      { to: '/backup', icon: Icons.databaseBackup, label: 'Backup & Restore', color: 'text-teal-400' },
-      { to: '/data-repair', icon: Icons.stethoscope, label: 'Data Repair', color: 'text-amber-400' },
+      { to: '/data-export', icon: Icons.hardDriveDownload, label: 'Data export', labelKey: 'nav.items.data-export', color: 'text-lime-400' },
+      { to: '/backup', icon: Icons.databaseBackup, label: 'Backup & restore', labelKey: 'nav.items.backup', color: 'text-teal-400' },
+      { to: '/data-repair', icon: Icons.stethoscope, label: 'Data repair', labelKey: 'nav.items.data-repair', color: 'text-amber-400' },
     ],
   },
   {
     title: 'Diagnostics',
+    titleKey: 'nav.groups.diagnostics',
     items: [
-      { to: '/system-status', icon: Icons.efficiency, label: 'System Status', color: 'text-emerald-400' },
-      { to: '/db-health', icon: Icons.hardDrive, label: 'Database Health', color: 'text-emerald-400' },
-      { to: '/anomaly-detection', icon: Icons.scanSearch, label: 'Anomaly Detection', color: 'text-red-400' },
-      { to: '/signals', icon: Icons.activity, label: 'Live Signals', color: 'text-neon-cyan', dataTour: 'live-signals-section' },
-      { to: '/admin/live-signals', icon: Icons.radioTower, label: 'Live Signal Inspector', color: 'text-cyan-400' },
-      { to: '/admin/ingest-xray', icon: Icons.scanSearch, label: 'Ingest X-Ray', color: 'text-sky-400' },
-      { to: '/admin/dlq', icon: Icons.severityCritical, label: 'DLQ Inspector', color: 'text-red-400' },
-      { to: '/admin/flags', icon: Icons.flag, label: 'Feature Flags', color: 'text-purple-400' },
-      { to: '/admin/schema-drift', icon: Icons.fingerprint, label: 'Schema Drift', color: 'text-purple-400' },
-      { to: '/admin/slow-queries', icon: Icons.timer, label: 'Slow Queries', color: 'text-amber-400' },
-      { to: '/admin/vehicle-cost', icon: Icons.wallet, label: 'Vehicle Cost', color: 'text-lime-400' },
-      { to: '/admin/disk-forecast', icon: Icons.hardDrive, label: 'Disk Forecast', color: 'text-teal-400' },
-      { to: '/admin/secret-rotation', icon: Icons.securityCheck, label: 'Secret Rotation', color: 'text-cyan-400' },
-      { to: '/admin/audit-log', icon: Icons.history, label: 'Audit Log', color: 'text-indigo-400' },
-      { to: '/admin/gdpr-exports', icon: Icons.hardDriveDownload, label: 'GDPR Exports', color: 'text-emerald-400' },
-      { to: '/state-debugger', icon: Icons.bug, label: 'State Debugger', color: 'text-purple-400' },
-      { to: '/mqtt-inspector', icon: Icons.radio, label: 'MQTT Inspector', color: 'text-blue-400' },
-      { to: '/redis-signals', icon: Icons.server, label: 'Redis Signals', color: 'text-orange-400' },
-      { to: '/admin/telemetry/coverage', icon: Icons.cloud, label: 'Telemetry Coverage', color: 'text-sky-400' },
-      { to: '/api-logs', icon: Icons.fileText, label: 'API Logs', color: 'text-amber-400' },
-      { to: '/api-playground', icon: Icons.terminal, label: 'API Playground', color: 'text-emerald-400' },
+      { to: '/system-status', icon: Icons.speedCircle, label: 'System status', labelKey: 'nav.items.system-status', color: 'text-emerald-400' },
+      { to: '/tesla-api-usage', icon: Icons.activity, label: 'Tesla API usage', labelKey: 'nav.items.tesla-api-usage', color: 'text-cyan-400' },
+      { to: '/outage', icon: Icons.history, label: 'Outage autobiography', labelKey: 'nav.items.outage', color: 'text-indigo-400' },
+      { to: '/db-health', icon: Icons.hardDrive, label: 'Database health', labelKey: 'nav.items.db-health', color: 'text-emerald-400' },
+      { to: '/anomaly-detection', icon: Icons.scanSearch, label: 'Anomaly detection', labelKey: 'nav.items.anomaly-detection', color: 'text-red-400' },
+      { to: '/diagnostics/rul', icon: Icons.timer, label: 'Remaining useful life', labelKey: 'nav.items.diagnostics_rul', color: 'text-amber-400' },
+      { to: '/diagnostics/root-cause', icon: Icons.network, label: 'Root-cause intelligence', labelKey: 'nav.items.diagnostics_root-cause', color: 'text-cyan-400' },
+      { to: '/dashcam', icon: Icons.show, label: 'Dashcam & Sentry', labelKey: 'nav.items.dashcam', color: 'text-indigo-400' },
+      { to: '/signals', icon: Icons.activity, label: 'Live signals', labelKey: 'nav.items.signals', color: 'text-neon-cyan', dataTour: 'live-signals-section' },
+      { to: '/admin/live-signals', icon: Icons.radioTower, label: 'Live signal inspector', labelKey: 'nav.items.admin_live-signals', color: 'text-cyan-400' },
+      { to: '/admin/ingest-xray', icon: Icons.scanSearch, label: 'Ingest X-Ray', labelKey: 'nav.items.admin_ingest-xray', color: 'text-sky-400' },
+      { to: '/admin/dlq', icon: Icons.severityCritical, label: 'DLQ inspector', labelKey: 'nav.items.admin_dlq', color: 'text-red-400' },
+      { to: '/admin/flags', icon: Icons.flag, label: 'Platform feature flags', labelKey: 'nav.items.admin_flags', color: 'text-purple-400' },
+      { to: '/admin/schema-drift', icon: Icons.fingerprint, label: 'Schema drift', labelKey: 'nav.items.admin_schema-drift', color: 'text-purple-400' },
+      { to: '/admin/slow-queries', icon: Icons.timer, label: 'Slow queries', labelKey: 'nav.items.admin_slow-queries', color: 'text-amber-400' },
+      { to: '/admin/vehicle-cost', icon: Icons.wallet, label: 'Vehicle cost', labelKey: 'nav.items.admin_vehicle-cost', color: 'text-lime-400' },
+      { to: '/admin/data-quality', icon: Icons.scanSearch, label: 'Data quality', labelKey: 'nav.items.admin_data-quality', color: 'text-sky-400' },
+      { to: '/admin/disk-forecast', icon: Icons.trendUp, label: 'Disk forecast', labelKey: 'nav.items.admin_disk-forecast', color: 'text-teal-400' },
+      { to: '/admin/secret-rotation', icon: Icons.securityCheck, label: 'Secret rotation', labelKey: 'nav.items.admin_secret-rotation', color: 'text-cyan-400' },
+      { to: '/admin/audit-log', icon: Icons.history, label: 'Audit log', labelKey: 'nav.items.admin_audit-log', color: 'text-indigo-400' },
+      { to: '/admin/gdpr-exports', icon: Icons.hardDriveDownload, label: 'GDPR exports', labelKey: 'nav.items.admin_gdpr-exports', color: 'text-emerald-400' },
+      { to: '/state-debugger', icon: Icons.bug, label: 'State debugger', labelKey: 'nav.items.state-debugger', color: 'text-purple-400' },
+      { to: '/mqtt-inspector', icon: Icons.radio, label: 'MQTT inspector', labelKey: 'nav.items.mqtt-inspector', color: 'text-blue-400' },
+      { to: '/signal-correlation', icon: Icons.network, label: 'Signal correlation', labelKey: 'nav.items.signal-correlation', color: 'text-cyan-400' },
+      { to: '/signal-entropy', icon: Icons.fingerprint, label: 'Signal entropy', labelKey: 'nav.items.signal-entropy', color: 'text-violet-400' },
+      { to: '/signal-trend', icon: Icons.trendUp, label: 'Signal trend', labelKey: 'nav.items.signal-trend', color: 'text-emerald-400' },
+      { to: '/signal-change-points', icon: Icons.activity, label: 'Signal change points', labelKey: 'nav.items.signal-change-points', color: 'text-orange-400' },
+      { to: '/signal-deadband', icon: Icons.preferences, label: 'Signal deadband advisor', labelKey: 'nav.items.signal-deadband', color: 'text-lime-400' },
+      { to: '/signal-mutual-information', icon: Icons.gitCompare, label: 'Nonlinear signal coupling', labelKey: 'nav.items.signal-mutual-information', color: 'text-fuchsia-400' },
+      { to: '/redis-signals', icon: Icons.server, label: 'Redis signals', labelKey: 'nav.items.redis-signals', color: 'text-orange-400' },
+      { to: '/admin/telemetry/coverage', icon: Icons.cloud, label: 'Telemetry coverage', labelKey: 'nav.items.admin_telemetry_coverage', color: 'text-sky-400' },
+      { to: '/api-logs', icon: Icons.fileText, label: 'API logs', labelKey: 'nav.items.api-logs', color: 'text-amber-400' },
+      { to: '/api-playground', icon: Icons.terminal, label: 'API playground', labelKey: 'nav.items.api-playground', color: 'text-emerald-400' },
     ],
   },
   {
     title: 'About',
+    titleKey: 'nav.groups.about',
     items: [
-      { to: '/roadmap', icon: Icons.signpost, label: 'Roadmap', color: 'text-violet-400' },
+      { to: '/roadmap', icon: Icons.signpost, label: 'Roadmap', labelKey: 'nav.items.roadmap', color: 'text-violet-400' },
     ],
   },
-]
+].map(section => ({
+  ...section,
+  items: section.items.map(item => ({
+    ...item,
+    icon: SIDEBAR_ROUTE_ICONS[item.to] ?? item.icon,
+  })),
+}))
 
 type NavSection = (typeof navSections)[number]
 type NavItem = NavSection['items'][number]
@@ -451,18 +525,12 @@ function isVisibleNavItem(item: NavItem, vehicleCount: number, isForwardAuth: bo
   return true
 }
 
-function isActiveNavPath(pathname: string, to: string) {
-  return to === '/'
-    ? pathname === '/'
-    : pathname === to || pathname.startsWith(to + '/')
-}
-
 function findNavItemByPath(pathname: string) {
-  for (const section of navSections) {
-    const item = section.items.find(candidate => isActiveNavPath(pathname, candidate.to))
-    if (item) return { section, item }
-  }
-  return null
+  const found = findMostSpecificNavEntry(navSections, pathname)
+  if (!found) return null
+  const section = navSections.find(candidate => candidate.title === found.sectionTitle)
+  if (!section) return null
+  return { section, item: found.item }
 }
 
 function findNavItemByExactPath(to: string) {
@@ -471,6 +539,24 @@ function findNavItemByExactPath(to: string) {
     if (item) return { section, item }
   }
   return null
+}
+
+/**
+ * Every destination the canonical catalog knows about.
+ *
+ * Used to reconcile persisted pin / recent lists: a stored path that no longer
+ * exists (route removed or renamed between releases) is a dead link, so it is
+ * dropped before it can be rendered OR re-persisted. Visibility predicates
+ * (`minVehicles`, `requiresAuth`) are deliberately NOT applied here — those
+ * are transient states, and a pin must survive plugging in a second vehicle.
+ */
+const NAV_CATALOG_PATHS: ReadonlySet<string> = new Set(
+  navSections.flatMap(section => section.items.map(item => item.to)),
+)
+
+/** Drop paths the catalog no longer contains, preserving order. */
+export function reconcileNavPaths(paths: readonly string[]): string[] {
+  return paths.filter(path => NAV_CATALOG_PATHS.has(path))
 }
 
 /**
@@ -490,7 +576,7 @@ function findNavItemByExactPath(to: string) {
  * A small palette icon button that opens a popover containing a compact
  * `<ThemePicker>`. The popover hides the custom-color builder to keep it
  * small; users who want to build a custom theme follow the "Customize…"
- * link to /settings/appearance.
+ * link to /settings#appearance.
  *
  * Listens for `open-theme-popover` window events so other surfaces (the
  * command palette, the dashboard first-run banner) can open the popover
@@ -499,8 +585,12 @@ function findNavItemByExactPath(to: string) {
 function ThemeQuickSwitcher({
   className,
   placement = 'right',
+  onOpen,
+  triggerIcon,
 }: {
   className?: string
+  onOpen?: () => void
+  triggerIcon?: React.ReactNode
   /**
    * Which side of the trigger to anchor the popover to. The popover
    * grows AWAY from the anchored side, so use 'left' when the trigger
@@ -521,7 +611,7 @@ function ThemeQuickSwitcher({
   // backdrop-filter, and the main content area (`relative z-10`) sits
   // above it — without a portal the popover renders BEHIND dashboard
   // content that overflows into its area.
-  const [coords, setCoords] = useState<{ top: number; left?: number; right?: number } | null>(null)
+  const [coords, setCoords] = useState<{ top: number; bottom?: number; left?: number; right?: number } | null>(null)
 
   // Outside-click + Escape dismissal — same pattern as SavedViewMenu.
   useEffect(() => {
@@ -530,10 +620,17 @@ function ThemeQuickSwitcher({
       const target = e.target as Node
       if (containerRef.current?.contains(target)) return
       if (popoverRef.current?.contains(target)) return
+      if (document.activeElement?.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]')) return
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const owner = e.target instanceof Element
+        ? e.target.closest('[role="dialog"], [role="alertdialog"]')
+        : null
+      if (owner && owner !== popoverRef.current) return
+      e.stopPropagation()
+      setOpen(false)
     }
     document.addEventListener('mousedown', onClickOutside)
     document.addEventListener('keydown', onKey)
@@ -545,10 +642,12 @@ function ThemeQuickSwitcher({
 
   // Cross-component opener — wired by the command palette + first-run banner.
   useEffect(() => {
+    // The header owns global open requests; the footer picker is trigger-owned.
+    if (placement === 'left') return
     const handler = () => setOpen(true)
     window.addEventListener('open-theme-popover', handler)
     return () => window.removeEventListener('open-theme-popover', handler)
-  }, [])
+  }, [placement])
 
   // Recompute popover coordinates whenever it opens or the viewport
   // changes (resize, scroll). Uses capture-phase scroll so nested
@@ -563,10 +662,13 @@ function ThemeQuickSwitcher({
       if (!el) return
       const rect = el.getBoundingClientRect()
       const top = rect.bottom + 8 // matches the previous mt-2 spacing
+      const vertical = rect.top > window.innerHeight / 2
+        ? { bottom: window.innerHeight - rect.top + 8 }
+        : {}
       if (placement === 'left') {
-        setCoords({ top, left: rect.left })
+        setCoords({ top, ...vertical, left: rect.left })
       } else {
-        setCoords({ top, right: window.innerWidth - rect.right })
+        setCoords({ top, ...vertical, right: window.innerWidth - rect.right })
       }
     }
     update()
@@ -582,83 +684,104 @@ function ThemeQuickSwitcher({
     <div ref={containerRef} className={`relative inline-block ${className ?? ''}`} data-role="theme-popover">
       <Button
         ref={triggerRef}
+        data-nav-action={triggerIcon ? true : undefined}
         type="button"
         variant="ghost"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t('theme.openPicker', 'Open theme picker')}
-        onClick={() => setOpen(v => !v)}
-        className="h-9 w-9 rounded-lg p-0 text-[var(--text-secondary)] hover:bg-white/[0.08] hover:text-[var(--text-primary)]"
+        onClick={() => { if (!open) onOpen?.(); setOpen(v => !v) }}
+        className="h-11 w-11 rounded-shape-md p-0 text-[var(--text-secondary)] hover:bg-[var(--control-bg)] hover:text-[var(--text-primary)] md:h-9 md:w-9"
       >
-        <Icons.palette className="h-5 w-5" aria-hidden="true" />
+        {triggerIcon ?? <Icons.palette className="h-5 w-5" aria-hidden="true" />}
       </Button>
-      {open && coords && createPortal(
-        <div
-          ref={popoverRef}
-          role="dialog"
-          aria-label={t('theme.openPicker', 'Open theme picker')}
-          style={{
-            position: 'fixed',
-            top: coords.top,
-            ...(coords.left !== undefined ? { left: coords.left } : {}),
-            ...(coords.right !== undefined ? { right: coords.right } : {}),
-          }}
-          className="z-[80] w-[22rem] max-w-[calc(100vw-1rem)] rounded-xl border border-[var(--glass-border)] bg-[var(--surface-1)] p-4 shadow-2xl"
-        >
-          <ThemePicker compact showMode showCustom={false} onChange={() => setOpen(false)} onModeChange={() => setOpen(false)} />
-          <div className="mt-3 flex justify-end border-t border-[var(--glass-border)] pt-3">
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => {
-                setOpen(false)
-                navigate('/settings#appearance')
-              }}
-              className="h-auto px-2 py-1 text-xs font-medium text-cyan-300 hover:bg-transparent hover:text-cyan-200"
-            >
-              {t('theme.customize', 'Customize…')}
-            </Button>
-          </div>
-        </div>,
-        document.body,
+      {open && coords && (
+        <Suspense fallback={null}>
+          <ThemeQuickSwitcherPopover
+            coords={coords}
+            popoverRef={popoverRef}
+            triggerRef={triggerRef}
+            onClose={() => setOpen(false)}
+            onCustomize={() => {
+              setOpen(false)
+              navigate('/settings#appearance')
+            }}
+          />
+        </Suspense>
       )}
     </div>
   )
 }
 
+const MOBILE_BRAND_CONTAINMENT = 'min-w-0 max-w-full [&>span]:min-w-0 [&>span]:truncate'
+
 export default function Layout() {
-  // Sidebar style preference — localStorage-backed, cross-tab synced.
-  // Defaults to 'linear'; user can change via Settings → Appearance.
-  const sidebarStyle = useSidebarStyle()
+  const presentation = usePresentationMode()
+  const { preferences: productPreferences } = useProductPreferences()
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const [expandedSections, setExpandedSections] = useState<Set<string>>(() => {
+  const sidebarTriggerRef = useRef<HTMLButtonElement>(null)
+  const mobileHeaderRef = useRef<HTMLElement>(null)
+  const mobileHeaderSpacerRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const header = mobileHeaderRef.current
+    const spacer = mobileHeaderSpacerRef.current
+    if (!header || !spacer || typeof ResizeObserver === 'undefined') return
+    const reserveHeaderHeight = () => {
+      const height = header.getBoundingClientRect().height
+      if (height > 0) spacer.style.height = `${height}px`
+    }
+    reserveHeaderHeight()
+    const observer = new ResizeObserver(reserveHeaderHeight)
+    observer.observe(header)
+    return () => {
+      observer.disconnect()
+      spacer.style.removeProperty('height')
+    }
+  }, [sidebarOpen, presentation.mode])
+  const [deckPanelOpen, setDeckPanelOpen] = useState(() => {
     try {
-      const stored = window.localStorage.getItem(EXPANDED_NAV_STORAGE_KEY)
-      const parsed = stored ? JSON.parse(stored) as string[] : []
-      return new Set(parsed.length > 0 ? parsed : ['Home'])
+      const stored = window.localStorage.getItem('teslasync-deck-panel-open')
+      if (stored !== null) return stored !== '0'
+      // Fresh default is viewport-aware: on desktop the open panel docks
+      // in-flow (harmless), but below the desktop breakpoint it renders as
+      // a modal overlay that would cover page content on first paint.
+      return window.innerWidth >= 1280
     } catch {
-      return new Set(['Home'])
+      return false
     }
   })
-  const [recentNavPaths, setRecentNavPaths] = useState<string[]>(() => {
+  // Viewport bracket read synchronously so the deck Suspense fallback below
+  // reserves the exact in-flow width of the loaded deck. Same brackets as
+  // CommandDeck's own viewport state (phone <768 < tablet <1280 <= desktop).
+  const [deckViewport] = useState(() => window.innerWidth < 768 ? 'phone' : window.innerWidth < 1280 ? 'tablet' : 'desktop')
+  useEffect(() => {
     try {
-      const stored = window.localStorage.getItem(RECENT_NAV_STORAGE_KEY)
-      const parsed = stored ? JSON.parse(stored) as string[] : []
-      return parsed.slice(0, MAX_RECENT_NAV_ITEMS)
+      window.localStorage.setItem('teslasync-deck-panel-open', deckPanelOpen ? '1' : '0')
     } catch {
-      return []
+      // The panel still opens and closes for the session.
     }
-  })
-  const [pinnedNavPaths, setPinnedNavPaths] = useState<string[]>(() => {
-    try {
-      const stored = window.localStorage.getItem(PINNED_NAV_STORAGE_KEY)
-      const parsed = stored ? JSON.parse(stored) as string[] : []
-      return (stored ? parsed : DEFAULT_PINNED_NAV_PATHS).slice(0, MAX_PINNED_NAV_ITEMS)
-    } catch {
-      return DEFAULT_PINNED_NAV_PATHS
-    }
-  })
+  }, [deckPanelOpen])
+  const [recentNavPaths, setRecentNavPathsState] = useState<string[]>(
+    () => reconcileNavPaths(getRecentNavPaths()),
+  )
+  const [recentPagePaths, setRecentPagePaths] = useState(() => getRecentPages().map(page => page.path))
+  useEffect(() => subscribeRecentPages(() => setRecentPagePaths(getRecentPages().map(page => page.path))), [])
+  const [pinnedNavPaths, setPinnedNavPathsState] = useState<string[]>(
+    () => reconcileNavPaths(getPinnedNavPaths()),
+  )
+  const applyServerPins = useCallback((paths: string[]) => {
+    const reconciled = reconcileNavPaths(paths)
+    setPinnedNavPathsState(previous => navPathsEqual(previous, reconciled) ? previous : reconciled)
+  }, [])
+  const navigationPins = useNavigationPins(pinnedNavPaths, applyServerPins)
   const location = useLocation()
+  useEffect(() => {
+    setSidebarOpen(false)
+  }, [location.pathname])
+  const workspaceScope = useMemo(
+    () => getWorkspaceRouteScope(location.pathname),
+    [location.pathname],
+  )
   const { t } = useTranslation()
 
   // SSE alert toasts. Live-pipe health is rendered by `<LiveIndicator>`
@@ -702,6 +825,7 @@ export default function Layout() {
       }
     },
   })
+  // The shell is the sole SSE browser-notification and sound delivery owner.
   useNotificationListener()
   // Browser tab badging. These three hooks
   // share the SSE singleton with `useNotificationListener` above; no
@@ -712,12 +836,24 @@ export default function Layout() {
   useDynamicAppIcon()
   useTitleBadge()
   useFaviconBadge()
+  useAppBadge()
   useCriticalAlertFlash()
   const { mode: shortcutMode, showCheatSheet, toggleCheatSheet } = useKeyboardShortcuts()
   // Footer status bar. When the user has hidden the
   // bar the main content reclaims the space — track the prefs reactively
   // so the layout reflows on toggle.
   const statusBarPrefs = useStatusBarPrefs()
+
+  useEffect(() => {
+    const root = document.documentElement
+    const standard = presentation.mode === 'standard'
+    root.dataset.tabBar = standard ? 'on' : 'off'
+    root.dataset.statusBar = standard && statusBarPrefs.enabled ? 'on' : 'off'
+    return () => {
+      delete root.dataset.tabBar
+      delete root.dataset.statusBar
+    }
+  }, [presentation.mode, statusBarPrefs.enabled])
 
   // The CommandPalette's "Show keyboard shortcuts" command (and any other
   // caller) toggles the cheat sheet by dispatching this custom event so the
@@ -750,6 +886,42 @@ export default function Layout() {
     activeTourDef ? { id: activeTourDef.id, version: activeTourDef.version } : undefined,
   )
 
+  // DB-backed tour completion. The per-tour "seen" flags live in localStorage,
+  // which is wiped when the user clears cookies/site data — so the intro tour
+  // used to re-appear after every clear. Mirror the flags into the persisted
+  // settings row (like theme/units) so completion survives a clear and syncs
+  // across devices.
+  const { data: settings } = useSettings()
+  const queryClient = useQueryClient()
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
+  const activeTourDefRef = useRef(activeTourDef)
+  activeTourDefRef.current = activeTourDef
+
+  const persistTourDone = useCallback((id: string, version: number) => {
+    const base = settingsRef.current
+    if (!base) return
+    const token = completedTourToken(id, version)
+    const current = base.completed_tours ?? []
+    if (current.includes(token)) return
+    const next = { ...base, completed_tours: [...current, token] }
+    // Optimistically update the cache so a second tour in the same session
+    // sees the first token, then persist (fire-and-forget — localStorage
+    // already suppresses a re-prompt this session).
+    queryClient.setQueryData(settingsKeys.settings, next)
+    request('/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    }).catch(() => {})
+  }, [queryClient])
+
+  // Seed local per-tour flags from the server list so a cleared browser does
+  // not re-trigger a tour the user already finished. Idempotent.
+  useEffect(() => {
+    if (settings?.completed_tours) seedCompletedFromServer(settings.completed_tours)
+  }, [settings?.completed_tours])
+
   // Listen for "start tour" events from the launcher / palette / settings.
   useEffect(() => {
     const handler = (event: Event) => {
@@ -770,6 +942,12 @@ export default function Layout() {
   // funnel through the existing state machine instead of duplicating it.
   useEffect(() => {
     return subscribeToBroadcast((msg) => {
+      // Mirror a peer tab's completion into this tab's local flags so it does
+      // not re-auto-start the same tour.
+      if (msg.type === 'tour.completed') {
+        markTourCompleted(msg.tourId, msg.version)
+        return
+      }
       if (msg.type !== 'tour.replay-requested') return
       if (!msg.tourId || !TOURS[msg.tourId]) return
       dispatchTourStart(msg.tourId)
@@ -790,10 +968,15 @@ export default function Layout() {
   const wasTourActiveRef = useRef(false)
   useEffect(() => {
     if (wasTourActiveRef.current && !tour.isActive) {
+      // Tour just finished or was skipped — mirror completion into the DB so
+      // it survives a cookies/site-data clear (useTour already wrote the local
+      // flag). Then clear so a future launch can re-trigger it.
+      const def = activeTourDefRef.current
+      if (def) persistTourDone(def.id, def.version)
       setActiveTourId(null)
     }
     wasTourActiveRef.current = tour.isActive
-  }, [tour.isActive])
+  }, [tour.isActive, persistTourDone])
 
   // Auto-skip steps whose target element is missing (e.g. mobile hides them).
   useEffect(() => {
@@ -807,31 +990,49 @@ export default function Layout() {
   // in the footer <VersionSegment>.
 
   // Live data for sidebar
-  const { data: alerts } = useQuery({ queryKey: ['alerts-sidebar'], queryFn: () => request<Alert[]>('/alerts?limit=50&offset=0'), refetchInterval: 30_000, retry: 1 })
-  const { data: vehicles } = useQuery({ queryKey: ['vehicles-sidebar'], queryFn: () => request<Vehicle[]>('/vehicles'), refetchInterval: 60_000, retry: 1 })
+  const { data: alerts } = useAlerts()
+  const { data: vehicles } = useVehicles()
   const unreadAlerts = alerts?.filter(a => !a.is_read).length ?? 0
   const vehicleCount = vehicles?.length ?? 0
-
-  // Auto-start the dashboard tour the first time a user lands on `/` with at
-  // least one vehicle linked. Per-feature tours stay launcher-only — see
-  // `tourRegistry.TOURS[*].autoStart` for the predicate. Re-evaluates when
-  // the route or fleet size changes; the per-tour completion key (versioned)
-  // prevents duplicate prompts.
-  useEffect(() => {
-    if (activeTourId) return
-    for (const def of Object.values(TOURS)) {
-      if (!def.autoStart) continue
-      if (isTourCompletedById(def.id, def.version)) continue
-      if (def.autoStart({ pathname: location.pathname, vehicleCount })) {
-        const timer = window.setTimeout(() => setActiveTourId(def.id), 1500)
-        return () => window.clearTimeout(timer)
-      }
+  // Focused vehicle for sidebar suggestions: the persisted selection when
+  // it still exists, else the first vehicle. Router-free on purpose —
+  // suggestions are hints and must never trigger navigation. The live
+  // state query shares its cache key with the status bar, so it rarely
+  // costs an extra request.
+  const { vehicleId: storedVehicleId } = useSelectedVehicleStore()
+  const suggestionVehicleId = useMemo(() => {
+    if (storedVehicleId != null && vehicles?.some(vehicle => vehicle.id === storedVehicleId)) {
+      return storedVehicleId
     }
-  }, [location.pathname, vehicleCount, activeTourId])
+    return vehicles?.[0]?.id ?? 0
+  }, [storedVehicleId, vehicles])
+  const suggestionVehicle = vehicles?.find(vehicle => vehicle.id === suggestionVehicleId) ?? null
+  const { data: suggestionVehicleState } = useVehicleState(suggestionVehicleId)
+  const criticalAlertCount = useMemo(
+    () => alerts?.filter(alert => !alert.is_read && (alert.severity === 'critical' || alert.severity === 'warning')).length ?? 0,
+    [alerts],
+  )
 
-  // Stale sessions count for Data Repair badge
-  const { data: staleSessions } = useQuery({ queryKey: ['stale-sessions-sidebar'], queryFn: () => request<StaleSessionsResponse>('/data-repair/stale-sessions'), refetchInterval: 60_000, retry: 1 })
-  const staleCount = (staleSessions?.stale_charging?.length ?? 0) + (staleSessions?.stale_drives?.length ?? 0)
+  // HELP-01: there is no tour auto-start effect here any more.
+  //
+  // This used to walk `TOURS`, evaluate each `autoStart` predicate on every
+  // route change, and open the seven-step dashboard spotlight 1.5s after a
+  // user with a linked vehicle landed on `/`. Nobody asked for it, it fired on
+  // a route the user had chosen for some other purpose, and it took the whole
+  // screen. Tours are now reachable only through the launcher (help button,
+  // command palette, settings card), and unsolicited onboarding is limited to
+  // the single inline, dismissible hint rendered by `<TaskOnboardingHost>` —
+  // route-scoped, state-gated, versioned, and suppressed for experienced
+  // users. See `lib/onboardingTasks.ts`.
+  //
+  // `TOURS` is still imported: the TOUR_START_EVENT listener above resolves
+  // explicitly-requested tour ids against it.
+
+  // Use the durable case summary for the navigation badge. Running the direct
+  // stale-session diagnostic in global chrome made every route pay for a
+  // comparatively expensive forensic query.
+  const { data: repairStats } = useRepairCaseStats()
+  const staleCount = (repairStats?.open ?? 0) + (repairStats?.in_review ?? 0)
 
   // Hide auth-gated nav items (e.g. "My Activity") when the deployment isn't
   // running behind a ForwardAuth identity provider — the underlying endpoints
@@ -839,16 +1040,31 @@ export default function Layout() {
   const isForwardAuth = useIsForwardAuth()
 
   const activeNavEntry = useMemo(() => findNavItemByPath(location.pathname), [location.pathname])
-  const activeSectionTitle = activeNavEntry?.section.title
-  const activeSectionStyle = activeSectionTitle ? SECTION_ICON_STYLES[activeSectionTitle] : undefined
-  const visibleNavSections = useMemo(() =>
-    navSections
-      .map(section => ({
-        ...section,
-        items: section.items.filter(item => isVisibleNavItem(item, vehicleCount, isForwardAuth)),
-      }))
-      .filter(section => section.items.length > 0),
-    [vehicleCount, isForwardAuth],
+  const visibleNavSections = useMemo(
+    () =>
+      prioritizeCanonicalNavSections(
+        navSections
+          .map(section => ({
+            ...section,
+            items: section.items.filter(item =>
+              isVisibleNavItem(item, vehicleCount, isForwardAuth),
+            ),
+          }))
+          .filter(section => section.items.length > 0),
+        productPreferences.persona,
+      ),
+    [
+      vehicleCount,
+      isForwardAuth,
+      productPreferences.persona,
+    ],
+  )
+  const visibleCollections = useMemo(() => collectionGroups(visibleNavSections), [visibleNavSections])
+  const groupedPathname = collectionPrimaryPath(visibleCollections, location.pathname)
+  const activeSectionTitle = findNavItemByPath(groupedPathname)?.section.title
+  const groupedSidebarSections = useMemo(
+    () => collectionSidebarSections(visibleNavSections, visibleCollections),
+    [visibleNavSections, visibleCollections],
   )
   const pinnedNavItems = useMemo(() =>
     pinnedNavPaths
@@ -859,7 +1075,7 @@ export default function Layout() {
     [pinnedNavPaths, vehicleCount, isForwardAuth],
   )
   const recentNavItems = useMemo(() =>
-    recentNavPaths
+    [...new Set([...recentPagePaths, ...recentNavPaths])]
       .map(path => findNavItemByExactPath(path))
       .filter((entry): entry is { section: NavSection; item: NavItem } => Boolean(entry))
       .map(entry => entry.item)
@@ -868,19 +1084,12 @@ export default function Layout() {
       // highlighted in its canonical section below, so duplicating it
       // here just adds visual noise and a confusing two-column "active"
       // indicator. Quick-jump rows for *other* recent pages remain.
-      .filter(item => !isActiveNavPath(location.pathname, item.to)),
-    [recentNavPaths, vehicleCount, isForwardAuth, location.pathname],
+      .filter(item => !isExclusiveActivePath(location.pathname, item.to, NAV_CATALOG_PATHS)),
+    [recentPagePaths, recentNavPaths, vehicleCount, isForwardAuth, location.pathname],
   )
 
-  useEffect(() => {
-    if (!activeSectionTitle) return
-    setExpandedSections(prev => {
-      if (prev.has(activeSectionTitle)) return prev
-      const next = new Set(prev)
-      next.add(activeSectionTitle)
-      return next
-    })
-  }, [activeSectionTitle])
+  const pinnedNavSet = useMemo(() => new Set(pinnedNavPaths), [pinnedNavPaths])
+
 
   // Scroll the active sidebar link into view whenever the route changes.
   // Runs on the next tick so the section-expansion effect above has a
@@ -899,149 +1108,146 @@ export default function Layout() {
         active.scrollIntoView({
           block: 'nearest',
           inline: 'nearest',
-          behavior: reduced ? 'auto' : 'auto',
+          // Honour prefers-reduced-motion: instant jump when the user has
+          // asked for reduced motion, smooth scroll otherwise. (Both branches
+          // were previously 'auto', silently discarding the `reduced` check.)
+          behavior: reduced ? 'auto' : 'smooth',
         })
       } catch {
-        // Older Safari can throw on scrollIntoViewOptions — fall back to bool form.
-        active.scrollIntoView(false)
+        // Older Safari throws on scrollIntoViewOptions; some headless
+        // environments don't implement scrollIntoView at all. Fall back to the
+        // boolean form and swallow if even that is unavailable so a missing
+        // scroll primitive never breaks navigation.
+        try {
+          active.scrollIntoView(false)
+        } catch {
+          /* scrollIntoView unavailable — navigation still works without it */
+        }
       }
     })
     return () => window.cancelAnimationFrame(id)
-  }, [location.pathname, expandedSections])
+  }, [location.pathname])
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(EXPANDED_NAV_STORAGE_KEY, JSON.stringify([...expandedSections]))
-    } catch {
-      // Ignore storage failures; navigation still works without persisted sections.
-    }
-  }, [expandedSections])
 
   useEffect(() => {
     const activeTo = activeNavEntry?.item.to
     if (!activeTo || activeTo === '/' || pinnedNavPaths.includes(activeTo)) return
-    setRecentNavPaths(prev => {
+    setRecentNavPathsState(prev => {
       const next = [activeTo, ...prev.filter(path => path !== activeTo)].slice(0, MAX_RECENT_NAV_ITEMS)
       return next.join('|') === prev.join('|') ? prev : next
     })
   }, [activeNavEntry, pinnedNavPaths])
 
+  // Persist through `lib/navPins` so the command palette's Pinned/Recent
+  // sections observe the same storage keys and change bus.
+  //
+  // Write-loop guard: `setPinnedNavPaths` notifies the bus, and this component
+  // also SUBSCRIBES to that bus. Comparing against what storage already holds
+  // means a no-op render never writes, so a notify can never bounce back into
+  // another write. It also stops a first mount from persisting the curated
+  // defaults, which would silently convert "never customized" into an explicit
+  // user list.
   useEffect(() => {
-    try {
-      window.localStorage.setItem(RECENT_NAV_STORAGE_KEY, JSON.stringify(recentNavPaths))
-    } catch {
-      // Ignore storage failures; recent links are convenience-only.
-    }
+    if (!recentNavPathsNeedRewrite(recentNavPaths)) return
+    setRecentNavPaths(recentNavPaths)
   }, [recentNavPaths])
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(PINNED_NAV_STORAGE_KEY, JSON.stringify(pinnedNavPaths))
-    } catch {
-      // Ignore storage failures; pinned links still work for the current session.
-    }
+    if (!pinnedNavPathsNeedRewrite(pinnedNavPaths)) return
+    setPinnedNavPaths(pinnedNavPaths)
   }, [pinnedNavPaths])
 
-  const toggleSection = useCallback((title: string) => {
-    setExpandedSections(prev => {
-      const next = new Set(prev)
-      if (next.has(title) && title !== activeSectionTitle) {
-        next.delete(title)
-      } else {
-        next.add(title)
-      }
-      return next
-    })
-  }, [activeSectionTitle])
-  const expandedSectionCount = visibleNavSections.filter(section => expandedSections.has(section.title)).length
-  const expandAllSections = useCallback(() => {
-    setExpandedSections(new Set(visibleNavSections.map(section => section.title)))
-  }, [visibleNavSections])
-  const collapseAllSections = useCallback(() => {
-    setExpandedSections(new Set())
-  }, [])
+  // Same-tab (`NAV_PINS_EVENT`) and cross-tab (`storage`) reconciliation.
+  //
+  // The listener uses the payload the bus delivers rather than re-reading
+  // storage: after a rejected write (quota, private browsing) storage still
+  // holds the PREVIOUS list, so a re-read would roll the user's change back.
+  // Reading through `reconcileNavPaths` means a foreign tab that persisted a
+  // path this build no longer serves cannot resurrect a dead link here, and
+  // returning the previous array reference when nothing changed keeps the
+  // update from re-rendering — and therefore from re-entering the effects
+  // above.
+  useEffect(
+    () =>
+      subscribeNavPins(detail => {
+        setPinnedNavPathsState(prev => {
+          const next = reconcileNavPaths(detail?.pinned ?? getPinnedNavPaths())
+          return navPathsEqual(prev, next) ? prev : next
+        })
+        setRecentNavPathsState(prev => {
+          const next = reconcileNavPaths(detail?.recent ?? getRecentNavPaths())
+          return navPathsEqual(prev, next) ? prev : next
+        })
+      }),
+    [],
+  )
 
-  const navLabel = useCallback((label: string) => {
-    if (!navI18nKeys[label]) return label
-    const translated = t(navI18nKeys[label])
-    return translated === navI18nKeys[label] ? label : translated
-  }, [t])
-  const activeNavPath = activeNavEntry?.item.to
-  const activeIsPinned = activeNavPath ? pinnedNavPaths.includes(activeNavPath) : false
+
+  const navLabel = useCallback(
+    (item: { label: string; labelKey: string }) => t(item.labelKey, item.label),
+    [t],
+  )
+  const navSectionTitle = useCallback(
+    (section: { title: string; titleKey?: string }) =>
+      section.titleKey ? t(section.titleKey, section.title) : section.title,
+    [t],
+  )
   const pinNavPath = useCallback((to: string) => {
-    setPinnedNavPaths(prev => {
+    setPinnedNavPathsState(prev => {
       if (prev.includes(to)) return prev
-      return [to, ...prev].slice(0, MAX_PINNED_NAV_ITEMS)
+      return [to, ...prev]
     })
-    setRecentNavPaths(prev => prev.filter(path => path !== to))
-  }, [])
+    setRecentNavPathsState(prev => prev.filter(path => path !== to))
+    void navigationPins.toggle(to, true).catch(navigationPins.restore)
+  }, [navigationPins.toggle, navigationPins.restore])
   const unpinNavPath = useCallback((to: string) => {
-    setPinnedNavPaths(prev => prev.filter(path => path !== to))
-  }, [])
+    setPinnedNavPathsState(prev => prev.filter(path => path !== to))
+    void navigationPins.toggle(to, false).catch(navigationPins.restore)
+  }, [navigationPins.toggle, navigationPins.restore])
+  // Suggested pages for the default sidebar: live context (charging car,
+  // unread critical alerts) first, then pages related to the current
+  // route. Pure derivation — see `sidebar/sidebarSuggest.ts`.
+  const sidebarSuggestions = useMemo(
+    () => suggestSidebarPages(groupedSidebarSections, visibleCollections, location.pathname, {
+      pinnedPaths: pinnedNavSet,
+      recentPaths: new Set(recentNavPaths),
+      signals: {
+        vehicleName: suggestionVehicle?.display_name ?? undefined,
+        vehicleStatus: deriveVehicleStatus(suggestionVehicleState?.state),
+        criticalAlertCount,
+      },
+      resolveLabel: navLabel,
+      formatReason: (kind, vars) => {
+        switch (kind) {
+          case 'charging':
+            return vars.vehicle
+              ? t('nav.suggest.chargingVehicle', { vehicle: vars.vehicle, defaultValue: '{{vehicle}} is charging' })
+              : t('nav.suggest.charging', 'Charging now')
+          case 'driving':
+            return vars.vehicle
+              ? t('nav.suggest.drivingVehicle', { vehicle: vars.vehicle, defaultValue: '{{vehicle}} is on the move' })
+              : t('nav.suggest.driving', 'On the move')
+          case 'alerts':
+            return t('nav.suggest.alerts', { count: vars.count ?? 0, defaultValue: '{{count}} need attention' })
+          case 'related':
+            return t('nav.suggest.related', { page: vars.page ?? '', defaultValue: 'Related to {{page}}' })
+        }
+      },
+    }),
+    [
+      groupedSidebarSections,
+      visibleCollections,
+      location.pathname,
+      pinnedNavSet,
+      recentNavPaths,
+      suggestionVehicle,
+      suggestionVehicleState,
+      criticalAlertCount,
+      navLabel,
+      t,
+    ],
+  )
   const mainRef = useRef<HTMLElement>(null)
-  const renderNavLink = (item: NavItem, compact = false, activeScope = 'main') => {
-    const { to, icon: Icon, label, color, ...rest } = item
-    const dataTour = 'dataTour' in rest ? (rest as { dataTour?: string }).dataTour : undefined
-    const isActive = isActiveNavPath(location.pathname, to)
-    const isInTabBar = BOTTOM_TAB_PATHS.has(to)
-    const sectionStyle = SECTION_ICON_STYLES[findNavItemByExactPath(to)?.section.title ?? '']
-    return (
-      <GuardedNavLink
-        key={to}
-        to={to}
-        onClick={() => setSidebarOpen(false)}
-        aria-label={label}
-        aria-current={isActive ? 'page' : undefined}
-        data-tour={dataTour}
-        className={cn(
-          'group relative flex min-h-9 items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[13px] font-medium transition-all duration-normal',
-          isInTabBar && 'opacity-50 lg:opacity-100'
-        )}
-      >
-        {isActive && (
-          <motion.div
-            layoutId={compact ? `nav-active-${activeScope}-${to}` : 'nav-active'}
-            className="absolute inset-0 rounded-xl bg-white/[0.06] border border-white/[0.08]"
-            style={{ boxShadow: '0 0 20px rgba(0, 240, 255, 0.05)' }}
-            transition={{ type: 'spring', bounce: 0.15, duration: 0.5 }}
-          />
-        )}
-        <span
-          className={cn(
-            'relative z-10 grid shrink-0 place-items-center border border-white/[0.06] transition-all duration-normal',
-            'h-7 w-7 rounded-lg',
-            sectionStyle?.surface ?? 'bg-white/[0.035]',
-            sectionStyle?.ring && 'ring-1',
-            sectionStyle?.ring,
-            isActive ? 'bg-white/[0.09] ring-white/20' : 'group-hover:bg-white/[0.07] group-hover:ring-white/15'
-          )}
-        >
-          <Icon className={cn('h-4 w-4 transition-all duration-normal', color, isActive ? 'opacity-100 drop-shadow-[0_0_8px_currentColor]' : 'opacity-75 group-hover:opacity-100')} />
-        </span>
-        <span className={cn('relative z-10 min-w-0 truncate transition-colors', isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]')}>
-          {navLabel(label)}
-        </span>
-        {to === '/notifications/alerts' && unreadAlerts > 0 && (
-          <span className="relative z-10 ms-auto flex h-5 min-w-[20px] items-center justify-center rounded-full bg-neon-red/20 px-1.5 text-[10px] font-bold text-neon-red ring-1 ring-neon-red/30">
-            {unreadAlerts > 9 ? '9+' : unreadAlerts}
-          </span>
-        )}
-        {to === '/vehicles' && vehicles && vehicles.length > 0 && (
-          <span className="relative z-10 ms-auto flex h-5 min-w-[20px] items-center justify-center rounded-full bg-neon-cyan/10 px-1.5 text-[10px] font-bold text-neon-cyan ring-1 ring-neon-cyan/20">
-            {vehicles.length}
-          </span>
-        )}
-        {to === '/data-repair' && staleCount > 0 && (
-          <span className="relative z-10 ms-auto flex h-5 min-w-[20px] items-center justify-center rounded-full bg-neon-amber/20 px-1.5 text-[10px] font-bold text-neon-amber ring-1 ring-neon-amber/30">
-            {staleCount > 9 ? '9+' : staleCount}
-          </span>
-        )}
-        {isActive && !compact && (
-          <span className="absolute end-3 h-1.5 w-1.5 rounded-full bg-neon-cyan shadow-[0_0_6px_rgba(0,240,255,0.5)]" />
-        )}
-      </GuardedNavLink>
-    )
-  }
 
   return (
     <>
@@ -1050,391 +1256,121 @@ export default function Layout() {
           it before any sidebar / header / banner control. Supersedes the
           previous `a11y.skipToMain` link.
           Audit anchor: skipToContent|skip.to.content */}
-      <SkipToContent />
+      {presentation.mode === 'standard' && <SkipToContent />}
       <BreadcrumbOverridesProvider>
-      <div className="flex h-dvh bg-[var(--bg)] text-[var(--text-primary)]">
+      <WorkspaceScopeProvider scope={workspaceScope}>
+      <div
+        data-presentation-mode={presentation.mode}
+        className="flex h-dvh bg-[var(--bg-app)] text-[var(--text-primary)]"
+        style={{ '--shell-sidebar-width': `${76 + (deckPanelOpen ? 272 : 0)}px` } as React.CSSProperties}
+      >
       {/* Global SR announcer. Mounted once here
           so any component can fire imperative live-region messages via
           `useAnnouncer()` without rendering its own hidden region. */}
       <AnnouncerRegion />
 
-      {/* Ambient background effects */}
-      <div className="pointer-events-none fixed inset-0 z-0">
-        <div className="absolute -top-40 -left-40 h-96 w-96 rounded-full bg-neon-cyan/[0.02] blur-[100px]" />
-        <div className="absolute -bottom-40 -right-40 h-96 w-96 rounded-full bg-neon-purple/[0.02] blur-[100px]" />
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-[600px] w-[600px] rounded-full bg-neon-blue/[0.01] blur-[120px]" />
-      </div>
-
-      {/* Mobile overlay */}
-      <AnimatePresence>
-        {sidebarOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            // Not migrated to <Modal>.
-            // Rationale: drawer scrim — pure backdrop with no content. Pairs
-            // with the <aside> sidebar (drawer pattern), not a dialog. New
-            // interactive dialogs MUST use <Modal>.
-            // eslint-disable-next-line no-restricted-syntax
-            className="fixed inset-0 z-[65] bg-[var(--bg-app)] backdrop-blur-sm dark:bg-[var(--surface-overlay)] lg:hidden"
-            onClick={() => setSidebarOpen(false)}
-          />
-        )}
-      </AnimatePresence>
-
-      {/* Sidebar */}
-      <aside
-        role="navigation"
-        aria-label={t('a11y.primaryNav', 'Primary')}
-        data-tour="sidebar"
-        data-role="sidebar"
-        data-sidebar-open={sidebarOpen}
-        className={cn(
-          'fixed start-0 bottom-0 z-[66] w-[clamp(240px,70vw,256px)] transform transition-transform duration-normal ease-out lg:top-0 lg:static lg:z-auto lg:w-64 lg:translate-x-0',
-          'flex flex-col border-r border-[var(--glass-border)] bg-[var(--surface-1)] text-[var(--text-primary)] shadow-2xl backdrop-blur-xl lg:shadow-none',
-          sidebarOpen ? 'top-0 translate-x-0' : 'top-14 -translate-x-full',
-          // Reserve space for the fixed footer StatusBar
-          // so the bottom "Take a tour / Report bug" row never slides under
-          // it. Mobile open-state already overlays StatusBar (sidebar z-66 >
-          // StatusBar z-55), so the reservation only matters on desktop where
-          // the sidebar is `lg:static` and shares layout space with <main>.
-          statusBarPrefs.enabled && 'lg:pb-7'
-        )}
-      >
-        {/* Mobile sidebar brand. Build version intentionally not rendered
-            here; canonical provenance lives in the footer <VersionSegment>. */}
-        <div className="flex items-center gap-2 border-b border-[var(--glass-border)] px-5 py-4 shrink-0 lg:hidden">
-          <GuardedNavLink to="/" className="min-w-0 flex flex-1 items-center gap-3 rounded-xl transition-colors" onClick={() => setSidebarOpen(false)}>
-            <Logo size={32} showWordmark />
-          </GuardedNavLink>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label={t('nav.closeSidebar', 'Close sidebar')}
-            aria-expanded={sidebarOpen}
-            onClick={() => setSidebarOpen(false)}
-            className="h-10 w-10 shrink-0 rounded-xl p-0 text-[var(--text-secondary)] hover:bg-white/[0.08] hover:text-[var(--text-primary)] active:scale-95 [-webkit-tap-highlight-color:transparent] [touch-action:manipulation]"
-          >
-            <Icons.close className="h-5 w-5" />
-          </Button>
-        </div>
-
-        {/* Logo — desktop sidebar header. Build version intentionally not
-            rendered here; canonical provenance lives in the footer
-            <VersionSegment>. */}
-        <div className="hidden lg:flex items-center gap-2 px-5 py-5 border-b border-[var(--glass-border)] shrink-0">
-          <GuardedNavLink to="/" className="flex flex-1 items-center gap-3 hover:bg-[var(--surface-2)] -mx-2 px-2 py-1 rounded-md transition-colors" onClick={() => setSidebarOpen(false)}>
-            <Logo size={32} showWordmark />
-          </GuardedNavLink>
-          <ThemeQuickSwitcher placement="left" />
-          <NotificationBellPopover />
-        </div>
-
-        {/* Sticky search trigger */}
-        <div className="px-3 py-2 lg:px-4 lg:py-3 border-b border-[var(--glass-border)] shrink-0">
-          <CommandPaletteTrigger />
-        </div>
-
-        {/* Persistent vehicle scope picker.
-            Renders its own bordered wrapper; returns null for single-vehicle
-            owners so no empty padding is visible. */}
-        <VehiclePicker />
-
-        {/* Navigation */}
-        {sidebarStyle === 'linear' ? (
-          <LinearSidebar
-            sections={visibleNavSections}
+      {presentation.mode === 'standard' && <nav aria-label={t('a11y.primaryNav', 'Primary')} data-role="sidebar" data-tour="sidebar" className="sidenav-host">
+        {/* Width-matched placeholder (CLS guard): the loaded deck occupies the
+            76px rail plus the 272px docked panel on desktop (see sidenav.css),
+            the rail alone on tablet (panel is a modal overlay there), and zero
+            in-flow width on phone (fixed bottom tabs). A 76px-always fallback
+            squeezes the content column when the deck resolves (Lighthouse CLS
+            0.19 on every route). Both sides read the same deckPanelOpen state
+            so they cannot disagree. */}
+        <Suspense fallback={deckViewport === 'phone' ? null : <div className="sidenav-loading" style={{ width: 76 + (deckViewport === 'desktop' && deckPanelOpen ? 272 : 0) }} />} >
+          <CommandDeck
+            sections={groupedSidebarSections}
             pinnedItems={pinnedNavItems}
+            recentItems={recentNavItems}
+            suggestions={sidebarSuggestions}
             pathname={location.pathname}
             navLabel={navLabel}
+            navSectionTitle={navSectionTitle}
             onPin={pinNavPath}
             onUnpin={unpinNavPath}
+            pinSyncUnavailable={navigationPins.syncUnavailable}
             onItemSelect={() => setSidebarOpen(false)}
-            activeSectionTitle={activeSectionTitle}
             alertCount={unreadAlerts}
             vehicleCount={vehicleCount}
             staleCount={staleCount}
-          />
-        ) : sidebarStyle === 'notion' ? (
-          <NotionSidebar
-            sections={visibleNavSections}
-            pinnedItems={pinnedNavItems}
-            pathname={location.pathname}
-            navLabel={navLabel}
-            onPin={pinNavPath}
-            onUnpin={unpinNavPath}
-            onItemSelect={() => setSidebarOpen(false)}
+            vehicleId={suggestionVehicleId > 0 ? String(suggestionVehicleId) : undefined}
+            collections={visibleCollections}
+            panelOpen={deckPanelOpen}
+            onPanelOpenChange={setDeckPanelOpen}
+            appearanceControl={<ThemeQuickSwitcher placement="left" onOpen={() => {
+              if (window.innerWidth < 1280) { setDeckPanelOpen(false); setSidebarOpen(false) }
+            }} />}
+            mobileBrowseOpen={sidebarOpen}
             activeSectionTitle={activeSectionTitle}
-            alertCount={unreadAlerts}
-            vehicleCount={vehicleCount}
-            staleCount={staleCount}
           />
-        ) : (
-        <nav
-          className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-2 lg:py-4 px-3 space-y-3 scrollbar-thin"
-          style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y', overscrollBehaviorY: 'contain' }}
-        >
-          {activeNavEntry && (
-            <div
-              className={cn(
-                'rounded-2xl border border-[var(--glass-border)] px-3 py-2 ring-1',
-                activeSectionStyle?.surface ?? 'bg-[rgba(var(--theme-primary-rgb),0.07)]',
-                activeSectionStyle?.ring ?? 'ring-[rgba(var(--theme-primary-rgb),0.18)]',
-              )}
-              aria-label={t('nav.currentSection', 'Current')}
-            >
-              <div className="flex items-center gap-2">
-                <p
-                  className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]"
-                  title={`${navLabel(activeNavEntry.item.label)} — ${activeNavEntry.section.title}`}
-                >
-                  {navLabel(activeNavEntry.item.label)}
-                </p>
-                {activeNavPath && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-pressed={activeIsPinned}
-                    aria-label={activeIsPinned ? t('nav.unpinCurrent', 'Remove current page from pinned') : t('nav.pinCurrent', 'Pin current page')}
-                    onClick={() => activeIsPinned ? unpinNavPath(activeNavPath) : pinNavPath(activeNavPath)}
-                    className={cn(
-                      'h-7 shrink-0 rounded-lg px-2 text-[11px] hover:bg-white/[0.08]',
-                      activeIsPinned ? 'text-amber-300' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                    )}
-                  >
-                    <Icons.star className={cn('h-3.5 w-3.5', activeIsPinned && 'fill-current')} />
-                    <span>{activeIsPinned ? t('nav.pinnedAction', 'Pinned') : t('nav.pinAction', 'Pin')}</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-          )}
-
-          {pinnedNavItems.length > 0 && (
-            <div>
-              <NavSectionHeader
-                id="nav-pinned-label"
-                label={t('nav.pinned', 'Pinned')}
-              />
-              <div className="space-y-0.5" aria-labelledby="nav-pinned-label">
-                {pinnedNavItems.map(item => (
-                  <div key={item.to} className="flex items-center gap-1">
-                    <div className="min-w-0 flex-1">
-                      {renderNavLink(item, true, 'pinned')}
-                    </div>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      aria-label={t('nav.unpinPage', { page: navLabel(item.label), defaultValue: 'Unpin {{page}}' })}
-                      onClick={() => unpinNavPath(item.to)}
-                      className="h-7 w-7 shrink-0 rounded-lg p-0 text-[var(--text-muted)] opacity-80 hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)]"
-                    >
-                      <Icons.close className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {SHOW_RECENTLY_USED_NAV && recentNavItems.length > 0 && (
-            <div>
-              <NavSectionHeader
-                id="nav-recent-label"
-                label={t('nav.recentlyUsed', 'Recently Used')}
-              />
-              <div className="space-y-0.5" aria-labelledby="nav-recent-label">
-                {recentNavItems.map(item => renderNavLink(item, true, 'recent'))}
-              </div>
-            </div>
-          )}
-
-          <div className="space-y-1" aria-labelledby="nav-sections-label">
-            <NavSectionHeader
-              id="nav-sections-label"
-              label={t('nav.sections', 'Sections')}
-              action={
-                <div className="flex items-center gap-0.5">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label={t('nav.expandAll', 'Expand all sections')}
-                    title={t('nav.expandAll', 'Expand all sections')}
-                    disabled={expandedSectionCount === visibleNavSections.length}
-                    onClick={expandAllSections}
-                    className="h-6 w-6 shrink-0 rounded p-0 text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                  >
-                    <Icons.expandAll className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label={t('nav.collapseAll', 'Collapse all sections')}
-                    title={t('nav.collapseAll', 'Collapse all sections')}
-                    disabled={expandedSectionCount === 0}
-                    onClick={collapseAllSections}
-                    className="h-6 w-6 shrink-0 rounded p-0 text-[var(--text-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                  >
-                    <Icons.collapseAll className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Button>
-                </div>
-              }
-            />
-            {visibleNavSections.map(section => {
-              const isExpanded = expandedSections.has(section.title)
-              const isActiveSection = section.title === activeSectionTitle
-              const sectionStyle = SECTION_ICON_STYLES[section.title]
-              const SectionIcon = sectionStyle?.icon ?? Icons.sparkles
-              return (
-                <div key={section.title} className="mt-3 first:mt-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-expanded={isExpanded}
-                    aria-controls={`nav-section-${section.title.replace(/\W+/g, '-').toLowerCase()}`}
-                    onClick={() => toggleSection(section.title)}
-                    className={cn(
-                      'group/section relative mb-1.5 flex h-7 w-full items-center justify-between gap-2 rounded-md px-1.5 hover:bg-transparent'
-                    )}
-                  >
-                    {isActiveSection && (
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          'pointer-events-none absolute inset-x-0 -inset-y-0.5 rounded-md bg-gradient-to-r opacity-80',
-                          sectionStyle?.gradient ?? 'from-[rgba(var(--theme-primary-rgb),0.18)] via-[rgba(var(--theme-primary-rgb),0.05)] to-transparent'
-                        )}
-                      />
-                    )}
-                    <span className="relative z-10 flex min-w-0 flex-1 items-center gap-2">
-                      <SectionIcon
-                        className={cn(
-                          'h-3 w-3 shrink-0 transition-all duration-200',
-                          sectionStyle?.accent ?? 'text-neon-cyan',
-                          isActiveSection && 'drop-shadow-[0_0_6px_currentColor]'
-                        )}
-                        aria-hidden="true"
-                      />
-                      <span
-                        className={cn(
-                          'truncate text-[10px] font-bold uppercase tracking-[0.16em] transition-colors',
-                          sectionStyle?.accent ?? 'text-[var(--text-secondary)]',
-                          isActiveSection ? 'opacity-100' : 'opacity-85 group-hover/section:opacity-100'
-                        )}
-                        title={section.title}
-                      >
-                        {section.title}
-                      </span>
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          'ms-1 h-px flex-1 bg-gradient-to-r from-black/15 to-transparent transition-opacity dark:from-white/15',
-                          isActiveSection ? 'opacity-60' : 'opacity-25 group-hover/section:opacity-40'
-                        )}
-                      />
-                    </span>
-                    <span className="relative z-10 flex shrink-0 items-center gap-1.5">
-                      <span
-                        className={cn(
-                          'flex h-4 min-w-[18px] items-center justify-center rounded-full px-1 text-[9px] font-semibold tabular-nums',
-                          isActiveSection
-                            ? cn(sectionStyle?.surface ?? 'bg-white/[0.08]', sectionStyle?.accent ?? 'text-[var(--text-primary)]')
-                            : 'bg-black/[0.05] text-[var(--text-muted)] dark:bg-white/[0.04]'
-                        )}
-                      >
-                        {section.items.length}
-                      </span>
-                      <Icons.expand
-                        className={cn(
-                          'h-3 w-3 transition-transform',
-                          isActiveSection ? (sectionStyle?.accent ?? 'text-[var(--text-primary)]') : 'text-[var(--text-muted)]',
-                          isExpanded && 'rotate-180'
-                        )}
-                      />
-                    </span>
-                  </Button>
-                  <AnimatePresence initial={false}>
-                    {isExpanded && (
-                      <motion.div
-                        id={`nav-section-${section.title.replace(/\W+/g, '-').toLowerCase()}`}
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: 'auto', opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        transition={{ duration: 0.18, ease: 'easeOut' }}
-                        className="overflow-hidden"
-                      >
-                        <div className="space-y-0.5 pb-2">
-                          {section.items.map(item => renderNavLink(item, true, `section-${section.title}`))}
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
-              )
-            })}
-          </div>
-        </nav>
-        )}
-
-        {/* Sidebar footer note:
-            "Press ? for shortcuts · Take a tour · Report bug" was moved to
-            the global StatusBar (`HelpSegment`) so the sidebar bottom is no
-            longer reserved for ambient help affordances. The previous
-            "Update available" banner, "Live vehicle mini-status", and
-            "Connection / vehicles / uptime" panels were already removed
-            because their info is surfaced in the StatusBar (VersionSegment
-            shows the update dot + uptime, ConnectionSegment shows API
-            status, ActiveVehicleSegment shows the active vehicle). */}
-      </aside>
+        </Suspense>
+      </nav>}
 
       {/* Mobile top bar */}
-      {!sidebarOpen && (
-        <header data-role="appbar" role="banner" aria-label={t('a11y.primaryHeader', 'Site header')} className="fixed inset-x-0 top-0 z-[60] flex items-center border-b border-[var(--glass-border)] bg-[var(--surface-1)] backdrop-blur-xl px-4 py-3 lg:hidden [touch-action:manipulation]">
+      {presentation.mode === 'standard' && !sidebarOpen && (
+        <header ref={mobileHeaderRef} data-role="appbar" role="banner" aria-label={t('a11y.primaryHeader', 'Site header')} className="fixed inset-x-0 top-0 z-[60] md:start-[76px] flex flex-wrap items-center gap-2 border-b border-[var(--border-default)] bg-[var(--surface-1)] px-4 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] xl:hidden [touch-action:manipulation]">
           <Button
+            ref={sidebarTriggerRef}
             onClick={() => setSidebarOpen(true)}
             type="button"
             variant="ghost"
             size="sm"
             aria-label={t('nav.openSidebar', 'Open sidebar')}
             aria-expanded={false}
-            className="relative z-10 h-11 w-11 -ml-1 rounded-xl p-0 text-[var(--text-secondary)] hover:bg-white/[0.08] hover:text-[var(--text-primary)] active:scale-95 [-webkit-tap-highlight-color:transparent] [touch-action:manipulation]"
+            className="relative z-10 -ms-1 h-11 w-11 shrink-0 rounded-shape-md p-0 text-[var(--text-secondary)] hover:bg-[var(--control-bg)] hover:text-[var(--text-primary)] [-webkit-tap-highlight-color:transparent] [touch-action:manipulation]"
           >
             <Icons.menu className="h-6 w-6" />
           </Button>
-          <div className="flex-1 flex justify-center -ml-10">
-            <Logo size={26} showWordmark />
+          <div className="flex min-w-0 flex-1 basis-16 justify-center">
+            <Logo size={26} showWordmark className={MOBILE_BRAND_CONTAINMENT} />
           </div>
-          <NotificationBellPopover className="ms-auto" />
-          <ThemeQuickSwitcher />
+          <div data-role="mobile-header-actions" className="ms-auto flex shrink-0 items-center gap-2">
+            <NotificationBellPopover className="max-md:[&>button]:min-h-11 max-md:[&>button]:min-w-11" />
+            <ThemeQuickSwitcher />
+          </div>
+          {deckViewport !== 'desktop' && (workspaceScope.range || workspaceScope.vehicle) && (
+            <Suspense fallback={<div className="h-11 w-full basis-full" aria-hidden="true" />}>
+              <MobileWorkspaceControls />
+            </Suspense>
+          )}
         </header>
       )}
 
       {/* Main content */}
-      <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
+      <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden supports-[overflow:clip]:overflow-clip">
         {/* Spacer for fixed mobile header */}
-        <div className="h-14 shrink-0 lg:hidden" />
+        {presentation.mode === 'standard' && <div ref={mobileHeaderSpacerRef} data-role="appbar-spacer" className="h-[calc(4.25rem+env(safe-area-inset-top,0px))] shrink-0 xl:hidden" />}
+        {presentation.mode === 'standard' && <Suspense fallback={<div className="hidden h-workspace-header shrink-0 xl:block" />}>
+          <WorkspaceHeader
+            notifications={<NotificationBellPopover />}
+            themeControl={<ThemeQuickSwitcher />}
+            breadcrumbSections={groupedSidebarSections}
+            breadcrumbCollections={visibleCollections}
+          />
+        </Suspense>}
+
+        {presentation.mode === 'standard' && <RateLimitBanner />}
 
         {/* Browser-compat warning — topmost banner
             in the main content column so users on outdated browsers see
             WHY the SPA is breaking instead of staring at a white page.
             Sits BELOW the SkipToContent link in DOM order so keyboard
             users still hit the WCAG bypass-blocks link first. */}
-        <BrowserCompatBanner />
+        {presentation.mode === 'standard' && <BrowserCompatBanner />}
         {/* Time-machine "viewing data as of …" banner — visible only
             when ?as_of= is set or the inline picker is
             open. Stacked between BrowserCompatBanner and ServiceStatusBanner
             so the historical-mode warning sits at the top of the main
             content column without displacing the higher-priority compat
             and service status notices. */}
-        <TimeMachineBanner />
-        <ServiceStatusBanner />
+        {presentation.mode === 'standard' && (
+          <>
+            <TimeMachineBanner />
+            <ServiceStatusBanner />
+            <RuntimeHealthBanner />
+            <DemoDataNotice vehicles={vehicles ?? []} />
+          </>
+        )}
         <main
           id="main-content"
           data-role="main-content"
@@ -1442,24 +1378,34 @@ export default function Layout() {
           role="main"
           tabIndex={-1}
           className={cn(
-            'flex-1 overflow-y-auto outline-none pb-16 lg:pb-0',
-            // Reserve space for the footer status bar
-            // so it never overlaps page content. On mobile it stacks ABOVE
-            // the BottomTabBar (which already adds 56px via pb-16), so we
-            // bump pb-16 → pb-20 (24px footer + tab bar). On desktop a
-            // single 28px reservation is enough.
-            statusBarPrefs.enabled && 'lg:pb-7 pb-20',
+            'flex-1 overflow-y-auto outline-none',
+            // Same token Drawers/Modals use so list pages and overlays
+            // clear the tab bar + status bar together.
+            presentation.mode === 'standard' && 'pb-[var(--shell-chrome-bottom)]',
           )}
         >
-          <div className="mx-auto max-w-[1600px] px-3 py-4 pb-safe sm:px-5 sm:py-5 lg:px-8 lg:py-8">
-            {activeNavEntry && (
-              <div className="mb-3 flex min-h-8 items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
-                <LayoutBreadcrumbs className="min-w-0 text-xs" />
-                <p className="hidden shrink-0 text-[10px] text-[var(--text-muted)] lg:block">
-                  {t('nav.quickSearchHint', 'Ctrl+K to jump')}
-                </p>
+          <div
+            data-role="page-viewport"
+            className={cn(
+              'w-full pb-safe',
+              presentation.mode === 'standard' &&
+                'px-4 py-4 sm:px-6 sm:py-5 lg:px-8 lg:py-6 2xl:px-10',
+              presentation.mode === 'report' &&
+                'mx-auto max-w-[1600px] px-5 py-6 sm:px-8 lg:px-12',
+              presentation.mode === 'kiosk' && 'p-0',
+            )}
+          >
+            {presentation.mode === 'report' && (
+              <Suspense fallback={<Skeleton className="h-24" />}>
+                <ReportMasthead />
+              </Suspense>
+            )}
+            {presentation.mode === 'standard' && (
+              <div data-role="compact-breadcrumbs" className="xl:hidden">
+                <LayoutBreadcrumbs className="min-w-0 text-sm" sections={groupedSidebarSections} collections={visibleCollections} />
               </div>
             )}
+            {presentation.mode === 'standard' && <InstallPrompt />}
             <RouteTransition>
               <Outlet />
             </RouteTransition>
@@ -1467,19 +1413,33 @@ export default function Layout() {
         </main>
       </div>
 
-      {/* Mobile bottom tab bar */}
-      <BottomTabBar />
+      {presentation.mode === 'standard' && <div id="helix-dock-slot" className="hidden xl:contents" />}
+
 
       {/* Footer status bar — always-on health/version
           surface pinned to the bottom of the viewport. Hides itself when the
           user toggles it off in Settings → Appearance. */}
-      <StatusBar />
+      {presentation.mode === 'standard' && <StatusBar />}
+
+      {presentation.mode !== 'standard' && (
+        <Suspense fallback={null}>
+          <PresentationOverlay
+            mode={presentation.mode}
+            config={presentation.config}
+            isDimmed={presentation.isDimmed}
+            isCursorHidden={presentation.isCursorHidden}
+            dashboardCount={presentation.rotation.dashboardCount}
+            currentIndex={presentation.rotation.currentIndex}
+            showRotation={presentation.rotation.enabled}
+            onExit={presentation.exitPresentation}
+          />
+        </Suspense>
+      )}
 
       {/* Command Palette */}
-      <CommandPalette onOpen={() => setSidebarOpen(false)} />
-
-      {/* PWA Install Prompt */}
-      <InstallPrompt />
+      {presentation.mode === 'standard' && (
+        <CommandPaletteHost onOpen={() => setSidebarOpen(false)} returnFocusFallbackRef={sidebarTriggerRef} />
+      )}
 
       {/* Route-change / mutation progress bar —
           mounted ABOVE every banner so the slim 2 px strip at the very
@@ -1489,8 +1449,15 @@ export default function Layout() {
           long-running mutations. */}
       <TopProgress />
 
-      {/* Offline status banner (PWA / mobile) */}
-      <OfflineBanner />
+      {/* Offline status banner (PWA / mobile).
+          NOT mounted here any more. `<OfflineBanner>` is now owned by
+          `<ReloadPrompt>` at the application root so the offline transition
+          is announced exactly once on EVERY route — including the six that
+          never mount this Layout (/quick-stats, /glance, /year-review/:year,
+          /s/:token, /watch, /onboarding) — and in report/kiosk mode, where it
+          renders as a screen-reader-only live region instead of floating
+          chrome. Re-adding a mount here would create a duplicate live region
+          and double the announcement on standard routes. */}
 
       {/* Impersonation banner — security context,
           highest priority. Mounted ABOVE every other banner because an
@@ -1504,25 +1471,17 @@ export default function Layout() {
           version banners because an operator-declared outage is the
           highest-priority operational message and should not be hidden
           under transient client-side notices. */}
-      <MaintenanceBanner />
-
-      {/* Rate-limit / circuit-breaker banner —
-          most-transient surface, sits on top so the user sees the
-          countdown before any of the slower-cycling banners. Stack
-          order from top to bottom: rate-limit → tesla-reauth →
-          new-version. Each banner is ≤ 48 px tall so the stack stays
-          under 144 px even when all three fire simultaneously. */}
-      <RateLimitBanner />
+      {presentation.mode === 'standard' && <MaintenanceBanner />}
 
       {/* New-version banner — proactive reload nudge
           when the backend redeploys mid-session, before the next chunk-load
           failure surfaces as an ErrorBoundary fallback. */}
-      <NewVersionBanner />
+      {presentation.mode === 'standard' && <NewVersionBanner />}
 
       {/* Tesla third-party token expiry banner —
           sticky top-of-page recovery surface for the partial-failure case
           where Tesla-backed calls 401 but non-Tesla data still loads. */}
-      <TeslaReauthBanner />
+      {presentation.mode === 'standard' && <TeslaReauthBanner />}
 
       {/* ForwardAuth session-expiry modals —
           SessionExpiringModal opens ~60s before the proxy cookie ages
@@ -1531,40 +1490,51 @@ export default function Layout() {
           actually expired (or any API call returned 401), preserving
           the current URL so the user can resume after re-auth.
           Both are no-ops in open mode (no FORWARD_AUTH_HEADER). */}
-      <SessionExpiringModal />
+      <Suspense fallback={null}><LazySessionExpiringModal /></Suspense>
       <SessionExpiredModal />
+      <Suspense fallback={null}><LazyReauthDialogRoot /></Suspense>
 
       {/* Keyboard shortcut overlays */}
       <GlobalShortcuts />
-      <GotoIndicator visible={shortcutMode === 'goto'} />
-      <KeyboardShortcutsModal open={showCheatSheet} onClose={toggleCheatSheet} />
+      {shortcutMode === 'goto' && <Suspense fallback={null}><LazyGotoIndicator visible /></Suspense>}
+      {showCheatSheet && (
+        <Suspense fallback={null}>
+          <LazyKeyboardShortcutsModal open onClose={toggleCheatSheet} />
+        </Suspense>
+      )}
 
       {/* In-app feedback modal — opened via the
           sidebar footer button, the Cmd+K palette ("feedback.open"
           command), or any other surface that dispatches the
           `open-feedback-modal` window event. */}
-      <FeedbackModal open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+      {feedbackOpen && (
+        <Suspense fallback={null}>
+          <LazyFeedbackModal open onClose={() => setFeedbackOpen(false)} />
+        </Suspense>
+      )}
 
       {/* Onboarding tour */}
       {tour.isActive && tour.step && (
-        <TourOverlay
-          step={tour.step}
-          targetRect={tour.targetRect}
-          currentStep={tour.currentStep}
-          totalSteps={tour.totalSteps}
-          onNext={tour.next}
-          onPrev={tour.prev}
-          onSkip={tour.skip}
-        />
+        <Suspense fallback={null}>
+          <TourOverlay
+            step={tour.step}
+            targetRect={tour.targetRect}
+            currentStep={tour.currentStep}
+            totalSteps={tour.totalSteps}
+            onNext={tour.next}
+            onPrev={tour.prev}
+            onSkip={tour.skip}
+          />
+        </Suspense>
       )}
 
       {/* Tour launcher — opens via TOUR_OPEN_LAUNCHER_EVENT */}
-      <TourLauncher />
+      <TourLauncherHost />
 
       {/* "What's new since last visit" modal — auto-shows
           once-per-24h after the OnboardingWizard, or on demand via the command
           palette ("What's new") and footer status bar version segment. */}
-      <ChangelogModal />
+      <Suspense fallback={null}><LazyChangelogModal /></Suspense>
 
       {/* Surfaces unsaved form drafts after a
           tab close, browser crash, PWA reload, or auth redirect. The
@@ -1580,6 +1550,7 @@ export default function Layout() {
           dialogs the user is interacting with. */}
       <CookieConsentBanner />
       </div>
+      </WorkspaceScopeProvider>
       </BreadcrumbOverridesProvider>
     </>
   )

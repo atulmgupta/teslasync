@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown } from 'lucide-react';
 import { cn } from '@/lib/cn';
-import { GlassPanel, Button as UiButton, CopyButton } from '@/components/ui';
+import { GlassPanel, Button as UiButton, CopyButton, Text } from '@/components/ui';
 import { Skeleton, EmptyState } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { fmtNumber } from '@/lib/numberFormat';
 
 /* ─── types ───────────────────────────────────────────────────────────── */
 
@@ -37,29 +39,63 @@ interface ResponseViewerProps {
 /* ─── helpers ─────────────────────────────────────────────────────────── */
 
 function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024) return `${fmtNumber((bytes / 1024))} KB`;
+  return `${fmtNumber((bytes / (1024 * 1024)))} MB`;
 }
 
 function statusColor(status: number): string {
-  if (status < 300) return 'text-green-400';
-  if (status < 400) return 'text-amber-400';
-  return 'text-red-400';
+  if (status >= 200 && status < 300) return 'text-green-400';
+  if (status >= 300 && status < 400) return 'text-amber-400';
+  if (status === 0 || (status >= 400 && status < 600)) return 'text-red-400';
+  return 'text-[var(--text-secondary)]';
 }
 
 function statusBg(status: number): string {
-  if (status < 300) return 'bg-green-500/10 border-green-500/20';
-  if (status < 400) return 'bg-amber-500/10 border-amber-500/20';
-  return 'bg-red-500/10 border-red-500/20';
+  if (status >= 200 && status < 300) return 'bg-green-500/10 border-green-500/20';
+  if (status >= 300 && status < 400) return 'bg-amber-500/10 border-amber-500/20';
+  if (status === 0 || (status >= 400 && status < 600)) return 'bg-red-500/10 border-red-500/20';
+  return 'bg-[var(--surface-2)] border-[var(--border-subtle)]';
+}
+
+/* ─── body formatting ─────────────────────────────────────────────────── */
+
+/**
+ * Renders the response payload as display text. JSON bodies are pretty-printed;
+ * everything else falls back to the raw `bodyText`. Hardened against three
+ * runtime hazards a bare `JSON.stringify` would hit:
+ *   - a circular / non-serialisable body (stringify throws) → raw text,
+ *   - an `undefined` body (stringify returns `undefined`) → raw text,
+ *   - a missing `bodyText` → empty string (never a blank `undefined`).
+ */
+function formatBody(response: ApiResponse): string {
+  const isJson = (response.contentType ?? '').includes('json');
+  if (isJson && typeof response.body !== 'string') {
+    try {
+      return JSON.stringify(response.body, null, 2) ?? (response.bodyText ?? '');
+    } catch {
+      return response.bodyText ?? '';
+    }
+  }
+  return response.bodyText ?? '';
 }
 
 /* ─── code snippet generator ──────────────────────────────────────────── */
 
+type SnippetFormat = 'curl' | 'javascript' | 'python' | 'go';
+
+const SNIPPET_FORMATS: ReadonlyArray<{ value: SnippetFormat; label: string }> = [
+  { value: 'curl', label: 'cURL' },
+  { value: 'javascript', label: 'JavaScript' },
+  { value: 'python', label: 'Python' },
+  { value: 'go', label: 'Go' },
+];
+
 function generateSnippet(
   method: string,
   url: string,
-  format: 'curl' | 'javascript' | 'python' | 'go',
+  format: SnippetFormat,
   body?: string,
 ): string {
   const authNote = '# Add auth: -H "X-API-Key: YOUR_KEY" or use session cookies';
@@ -79,12 +115,14 @@ const response = await fetch('${url}', {
   method: '${method}',${body && method !== 'GET' ? `\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify(${body}),` : ''}
 });
 const data = await response.json();`;
-    case 'python':
+    case 'python': {
+      const hasBody = Boolean(body && method !== 'GET');
       return `# Auth: pass headers={"X-API-Key": "YOUR_KEY"}
-import requests
+import requests${hasBody ? '\nimport json' : ''}
 
-response = requests.${method.toLowerCase()}('${url}'${body && method !== 'GET' ? `, json=${body}` : ''})
+response = requests.${method.toLowerCase()}('${url.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'${hasBody ? `, json=json.loads(${JSON.stringify(body)})` : ''})
 data = response.json()`;
+    }
     case 'go':
       if (method === 'GET') {
         return `// Auth: add X-API-Key header to the request
@@ -108,17 +146,13 @@ defer resp.Body.Close()`;
 
 function SnippetPanel({ method, url, body }: { method: string; url: string; body?: string }) {
   const { t } = useTranslation();
-  const [format, setFormat] = useState<'curl' | 'javascript' | 'python' | 'go'>('curl');
+  const [format, setFormat] = useState<SnippetFormat>('curl');
   const [open, setOpen] = useState(false);
 
-  const snippet = generateSnippet(method, url, format, body);
-
-  const formats: Array<{ value: typeof format; label: string }> = [
-    { value: 'curl', label: 'cURL' },
-    { value: 'javascript', label: 'JavaScript' },
-    { value: 'python', label: 'Python' },
-    { value: 'go', label: 'Go' },
-  ];
+  const snippet = useMemo(
+    () => generateSnippet(method, url, format, body),
+    [method, url, format, body],
+  );
 
   return (
     <div className="mt-3">
@@ -127,15 +161,15 @@ function SnippetPanel({ method, url, body }: { method: string; url: string; body
         variant="ghost"
         onClick={() => setOpen(o => !o)}
         aria-expanded={open}
-        className="!h-auto !px-0 !py-0 text-[11px] text-[var(--text-muted)] hover:!bg-transparent hover:text-[var(--text-secondary)]"
+        className="!h-auto !px-0 !py-0 text-xs text-[var(--text-muted)] hover:!bg-transparent hover:text-[var(--text-secondary)]"
       >
-        <ChevronDown className={cn('h-3 w-3 transition-transform', open && 'rotate-180')} />
-        {t('playground.codeSnippet', 'Code Snippet')}
+        <ChevronDown aria-hidden="true" className={cn('h-3 w-3 transition-transform', open && 'rotate-180')} />
+        {t('playground.codeSnippet', 'Code snippet')}
       </UiButton>
       {open && (
         <div className="mt-2 rounded-lg border border-white/[0.06] bg-[var(--surface-overlay)] overflow-hidden">
           <div className="flex items-center gap-1 p-2 border-b border-white/[0.04]">
-            {formats.map(f => (
+            {SNIPPET_FORMATS.map(f => (
               <UiButton
                 key={f.value}
                 type="button"
@@ -143,7 +177,7 @@ function SnippetPanel({ method, url, body }: { method: string; url: string; body
                 onClick={() => setFormat(f.value)}
                 aria-pressed={format === f.value}
                 className={cn(
-                  '!h-auto !px-2 !py-0.5 text-[10px] font-medium',
+                  '!h-auto !px-2 !py-0.5 text-2xs font-medium',
                   format === f.value
                     ? '!bg-[var(--surface-2)] text-[var(--text-primary)]'
                     : 'text-[var(--text-muted)] hover:!bg-transparent hover:text-[var(--text-secondary)]',
@@ -159,10 +193,13 @@ function SnippetPanel({ method, url, body }: { method: string; url: string; body
               size="sm"
               withToast
               label={t('playground.copy', 'Copy')}
-              className="!text-[10px] !px-2 !py-0.5 !h-auto"
+              className="!text-2xs !px-2 !py-0.5 !h-auto"
             />
           </div>
-          <pre className="p-3 text-[11px] font-mono text-[var(--text-secondary)] overflow-x-auto whitespace-pre">
+          <pre
+            aria-label={t('playground.codeSnippetContent', 'Generated code snippet')}
+            className="p-3 text-xs font-mono text-[var(--text-secondary)] overflow-x-auto whitespace-pre"
+          >
             {snippet}
           </pre>
         </div>
@@ -187,13 +224,13 @@ function ResponseHeaders({ headers }: { headers: Record<string, string> }) {
         variant="ghost"
         onClick={() => setOpen(o => !o)}
         aria-expanded={open}
-        className="!h-auto !px-0 !py-0 text-[11px] text-[var(--text-muted)] hover:!bg-transparent hover:text-[var(--text-secondary)]"
+        className="!h-auto !px-0 !py-0 text-xs text-[var(--text-muted)] hover:!bg-transparent hover:text-[var(--text-secondary)]"
       >
-        <ChevronDown className={cn('h-3 w-3 transition-transform', open && 'rotate-180')} />
-        {t('playground.responseHeaders', 'Response Headers')} ({entries.length})
+        <ChevronDown aria-hidden="true" className={cn('h-3 w-3 transition-transform', open && 'rotate-180')} />
+        {t('playground.responseHeaders', 'Response headers')} ({entries.length})
       </UiButton>
       {open && (
-        <div className="mt-1 rounded-lg border border-white/[0.04] bg-[var(--surface-overlay)] p-2 text-[10px] font-mono text-[var(--text-muted)] space-y-0.5 max-h-40 overflow-y-auto">
+        <div className="mt-1 rounded-lg border border-white/[0.04] bg-[var(--surface-overlay)] p-2 text-2xs font-mono text-[var(--text-muted)] space-y-0.5 max-h-40 overflow-y-auto">
           {entries.map(([k, v]) => (
             <div key={k}>
               <span className="text-[var(--text-secondary)]">{k}:</span> {v}
@@ -210,26 +247,27 @@ function ResponseHeaders({ headers }: { headers: Record<string, string> }) {
 function RequestHistory({ history, onReplay }: { history: HistoryEntry[]; onReplay: (e: HistoryEntry) => void }) {
   const { t } = useTranslation();
 
-  if (history.length === 0) return null;
+  const items = history ?? [];
+  if (items.length === 0) return null;
 
   return (
     <GlassPanel className="p-3">
-      <h4 className="text-[10px] font-semibold text-[var(--text-muted)] uppercase tracking-wider mb-2">
-        {t('playground.history', 'Recent Requests')}
-      </h4>
+      <Text as="h4" size="2xs" weight="semibold" color="muted" className="tracking-wider mb-2">
+        {t('playground.history', 'Recent requests')}
+      </Text>
       <div className="flex gap-1.5 overflow-x-auto pb-1">
-        {history.map((h, i) => (
+        {items.map((h, i) => (
           <UiButton
-            key={i}
+            key={`${h.timestamp}-${h.method}-${h.path}-${i}`}
             type="button"
             variant="ghost"
             onClick={() => onReplay(h)}
-            className="!h-auto flex-shrink-0 gap-1.5 !rounded-md border border-white/[0.04] !bg-white/[0.03] !px-2 !py-1 font-mono text-[10px] hover:!bg-white/[0.06]"
-            title={`${h.method} ${h.path} → ${h.status} (${h.duration}ms)`}
+            className="!h-auto flex-shrink-0 gap-1.5 !rounded-md border border-white/[0.04] !bg-white/[0.03] !px-2 !py-1 font-mono text-2xs hover:!bg-white/[0.06]"
+            title={`${h.method} ${h.path} → ${h.status} (${fmtNumber(h.duration)}ms)`}
           >
             <span
               className={cn(
-                'px-1 py-0.5 rounded text-[8px] font-bold',
+                'px-1 py-0.5 rounded text-2xs font-bold',
                 h.method === 'GET' ? 'bg-green-500/20 text-green-400' :
                 h.method === 'POST' ? 'bg-blue-500/20 text-blue-400' :
                 h.method === 'DELETE' ? 'bg-red-500/20 text-red-400' :
@@ -242,7 +280,7 @@ function RequestHistory({ history, onReplay }: { history: HistoryEntry[]; onRepl
             <span className={cn('font-bold', statusColor(h.status))}>
               {h.status}
             </span>
-            <span className="text-[var(--text-muted)]">{h.duration}ms</span>
+            <span className="text-[var(--text-muted)]">{fmtNumber(h.duration)}ms</span>
           </UiButton>
         ))}
       </div>
@@ -253,15 +291,20 @@ function RequestHistory({ history, onReplay }: { history: HistoryEntry[]; onRepl
 /* ─── main component ──────────────────────────────────────────────────── */
 
 export default function ResponseViewer({ response, loading, history, onReplay }: ResponseViewerProps) {
+  useNumberFormatting();
   const { t } = useTranslation();
+
+  // Pretty-printing a large JSON body is non-trivial — memoise so it only
+  // recomputes when a new response actually arrives.
+  const formattedBody = useMemo(() => (response ? formatBody(response) : ''), [response]);
 
   return (
     <div className="space-y-3">
       {/* Response */}
       <GlassPanel className="p-4">
-        <h4 className="text-xs font-semibold text-[var(--text-secondary)] uppercase tracking-wider mb-3">
+        <Text as="h4" size="xs" weight="semibold" color="secondary" className="tracking-wider mb-3">
           {t('playground.response', 'Response')}
-        </h4>
+        </Text>
 
         {loading && <Skeleton className="h-48 rounded-lg" />}
 
@@ -278,23 +321,26 @@ export default function ResponseViewer({ response, loading, history, onReplay }:
               'flex items-center justify-between rounded-lg border px-4 py-2 mb-3',
               statusBg(response.status),
             )}>
-              <span className={cn('font-mono text-sm font-bold', statusColor(response.status))}>
-                {response.status} {response.statusText}
-              </span>
-              <span className="text-xs text-[var(--text-muted)]">
-                {response.duration}ms · {formatBytes(response.size)}
-              </span>
+              <Text size="sm" weight="bold" mono className={statusColor(response.status)}>
+                {Number.isInteger(response.status) && response.status >= 100 && response.status < 600
+                  ? `${response.status} ${response.statusText}` : response.statusText || '—'}
+              </Text>
+              <Text variant="caption">
+                {response.status === 0 || !Number.isFinite(response.duration) || response.duration < 0 ? '—' : `${fmtNumber(response.duration)}ms`} · {response.status === 0 ? '—' : formatBytes(response.size)}
+              </Text>
             </div>
 
             {/* Body */}
-            <pre className="text-xs font-mono text-[var(--text-secondary)] overflow-auto max-h-[500px] bg-[var(--surface-overlay)] rounded-lg p-3 border border-white/[0.04]">
-              {(response.contentType ?? '').includes('json') && typeof response.body !== 'string'
-                ? JSON.stringify(response.body, null, 2)
-                : response.bodyText}
+            <pre
+              role="region"
+              aria-label={t('playground.responseBody', 'Response body')}
+              className="text-xs font-mono text-[var(--text-secondary)] overflow-auto max-h-[500px] bg-[var(--surface-overlay)] rounded-lg p-3 border border-white/[0.04]"
+            >
+              {formattedBody}
             </pre>
 
             {/* Response headers */}
-            <ResponseHeaders headers={response.headers} />
+            <ResponseHeaders headers={response.headers ?? {}} />
           </FadeIn>
         )}
       </GlassPanel>

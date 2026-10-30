@@ -1,202 +1,136 @@
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Wifi, Cog, Thermometer, CircleDot } from 'lucide-react';
-import { Badge } from '@/components/ui';
-import { Skeleton, EmptyState } from '@/components/feedback';
-import {
-  useVehicles,
-  useMotorLatest,
-  useClimateLatest,
-  useSecurityLatest,
-  useLatestTirePressure,
-} from '@/api/hooks/useVehicles';
+import { Radio } from 'lucide-react';
+import { Text } from '@/components/ui';
+import { Sparkline, CHART_COLORS } from '@/components/charts';
+import { EmptyState } from '@/components/feedback';
+import { useVehicles } from '@/api/hooks/useVehicles';
+import { useSignalHistory, useVehicleLiveSignals, type VehicleLiveSignal } from '@/api/hooks/useTelemetry';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { cleanNil } from '@/lib/cleanNil';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
-import { convertTempFromSI, convertPressureFromSI } from '@/lib/unitConversion';
 
-function Row({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between">
-      <span className="text-[10px] text-[var(--text-secondary)]">{label}</span>
-      <span className="text-xs font-bold text-[var(--text-primary)] truncate max-w-[100px]">
-        {value}
-      </span>
-    </div>
-  );
+const LIVE_SIGNAL_NAMES = [
+  'BatteryLevel',
+  'ACChargingPower',
+  'InsideTemp',
+  'OutsideTemp',
+  'RatedRange',
+] as const;
+
+function liveEntryValue(raw: unknown): unknown {
+  if (raw && typeof raw === 'object' && 'value' in (raw as Record<string, unknown>)) {
+    return (raw as VehicleLiveSignal).value;
+  }
+  return raw;
+}
+
+function finiteNumber(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
 export default function LiveSignalsWidget({ vehicleId }: WidgetProps) {
   const { t } = useTranslation('dashboard');
+  const { fmtNumber } = useNumberFormatting();
   const { data: vehicles } = useVehicles();
+  const { formatPower, formatTemperature, formatDistance } = useUnits();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
-  const opts = { enabled: id > 0, refetchInterval: 5_000 } as const;
 
-  const { data: motor, isFetching: motorFetching, isStale: motorStale, isError: motorError, dataUpdatedAt: motorUpdatedAt, refetch: refetchMotor } = useMotorLatest(id, opts.refetchInterval);
-  const { data: climate } = useClimateLatest(id, opts.refetchInterval);
-  const { data: security } = useSecurityLatest(id, opts.refetchInterval);
-  const { data: tires } = useLatestTirePressure(id, opts.refetchInterval);
-  const { unitPrefs } = useUnits();
-  const toTemperatureDisplay = (value: number) => convertTempFromSI(value, unitPrefs.temperature);
+  const liveQuery = useVehicleLiveSignals(id || undefined, { refetchInterval: 5_000 });
+  const liveData = liveQuery.data;
+  const liveState = useDataState(liveQuery, { provenance: 'live' });
 
-  const tempUnit = unitPrefs.temperature;
-  const pressureUnit = unitPrefs.pressure;
-  const toPressureDisplay = (value: number) => convertPressureFromSI(value, unitPrefs.pressure);
+  const batteryHistory = useSignalHistory(id, 'BatteryLevel', 1);
+  const powerHistory = useSignalHistory(id, 'ACChargingPower', 1);
+  const insideHistory = useSignalHistory(id, 'InsideTemp', 1);
+  const outsideHistory = useSignalHistory(id, 'OutsideTemp', 1);
+  const rangeHistory = useSignalHistory(id, 'RatedRange', 1);
+  const historyQueries = [
+    batteryHistory,
+    powerHistory,
+    insideHistory,
+    outsideHistory,
+    rangeHistory,
+  ] as const;
 
-  const hasData = motor || climate || security || tires;
+  const signals = (liveData?.signals ?? {}) as Record<string, unknown>;
+  const hasLiveData = LIVE_SIGNAL_NAMES.some((name) => signals[name] != null);
+
+  const rows = useMemo(() => LIVE_SIGNAL_NAMES.map((name, index) => {
+    const raw = finiteNumber(liveEntryValue(signals[name]));
+    let formatted: string;
+    if (raw == null) formatted = '—';
+    else if (name === 'BatteryLevel') formatted = `${fmtNumber(raw, 0)} %`;
+    else if (name === 'ACChargingPower') formatted = formatPower(raw, { precision: 1 });
+    else if (name === 'InsideTemp' || name === 'OutsideTemp') formatted = formatTemperature(raw, { precision: 1 });
+    else formatted = formatDistance(raw, { precision: 1 });
+
+    const history = historyQueries[index].data?.data ?? [];
+    const points = history
+      .map((point) => finiteNumber(point.value))
+      .filter((point): point is number => point != null);
+
+    return { name, formatted, points, color: CHART_COLORS[index % CHART_COLORS.length] };
+  }), [signals, fmtNumber, formatPower, formatTemperature, formatDistance, historyQueries]);
+
+  const handleRefresh = () => {
+    void liveQuery.refetch();
+    historyQueries.forEach((query) => { void query.refetch(); });
+  };
 
   return (
     <WidgetShell
-      title={t('widget.liveSignals', 'Live Signals')}
-      icon={<Wifi className="h-3.5 w-3.5 text-neon-cyan" />}
-      updatedAt={motorUpdatedAt}
-      isFetching={motorFetching}
-      isStale={motorStale}
-      isError={motorError}
-      onRefresh={() => refetchMotor()}
+      title={t('widget.liveSignals', 'Live signals')}
+      icon={<Radio className="h-3.5 w-3.5 text-neon-cyan" />}
+      dataState={{
+        ...liveState,
+        retry: handleRefresh,
+        data: liveData,
+        hasData: hasLiveData,
+        fatalError: hasLiveData ? null : liveState.fatalError,
+      }}
+      updatedAt={liveQuery.dataUpdatedAt}
+      refreshIntervalMs={5_000}
+      isFetching={liveQuery.isFetching}
+      isStale={liveQuery.isStale}
+      isError={liveQuery.isError}
+      onRefresh={handleRefresh}
     >
-      {!hasData ? (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-          icon={<Wifi className="h-5 w-5" />}
+      {!hasLiveData ? (
+        <EmptyState
+          variant="informational"
+          icon={<Radio className="h-5 w-5" />}
           message={t('widget.noSignals', 'No live signal data')}
+          description={t(
+            'widget.noSignalsDescription',
+            'Live values appear when the selected vehicle publishes telemetry.',
+          )}
           className="py-4"
         />
       ) : (
-        <div className="grid grid-cols-2 gap-4 h-full overflow-y-auto">
-          {/* Drivetrain */}
-          <div className="space-y-1.5">
-            <h4 className="text-[10px] font-semibold uppercase text-[var(--text-muted)] flex items-center gap-1">
-              <Cog className="h-3 w-3 text-purple-300" /> {t('widget.motor', 'Motor')}
-            </h4>
-            {motor ? (
-              <>
-                <Row
-                  label={t('widget.torque', 'Torque')}
-                  value={motor.di_torque != null ? `${motor.di_torque} Nm` : '—'}
-                />
-                <Row
-                  label={t('widget.motorTemp', 'Temp')}
-                  value={
-                    motor.di_stator_temp != null
-                      ? `${fmtInt(toTemperatureDisplay(motor.di_stator_temp))}${tempUnit}`
-                      : '—'
-                  }
-                />
-                <Row label={t('widget.gear', 'Gear')} value={cleanNil(motor.gear) ?? '—'} />
-              </>
-            ) : (
-              <Skeleton className="h-12" />
-            )}
-          </div>
-
-          {/* Climate */}
-          <div className="space-y-1.5">
-            <h4 className="text-[10px] font-semibold uppercase text-[var(--text-muted)] flex items-center gap-1">
-              <Thermometer className="h-3 w-3 text-cyan-300" /> {t('widget.climate', 'Climate')}
-            </h4>
-            {climate ? (
-              <>
-                <Row
-                  label={t('widget.cabin', 'Cabin')}
-                  value={
-                    climate.inside_temp != null
-                      ? `${fmtInt(toTemperatureDisplay(climate.inside_temp))}${tempUnit}`
-                      : '—'
-                  }
-                />
-                <Row
-                  label={t('widget.outside', 'Outside')}
-                  value={
-                    climate.outside_temp != null
-                      ? `${fmtInt(toTemperatureDisplay(climate.outside_temp))}${tempUnit}`
-                      : '—'
-                  }
-                />
-                <Row
-                  label={t('widget.hvac', 'HVAC')}
-                  value={climate.hvac_power != null ? `${fmtNumber(climate.hvac_power, 1)} kW` : '—'}
-                />
-              </>
-            ) : (
-              <Skeleton className="h-12" />
-            )}
-          </div>
-
-          {/* Tires */}
-          <div className="space-y-1.5">
-            <h4 className="text-[10px] font-semibold uppercase text-[var(--text-muted)] flex items-center gap-1">
-              <CircleDot className="h-3 w-3 text-cyan-300" /> {t('widget.tires', 'Tires')}
-            </h4>
-            {tires ? (
-              <>
-                <Row
-                  label="FL"
-                  value={
-                    tires.front_left != null
-                      ? `${fmtNumber(toPressureDisplay(tires.front_left), 1)} ${pressureUnit}`
-                      : '—'
-                  }
-                />
-                <Row
-                  label="FR"
-                  value={
-                    tires.front_right != null
-                      ? `${fmtNumber(toPressureDisplay(tires.front_right), 1)} ${pressureUnit}`
-                      : '—'
-                  }
-                />
-                <Row
-                  label="RL"
-                  value={
-                    tires.rear_left != null
-                      ? `${fmtNumber(toPressureDisplay(tires.rear_left), 1)} ${pressureUnit}`
-                      : '—'
-                  }
-                />
-                <Row
-                  label="RR"
-                  value={
-                    tires.rear_right != null
-                      ? `${fmtNumber(toPressureDisplay(tires.rear_right), 1)} ${pressureUnit}`
-                      : '—'
-                  }
-                />
-              </>
-            ) : (
-              <Skeleton className="h-12" />
-            )}
-          </div>
-
-          {/* Security summary */}
-          <div className="space-y-1.5">
-            <h4 className="text-[10px] font-semibold uppercase text-[var(--text-muted)] flex items-center gap-1">
-              🛡️ {t('widget.security', 'Security')}
-            </h4>
-            {security ? (
-              <>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-[var(--text-secondary)]">
-                    {t('widget.lock', 'Lock')}
-                  </span>
-                  <Badge variant={security.locked ? 'success' : 'danger'}>
-                    {security.locked ? t('widget.locked', 'Locked') : t('widget.unlocked', 'Unlocked')}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-[var(--text-secondary)]">
-                    {t('widget.sentry', 'Sentry')}
-                  </span>
-                  <Badge variant={security.sentry_mode ? 'success' : 'neutral'}>
-                    {security.sentry_mode ? t('widget.active', 'Active') : t('widget.off', 'Off')}
-                  </Badge>
-                </div>
-              </>
-            ) : (
-              <Skeleton className="h-12" />
-            )}
-          </div>
-        </div>
+        <ul className="overflow-y-auto" aria-label={t('widget.liveSignals', 'Live signals')}>
+          {rows.map((row) => (
+            <li
+              key={row.name}
+              className="grid min-h-10 grid-cols-[minmax(6rem,1fr)_minmax(56px,72px)_minmax(72px,max-content)] items-center gap-2 border-b border-[var(--border-subtle)] py-1.5 last:border-b-0"
+            >
+              <Text mono size="sm" color="primary" className="min-w-0 truncate" title={row.name}>
+                {row.name}
+              </Text>
+              {row.points.length >= 2 ? (
+                <Sparkline data={row.points} color={row.color} width={72} height={20} ariaLabel={`${row.name} ${t('widget.trendSparkline', 'trend')}`} />
+              ) : (
+                <span aria-hidden="true" className="h-px w-full bg-[var(--border-subtle)]" />
+              )}
+              <Text mono size="sm" weight="semibold" color="primary" className="text-end tabular-nums whitespace-nowrap">
+                {row.formatted}
+              </Text>
+            </li>
+          ))}
+        </ul>
       )}
     </WidgetShell>
   );

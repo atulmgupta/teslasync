@@ -1,19 +1,25 @@
-import { Link } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Wifi, WifiOff } from 'lucide-react';
-import { Tooltip } from '@/components/ui';
+import { Loader2, Radio, CloudOff } from 'lucide-react';
+import { Tooltip } from '@/components/ui/runtime';
+import { Icon } from '@/components/ui/Icon';
+import { Text } from '@/components/ui/Typography';
 import { useLiveConnection, type LiveConnectionStatus } from '@/hooks/useLiveConnection';
+import { useMotionPreference } from '@/hooks/useMotionPreference';
 import { cn } from '@/lib/cn';
+import { neonColorMap, typography } from '@/lib/tokens';
+import { PrefetchLink } from '../PrefetchLink';
+import { useStatusBarAnnouncer } from './StatusBarContext';
 
 /**
  * LiveTelemetrySegment.
  *
  * Footer status-bar segment that mirrors `<LiveIndicator>` but in a denser
  * single-line form. Reflects the SSE/MQTT pipeline freshness:
- *   - `connected`    → emerald, "Live · Xs ago"
- *   - `reconnecting` → amber spinner
- *   - `disconnected` → rose
- *   - `unknown`      → muted
+ *   - `connected`    → success, "Live · Xs ago"; warning when stale
+ *   - `reconnecting` → warning busy indicator
+ *   - `disconnected` → neutral "Offline"
+ *   - `unknown`      → neutral "Idle"
  *
  * Click navigates to `/signal-diff` (the live signal explorer).
  */
@@ -23,7 +29,7 @@ interface LiveTelemetrySegmentProps {
 }
 
 interface VariantConfig {
-  icon: typeof Wifi;
+  icon: typeof Radio;
   text: string;
   dot: string;
   /** Short label, e.g. "Live". */
@@ -31,10 +37,18 @@ interface VariantConfig {
   spin?: boolean;
 }
 
-function ageSecondsLabel(iso: string | null): string {
+const STALE_AFTER_MS = 2 * 60_000;
+
+function messageAgeMs(iso: string | null, now: number): number | null {
+  if (!iso) return null;
+  const ms = now - new Date(iso).getTime();
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
+function ageSecondsLabel(iso: string | null, now: number): string {
   if (!iso) return '—';
-  const ms = Date.now() - new Date(iso).getTime();
-  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const ms = messageAgeMs(iso, now);
+  if (ms == null) return '—';
   const sec = Math.floor(ms / 1_000);
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
@@ -46,68 +60,117 @@ function ageSecondsLabel(iso: string | null): string {
 export function LiveTelemetrySegment({ iconOnly = false }: LiveTelemetrySegmentProps) {
   const { t } = useTranslation();
   const { status, lastMessageAt } = useLiveConnection();
+  const { reduce } = useMotionPreference();
+  const announce = useStatusBarAnnouncer();
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (status !== 'connected' || !lastMessageAt) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, [lastMessageAt, status]);
+
+  const ageMs = messageAgeMs(lastMessageAt, now);
+  const stale = status === 'connected' && ageMs != null && ageMs >= STALE_AFTER_MS;
 
   const cfg: Record<LiveConnectionStatus, VariantConfig> = {
     connected: {
-      icon: Wifi,
-      text: 'text-emerald-300',
-      dot: 'bg-emerald-400',
+      icon: Radio,
+      text: neonColorMap.green.text,
+      dot: neonColorMap.green.dot,
       short: t('statusBar.live.short', 'Live'),
     },
     reconnecting: {
       icon: Loader2,
-      text: 'text-amber-300',
-      dot: 'bg-amber-400',
+      text: neonColorMap.amber.text,
+      dot: neonColorMap.amber.dot,
       short: t('statusBar.live.reconnecting', 'Reconnecting'),
       spin: true,
     },
     disconnected: {
-      icon: WifiOff,
-      text: 'text-rose-300',
-      dot: 'bg-rose-400',
+      icon: CloudOff,
+      text: neonColorMap.neutral.text,
+      dot: neonColorMap.neutral.dot,
       short: t('statusBar.live.offline', 'Offline'),
     },
     unknown: {
-      icon: WifiOff,
-      text: 'text-[var(--text-muted)]',
-      dot: 'bg-[var(--surface-2)]',
+      icon: CloudOff,
+      text: neonColorMap.neutral.text,
+      dot: neonColorMap.neutral.dot,
       short: t('statusBar.live.unknown', 'Idle'),
     },
   };
-  const v = cfg[status];
-  const Icon = v.icon;
+  // Defensive: `useLiveConnection` is contracted to emit one of the four
+  // known statuses, but fall back to the muted "unknown" variant rather than
+  // dereference `undefined.icon` if an out-of-contract value ever reaches us.
+  const v = cfg[status] ?? cfg.unknown;
+  const effectiveVariant: VariantConfig = stale
+    ? {
+        icon: CloudOff,
+        text: neonColorMap.amber.text,
+        dot: neonColorMap.amber.dot,
+        short: t('statusBar.live.stale', 'Stale'),
+      }
+    : v;
+  const previousAnnouncement = useRef(effectiveVariant.short);
+
+  useEffect(() => {
+    if (previousAnnouncement.current !== effectiveVariant.short) {
+      announce?.(
+        `${t('statusBar.live.aria', 'Live telemetry status')}: ${effectiveVariant.short}`,
+      );
+      previousAnnouncement.current = effectiveVariant.short;
+    }
+  }, [announce, effectiveVariant.short, t]);
 
   const tooltipBody =
     status === 'connected'
       ? `${t('statusBar.live.tooltip', 'Live telemetry stream')} · ${t('statusBar.live.lastMessage', 'Last message {{age}} ago', {
-          age: ageSecondsLabel(lastMessageAt),
+          age: ageSecondsLabel(lastMessageAt, now),
         })}`
-      : `${t('statusBar.live.tooltip', 'Live telemetry stream')} · ${v.short}`;
+      : `${t('statusBar.live.tooltip', 'Live telemetry stream')} · ${effectiveVariant.short}`;
 
-  const ariaLabel = `${t('statusBar.live.aria', 'Live telemetry status')}: ${v.short}`;
+  const ariaLabel = `${t('statusBar.live.aria', 'Live telemetry status')}: ${effectiveVariant.short}`;
 
   return (
     <Tooltip content={tooltipBody} side="top">
-      <Link
+      <PrefetchLink
         to="/signal-diff"
         aria-label={ariaLabel}
         className={cn(
-          'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] leading-none',
-          'hover:bg-white/[0.04] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-primary)]',
-          v.text,
+          'inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-shape-sm px-1.5 py-0.5 leading-none xl:min-h-0 xl:min-w-0 xl:justify-start',
+          typography.size.xs,
+          'hover:bg-[var(--control-bg-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[var(--focus-ring)] focus-visible:ring-offset-[var(--surface-1)]',
+          effectiveVariant.text,
         )}
       >
-        <span className={cn('inline-block h-1.5 w-1.5 rounded-full shrink-0', v.dot)} aria-hidden />
-        <Icon className={cn('h-3 w-3 shrink-0', v.spin && 'animate-spin')} aria-hidden />
+        <span
+          className={cn(
+            'inline-block h-1.5 w-1.5 shrink-0 rounded-full',
+            effectiveVariant.dot,
+          )}
+          aria-hidden
+        />
+        <Icon
+          icon={effectiveVariant.icon}
+          size="xs"
+          className={cn(effectiveVariant.spin && !reduce && 'animate-spin motion-reduce:animate-none')}
+          aria-hidden
+        />
         {!iconOnly && (
           <>
-            <span className="font-medium">{v.short}</span>
+            <Text variant="label" className={cn('whitespace-nowrap leading-none', effectiveVariant.text)}>
+              {effectiveVariant.short}
+            </Text>
             {status === 'connected' && lastMessageAt && (
-              <span className="text-[var(--text-muted)]">· {ageSecondsLabel(lastMessageAt)}</span>
+              <Text variant="caption" className="shrink-0 whitespace-nowrap leading-none">
+                · {ageSecondsLabel(lastMessageAt, now)}
+              </Text>
             )}
           </>
         )}
-      </Link>
+      </PrefetchLink>
     </Tooltip>
   );
 }

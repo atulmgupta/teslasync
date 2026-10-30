@@ -1,24 +1,17 @@
 import { useTranslation } from 'react-i18next';
-import { Workflow, CheckCircle2, XCircle, Clock, AlertTriangle } from 'lucide-react';
-import { Badge, Toggle } from '@/components/ui';
-import { EmptyState } from '@/components/feedback';
+import { Workflow } from 'lucide-react';
+import { Badge, Caption, Text, Toggle } from '@/components/ui';
+import { EmptyState, QueryError } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
 import { useAutomations, useToggleAutomation } from '@/api/hooks/useAutomations';
+import { useOperationalMode } from '@/hooks/useOperationalMode';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
 import type { Automation } from '@/api/types';
-
-function formatRelativeTime(dateStr: string | null, t: (k: string, f: string) => string): string {
-  if (!dateStr) return '—';
-  const diff = Date.now() - new Date(dateStr).getTime();
-  const minutes = Math.floor(diff / 60_000);
-  if (minutes < 1) return t('widget.justNow', 'Just now');
-  if (minutes < 60) return `${minutes}m ${t('widget.ago', 'ago')}`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${t('widget.ago', 'ago')}`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ${t('widget.ago', 'ago')}`;
-}
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+import { WidgetBigNumber } from './shared';
+import { useDateFormat } from '@/hooks/useDateFormat';
 
 function getStatusBadge(
   a: Automation,
@@ -39,19 +32,21 @@ function CompactView({
   automations: Automation[];
   t: (k: string, f: string) => string;
 }) {
+  const { fmtInt } = useNumberFormatting();
   const enabled = automations.filter((a) => a.enabled).length;
   const failing = automations.filter((a) => a.consecutive_failures > 0 && a.enabled).length;
 
   return (
     <div className="h-full flex flex-col items-center justify-center gap-1">
       <Workflow className="h-5 w-5 text-neon-cyan" />
-      <span className="text-lg font-bold text-[var(--text-primary)]">
-        {enabled}/{automations.length}
-      </span>
-      <span className="text-[10px] text-[var(--text-muted)]">{t('widget.active', 'Active')}</span>
+      <WidgetBigNumber
+        value={`${fmtInt(enabled)}/${fmtInt(automations.length)}`}
+        label={t('widget.active', 'Active')}
+        align="center"
+      />
       {failing > 0 && (
         <Badge variant="warning" size="sm" dot>
-          {failing} {t('widget.failing', 'Failing')}
+          {fmtInt(failing)} {t('widget.failing', 'Failing')}
         </Badge>
       )}
     </div>
@@ -63,46 +58,57 @@ function AutomationRow({
   automation,
   t,
   showToggle,
+  actionsDisabled,
+  actionsDisabledReason,
 }: {
   automation: Automation;
   t: (k: string, f: string) => string;
   showToggle: boolean;
+  actionsDisabled: boolean;
+  actionsDisabledReason?: string;
 }) {
   const toggle = useToggleAutomation();
   const status = getStatusBadge(automation, t);
+  const { formatDateTime } = useDateFormat();
   const lastRun = automation.last_triggered_at;
+  const nextRun = automation.next_fire_time;
+  const scheduleSource = nextRun ?? lastRun;
+  const schedule = scheduleSource
+    ? formatDateTime(scheduleSource)
+      : '—';
 
   return (
-    <div className="flex items-center gap-2 py-1.5 border-b border-white/[0.04] last:border-b-0">
+    <div className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 border-b border-[var(--border-subtle)] last:border-b-0">
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-xs font-medium text-[var(--text-primary)] truncate">{automation.name}</span>
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <Text variant="bodySm" className="min-w-0 [overflow-wrap:anywhere]">{automation.name}</Text>
           <Badge variant={status.variant} size="sm">
             {status.label}
           </Badge>
         </div>
-        <div className="flex items-center gap-2 mt-0.5">
-          {lastRun && (
-            <span className="text-[10px] text-[var(--text-muted)] flex items-center gap-0.5">
-              <Clock className="h-2.5 w-2.5" />
-              {formatRelativeTime(lastRun, t)}
-            </span>
-          )}
-          {automation.next_fire_time && (
-            <span className="text-[10px] text-[var(--text-muted)] flex items-center gap-0.5">
-              ⏰ {formatRelativeTime(automation.next_fire_time, t)}
-            </span>
-          )}
-        </div>
+        <Caption
+          className="block mt-0.5"
+          title={nextRun ? formatDateTime(nextRun) : lastRun ? formatDateTime(lastRun) : undefined}
+        >
+          {schedule}
+        </Caption>
       </div>
       {showToggle && (
         <Toggle
           size="sm"
           checked={automation.enabled}
+          disabled={actionsDisabled || toggle.isPending}
+          title={actionsDisabledReason}
           onChange={(checked) =>
             toggle.mutate({ id: automation.id, enabled: checked })
           }
           aria-label={`${t('widget.toggle', 'Toggle')} ${automation.name}`}
+        />
+      )}
+      {toggle.error && (
+        <QueryError
+          error={toggle.error}
+          onRetry={actionsDisabled ? undefined : () => toggle.mutate({ id: automation.id, enabled: !automation.enabled })}
         />
       )}
     </div>
@@ -114,43 +120,31 @@ function FullView({
   automations,
   t,
   isWide,
+  actionsDisabled,
+  actionsDisabledReason,
 }: {
   automations: Automation[];
   t: (k: string, f: string) => string;
   isWide: boolean;
+  actionsDisabled: boolean;
+  actionsDisabledReason?: string;
 }) {
-  const enabled = automations.filter((a) => a.enabled).length;
-  const failing = automations.filter((a) => a.consecutive_failures > 0 && a.enabled).length;
-
+  const enabled = automations.filter((automation) => automation.enabled).length;
+  const failing = automations.filter((automation) => automation.consecutive_failures > 0 && automation.enabled).length;
+  const { fmtInt } = useNumberFormatting();
   return (
     <div className="h-full flex flex-col gap-2">
-      {/* Summary stats */}
-      <div className="flex items-center gap-3 pb-1.5 border-b border-white/[0.06]">
-        <div className="flex items-center gap-1">
-          <CheckCircle2 className="h-3 w-3 text-neon-green" />
-          <span className="text-xs text-[var(--text-secondary)]">
-            {enabled} {t('widget.active', 'Active')}
-          </span>
+      <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+        <div className="flex min-w-0 items-baseline gap-1">
+          <Text variant="bodySm" mono>{fmtInt(enabled)}</Text>
+          <Caption>{t('widget.active', 'Active')}</Caption>
         </div>
         {failing > 0 && (
-          <div className="flex items-center gap-1">
-            <AlertTriangle className="h-3 w-3 text-amber-400" />
-            <span className="text-xs text-amber-400">
-              {failing} {t('widget.failing', 'Failing')}
-            </span>
-          </div>
-        )}
-        {automations.some((a) => a.auto_disabled) && (
-          <div className="flex items-center gap-1">
-            <XCircle className="h-3 w-3 text-red-400" />
-            <span className="text-xs text-red-400">
-              {automations.filter((a) => a.auto_disabled).length}{' '}
-              {t('widget.autoDisabled', 'Auto-disabled')}
-            </span>
-          </div>
+          <Badge variant="warning" size="sm" dot>
+            {fmtInt(failing)} {t('widget.failing', 'Failing')}
+          </Badge>
         )}
       </div>
-
       {/* Automation list */}
       <div className="flex-1 min-h-0 overflow-auto">
         {automations.map((a) => (
@@ -159,6 +153,8 @@ function FullView({
             automation={a}
             t={t}
             showToggle={isWide}
+            actionsDisabled={actionsDisabled}
+            actionsDisabledReason={actionsDisabledReason}
           />
         ))}
       </div>
@@ -168,7 +164,10 @@ function FullView({
 
 export default function AutomationStatusWidget({ size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: automations, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch } = useAutomations();
+  const query = useAutomations();
+  const { data: automations, isLoading, isFetching, isStale, isError, dataUpdatedAt, refetch } = query;
+  const state = useDataState({ ...query, data: automations ?? undefined });
+  const operationalMode = useOperationalMode();
 
   const items = automations ?? [];
   const isCompact = size.cols <= 1 || size.rows <= 1;
@@ -176,14 +175,14 @@ export default function AutomationStatusWidget({ size }: WidgetProps) {
 
   return (
     <WidgetShell
-      title={isCompact && size.cols <= 1 ? undefined : t('widget.automationStatus', 'Automation Status')}
+      title={t('widget.automationStatus', 'Automation status')}
       icon={
         isCompact && size.cols <= 1 ? undefined : (
           <Workflow className="h-3.5 w-3.5 text-neon-cyan" />
         )
       }
       loading={isLoading}
-      error={error ? String(error) : null}
+      dataState={{ ...state, status: state.status === 'initial' && !isLoading ? 'unavailable' : state.status }}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
@@ -195,7 +194,13 @@ export default function AutomationStatusWidget({ size }: WidgetProps) {
           {isCompact ? (
             <CompactView automations={items} t={t} />
           ) : (
-            <FullView automations={items} t={t} isWide={isWide} />
+            <FullView
+              automations={items}
+              t={t}
+              isWide={isWide}
+              actionsDisabled={!operationalMode.canWrite}
+              actionsDisabledReason={operationalMode.writeBlockReason ?? undefined}
+            />
           )}
         </FadeIn>
       ) : (

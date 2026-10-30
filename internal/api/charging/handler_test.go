@@ -12,9 +12,27 @@ import (
 
 	"github.com/ev-dev-labs/teslasync/internal/api/apibulk"
 	chargingmodel "github.com/ev-dev-labs/teslasync/internal/models/charging"
+	teslamodel "github.com/ev-dev-labs/teslasync/internal/models/tesla"
+	vehiclemodel "github.com/ev-dev-labs/teslasync/internal/models/vehicle"
 	"github.com/ev-dev-labs/teslasync/internal/signal"
 	"github.com/go-chi/chi/v5"
 )
+
+func TestChargingListRejectsInvalidHistoryBoundsBeforeRepositoryRead(t *testing.T) {
+	for _, query := range []string{
+		"start=invalid", "end=invalid",
+		"start=2026-06-03T12:00:00Z&end=2026-06-02T12:00:00Z",
+	} {
+		t.Run(query, func(t *testing.T) {
+			h := &ChargingHandler{}
+			rec := httptest.NewRecorder()
+			h.ListByVehicle(rec, httptest.NewRequest(http.MethodGet, "/charging?vehicle_id=42&"+query, nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
 
 // fakeChargingByIDFetcher is the in-memory charging session lookup used by
 // charging_handler tests so the migrated handlers can be exercised end-to-end
@@ -172,11 +190,12 @@ func TestChargingHandler_Latest_UsesNowSnapshot(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
-	// enrichLiveCharge issues two State() calls: [0] start snapshot, [1] current.
-	if len(calls) < 2 {
-		t.Fatalf("State call count = %d, want at least 2 (start + current)", len(calls))
+	// enrichLiveCharge issues three State() calls: [0] start snapshot,
+	// [1] exclusive energy baseline, [2] current (via LiveState fallback).
+	if len(calls) < 3 {
+		t.Fatalf("State call count = %d, want at least 3 (start + energy baseline + current)", len(calls))
 	}
-	cur := calls[1]
+	cur := calls[len(calls)-1]
 	if cur.vehicleID != session.VehicleID {
 		t.Fatalf("State[1].vehicleID = %d, want %d", cur.vehicleID, session.VehicleID)
 	}
@@ -185,6 +204,160 @@ func TestChargingHandler_Latest_UsesNowSnapshot(t *testing.T) {
 		t.Fatalf("State[1].at = %v, want within [%v, %v] (≈ time.Now())", cur.at, before, after)
 	}
 }
+
+func TestChargingHandler_LiveDCSessionUsesCanonicalWhAndW(t *testing.T) {
+	startTs := time.Date(2026, 8, 9, 9, 30, 0, 0, time.UTC)
+	session := inProgressChargingSession(11, 42, startTs)
+	fake := &fakeStateReader{
+		stateFn: func(_ context.Context, _ int64, at time.Time) (signal.State, error) {
+			if !at.After(startTs) {
+				return signal.State{
+					"DCChargingEnergyIn": 100000.0,
+					"BatteryLevel":       40.0,
+				}, nil
+			}
+			return signal.State{
+				"DCChargingEnergyIn": 112000.0,
+				"DCChargingPower":    150000.0,
+				"ACChargingPower":    7200.0,
+				"BatteryLevel":       55.0,
+			}, nil
+		},
+	}
+	charging := &fakeChargingByIDFetcher{session: session}
+	h := &ChargingHandler{state: fake, live: newTestLiveStateReader(fake), charging: charging}
+
+	rec := httptest.NewRecorder()
+	h.Get(rec, newChargingRequest(t, "11", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var got chargingmodel.ChargingSession
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got.TotalEnergyAddedWh == nil || *got.TotalEnergyAddedWh != 12000 {
+		t.Fatalf("total_energy_added_wh = %v, want 12000", got.TotalEnergyAddedWh)
+	}
+	if got.PeakPowerW == nil || *got.PeakPowerW != 150000 {
+		t.Fatalf("peak_power_w = %v, want 150000", got.PeakPowerW)
+	}
+}
+
+func TestChargingHandler_LiveEnergyUsesExclusiveStartBaseline(t *testing.T) {
+	startTs := time.Date(2026, 9, 5, 18, 0, 0, 0, time.UTC)
+	session := inProgressChargingSession(254, 42, startTs)
+	fake := &fakeStateReader{
+		stateFn: func(_ context.Context, _ int64, at time.Time) (signal.State, error) {
+			if at.Equal(startTs) {
+				return signal.State{
+					"DCChargingEnergyIn": 101870.0,
+					"BatteryLevel":       19.0,
+				}, nil
+			}
+			if at.Before(startTs) {
+				return signal.State{
+					"DCChargingEnergyIn": 100000.0,
+					"BatteryLevel":       19.0,
+				}, nil
+			}
+			return signal.State{
+				"DCChargingEnergyIn": 142620.0,
+				"DCChargingPower":    197000.0,
+				"BatteryLevel":       79.0,
+			}, nil
+		},
+	}
+	charging := &fakeChargingByIDFetcher{session: session}
+	h := &ChargingHandler{state: fake, live: newTestLiveStateReader(fake), charging: charging}
+
+	rec := httptest.NewRecorder()
+	h.Get(rec, newChargingRequest(t, "254", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var got map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	energy, ok := got["total_energy_added_wh"].(float64)
+	if !ok || energy != 42620 {
+		t.Fatalf("total_energy_added_wh = %v, want 42620 (exclusive baseline)", got["total_energy_added_wh"])
+	}
+}
+
+func TestChargingHandler_OverlaysTeslaSuperchargerBill(t *testing.T) {
+	startTs := time.Date(2026, 9, 5, 18, 0, 0, 0, time.UTC)
+	endTs := startTs.Add(28 * time.Minute)
+	energy := 42620.0
+	cost := 20.88
+	session := completedChargingSession(254, 42, startTs, endTs)
+	session.TotalEnergyAddedWh = &energy
+	session.CostDecimal = &cost
+
+	usage := 44490.6
+	due := 21.80
+	h := &ChargingHandler{
+		charging: &fakeChargingByIDFetcher{session: session},
+		vehicles: fakeVehicleVIN{vin: "5YJ3E1EA7KF000001"},
+		teslaBills: fakeTeslaBills{entry: &teslamodel.TeslaChargingHistoryEntry{
+			UsageWh:          &usage,
+			TotalDue:         &due,
+			CurrencyCode:     strPtr("USD"),
+			RateBase:         floatPtr(0.49),
+			SiteLocationName: "Hayward, CA",
+			FeeType:          strPtr("CHARGING"),
+		}},
+	}
+
+	rec := httptest.NewRecorder()
+	h.Get(rec, newChargingRequest(t, "254", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var got map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if got["billed_energy_wh"] != 44490.6 {
+		t.Fatalf("billed_energy_wh = %v, want 44490.6", got["billed_energy_wh"])
+	}
+	if got["billed_cost_decimal"] != 21.80 {
+		t.Fatalf("billed_cost_decimal = %v, want 21.80", got["billed_cost_decimal"])
+	}
+	if got["billed_source"] != "tesla_charging_history" {
+		t.Fatalf("billed_source = %v", got["billed_source"])
+	}
+	if got["billed_site"] != "Hayward, CA" {
+		t.Fatalf("billed_site = %v", got["billed_site"])
+	}
+	if got["billed_fee_type"] != "CHARGING" {
+		t.Fatalf("billed_fee_type = %v", got["billed_fee_type"])
+	}
+	if got["total_energy_added_wh"] != 42620.0 {
+		t.Fatalf("vehicle energy should stay 42620, got %v", got["total_energy_added_wh"])
+	}
+}
+
+type fakeVehicleVIN struct{ vin string }
+
+func (f fakeVehicleVIN) GetByID(_ context.Context, _ int64) (*vehiclemodel.Vehicle, error) {
+	return &vehiclemodel.Vehicle{VIN: f.vin}, nil
+}
+
+type fakeTeslaBills struct {
+	entry *teslamodel.TeslaChargingHistoryEntry
+}
+
+func (f fakeTeslaBills) FindBestMatch(_ context.Context, _ string, _ time.Time) (*teslamodel.TeslaChargingHistoryEntry, error) {
+	return f.entry, nil
+}
+
+func strPtr(v string) *string     { return &v }
+func floatPtr(v float64) *float64 { return &v }
 
 // TestChargingHandler_Telemetry_ChartMode locks in the chart-mode contract:
 // TelemetryReadings MUST call Timeline with an empty CollapseBy slice so
@@ -216,11 +389,130 @@ func TestChargingHandler_Telemetry_ChartMode(t *testing.T) {
 		t.Fatalf("Timeline call count = %d, want 1", fake.gotTimelineCalls)
 	}
 	// The mappings passed in must be the canonical charge telemetry set so
-	// the frontend wire shape (battery_level, voltage, power_kw, ...) is
+	// the frontend wire shape (battery_level, voltage, power_w, ...) is
 	// preserved.
 	if len(fake.gotTimelineFields) != len(chargeTelemetryFieldMappings) {
 		t.Fatalf("Timeline fields count = %d, want %d", len(fake.gotTimelineFields), len(chargeTelemetryFieldMappings))
 	}
+}
+
+func TestChargingHandler_Telemetry_PreservesPowerWattsAndConvertsEnergy(t *testing.T) {
+	t0 := time.Date(2026, 8, 9, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(15 * time.Minute)
+	fake := &fakeStateReader{
+		timelineFn: func(_ context.Context, _ int64, _ []signal.FieldMapping, _, _ time.Time, _ signal.TimelineOptions) ([]signal.TimelineRow, error) {
+			return []signal.TimelineRow{{
+				Timestamp: t0,
+				Fields: map[string]signal.SignalValue{
+					"ac_power_w":    7200.0,
+					"dc_power_w":    0.0,
+					"energy_added":  15089.164733886719,
+					"battery_level": 65.0,
+				},
+			}}, nil
+		},
+	}
+	charging := &fakeChargingByIDFetcher{session: completedChargingSession(7, 42, t0, t1)}
+	h := &ChargingHandler{state: fake, live: newTestLiveStateReader(fake), charging: charging}
+
+	rec := httptest.NewRecorder()
+	h.TelemetryReadings(rec, newChargingRequest(t, "7", "/charging/7/telemetry"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var rows []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("row count = %d, want 1", len(rows))
+	}
+	if got := rows[0]["power_w"]; got != 7200.0 {
+		t.Fatalf("power_w = %v, want 7200", got)
+	}
+	if got := rows[0]["energy_added"]; got != 15.089164733886718 {
+		t.Fatalf("energy_added = %v, want 15.089164733886718", got)
+	}
+}
+
+// TestChargingHandler_Telemetry_RowShapeUsesCanonicalPower locks the
+// exact JSON keys of one telemetry row: the 10 chart fields plus
+// created_at (renamed from ts), with the dc_power_w / dc_energy_wh merge
+// inputs omitted. Missing signals surface as explicit nulls (never missing
+// keys) so the frontend's stable-shape decoding keeps working, and a
+// positive DC reading wins over AC for both power and energy.
+func TestChargingHandler_Telemetry_RowShapeUsesCanonicalPower(t *testing.T) {
+	t0 := time.Date(2026, 8, 9, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(15 * time.Minute)
+	fake := &fakeStateReader{
+		timelineFn: func(_ context.Context, _ int64, _ []signal.FieldMapping, _, _ time.Time, _ signal.TimelineOptions) ([]signal.TimelineRow, error) {
+			return []signal.TimelineRow{{
+				Timestamp: t0,
+				Fields: map[string]signal.SignalValue{
+					"battery_level": 65.0,
+					"voltage":       402.5,
+					"ac_power_w":    7200.0,
+					"dc_power_w":    51000.0,
+					"energy_added":  nil,
+					"dc_energy_wh":  0.0,
+					// current_amps, range, heater and temps absent: must read as null.
+				},
+			}}, nil
+		},
+	}
+	charging := &fakeChargingByIDFetcher{session: completedChargingSession(7, 42, t0, t1)}
+	h := &ChargingHandler{state: fake, live: newTestLiveStateReader(fake), charging: charging}
+
+	rec := httptest.NewRecorder()
+	h.TelemetryReadings(rec, newChargingRequest(t, "7", "/charging/7/telemetry"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var rows []map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("row count = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	wantKeys := []string{
+		"battery_heater_on", "battery_level", "battery_temp", "created_at",
+		"current_amps", "energy_added", "inside_temp", "outside_temp",
+		"power_w", "range_added_meters_per_hour", "voltage",
+	}
+	if len(row) != len(wantKeys) {
+		t.Fatalf("row keys = %v, want exactly %v", keysOf(row), wantKeys)
+	}
+	for _, k := range wantKeys {
+		if _, ok := row[k]; !ok {
+			t.Fatalf("row missing key %q (keys=%v)", k, keysOf(row))
+		}
+	}
+	if got := row["power_w"]; got != 51000.0 {
+		t.Fatalf("power_w = %v, want 51000 (positive DC wins over AC)", got)
+	}
+	if got := row["energy_added"]; got != nil {
+		t.Fatalf("energy_added = %v, want nil (zero DC + nil AC pass through)", got)
+	}
+	if got := row["created_at"]; got != "2026-08-09T10:00:00Z" {
+		t.Fatalf("created_at = %v, want RFC3339 ts rename", got)
+	}
+	for _, k := range []string{"current_amps", "battery_heater_on", "inside_temp"} {
+		if row[k] != nil {
+			t.Fatalf("%s = %v, want explicit null", k, row[k])
+		}
+	}
+}
+
+func keysOf(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 // TestChargingHandler_Telemetry_PropagatesError verifies that a Timeline

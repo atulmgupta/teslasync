@@ -14,16 +14,19 @@
  * placeholder rows once they've confirmed the data gap.
  */
 
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Activity } from 'lucide-react';
 
-import { GlassPanel, DataTable, Toggle, type Column } from '@/components/ui';
-import { Skeleton } from '@/components/feedback';
+import { Caption, GlassPanel, DataTable, Text, Toggle, SectionTitle, type Column } from '@/components/ui';
+import { EmptyState, Skeleton } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { SourceContent } from '@/components/layout';
 import { CHART_COLORS } from '@/lib/colors';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+
 import { cn } from '@/lib/cn';
 import type { SignalStat } from '../hooks/useLiveSignalStream';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 export interface SignalStatsPanelProps {
   stats: SignalStat[];
@@ -34,6 +37,9 @@ export interface SignalStatsPanelProps {
    */
   selectedSignals?: string[];
   loading?: boolean;
+  /** Initial failure only; do not pass background-refresh errors here. */
+  error?: Error | null;
+  onRetry?: () => void;
   /** Override panel title. */
   title?: string;
   className?: string;
@@ -41,11 +47,17 @@ export interface SignalStatsPanelProps {
   signalIndex?: Record<string, number>;
 }
 
-function emptyStatRow(signal: string): SignalStat {
+/**
+ * Placeholder row for a selected signal that produced no numeric samples in
+ * the queried range. `count === 0` is what {@link isEmptyStat} keys off, and
+ * the `NaN` aggregates render as `—` via the numeric cell renderer.
+ */
+export function emptyStatRow(signal: string): SignalStat {
   return { signal, min: NaN, max: NaN, avg: NaN, count: 0 };
 }
 
-function isEmptyStat(s: SignalStat): boolean {
+/** A stat row is "empty" when it carries no samples (`count === 0`). */
+export function isEmptyStat(s: SignalStat): boolean {
   return s.count === 0;
 }
 
@@ -53,21 +65,39 @@ export function SignalStatsPanel({
   stats,
   selectedSignals,
   loading = false,
+  error,
+  onRetry,
   title,
   className,
   signalIndex,
 }: SignalStatsPanelProps) {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
   const [hideEmpty, setHideEmpty] = useState(false);
+
+  // `stats` is typed as required, but callers thread `data?.stats` through
+  // before their query resolves — guard so `.map`/`.reduce`/the colour lookup
+  // never hit `undefined` and crash the whole rail.
+  const safeStats = useMemo<SignalStat[]>(() => stats ?? [], [stats]);
 
   // Compute the display rows: when `selectedSignals` is provided, emit
   // one row per selected signal (filling gaps with placeholder rows);
   // otherwise pass `stats` through unchanged.
   const displayStats = useMemo<SignalStat[]>(() => {
-    if (!selectedSignals?.length) return stats;
-    const byName = new Map(stats.map((s) => [s.signal, s]));
+    if (!selectedSignals?.length) return safeStats;
+    const byName = new Map(safeStats.map((s) => [s.signal, s]));
     return selectedSignals.map((sig) => byName.get(sig) ?? emptyStatRow(sig));
-  }, [stats, selectedSignals]);
+  }, [safeStats, selectedSignals]);
+
+  // Signal → position map for the default colour index, built once per row set
+  // so the per-cell colour lookup stays O(1) instead of an O(n) indexOf scan.
+  const positionIndex = useMemo(() => {
+    const m = new Map<string, number>();
+    displayStats.forEach((s, i) => {
+      if (!m.has(s.signal)) m.set(s.signal, i);
+    });
+    return m;
+  }, [displayStats]);
 
   const emptyCount = useMemo(
     () => displayStats.reduce((n, s) => (isEmptyStat(s) ? n + 1 : n), 0),
@@ -78,63 +108,71 @@ export function SignalStatsPanel({
     [displayStats, hideEmpty],
   );
 
-  const renderNumeric = (n: number) =>
-    Number.isNaN(n) || !Number.isFinite(n) ? (
-      <span className="text-[var(--text-muted)]" aria-label="No data">
-        —
-      </span>
-    ) : (
-      <span className="font-mono text-[var(--text-secondary)]">{fmtNumber(n)}</span>
-    );
+  // One renderer for the min/max/avg columns: any non-finite value (incl. the
+  // `NaN` placeholders) renders as `—`, labelled "No data" for screen readers
+  // so the em-dash isn't announced as literal punctuation. Finite values go
+  // through the shared locale formatter.
+  const renderNumeric = useCallback(
+    (n: number, emphasis: 'primary' | 'secondary') =>
+      Number.isFinite(n) ? (
+        <Text mono size="xs" color={emphasis}>{fmtNumber(n)}</Text>
+      ) : (
+        <Caption
+          aria-label={t('signalStats.noData', 'No data')}
+        >
+          —
+        </Caption>
+      ),
+    [t, fmtNumber],
+  );
 
   const columns: Column<SignalStat>[] = useMemo(() => [
     {
       key: 'signal',
-      header: t('Signal'),
+      header: t('signalStats.signal', 'Signal'),
+      filterValue: (s) => s.signal,
+      filterValueLabel: (_value, s) => s.signal,
       render: (s) => {
-        const idx = signalIndex?.[s.signal] ?? displayStats.indexOf(s);
+        const idx = signalIndex?.[s.signal] ?? positionIndex.get(s.signal) ?? 0;
         const color = CHART_COLORS[Math.max(0, idx) % CHART_COLORS.length];
         return (
-          <div className="flex flex-col gap-0.5">
-            <span className="font-mono font-semibold" style={{ color }}>
-              {s.signal}
-            </span>
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex min-w-0 items-start gap-2">
+              <span aria-hidden="true" className="mt-1 h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: color }} />
+              <Text mono size="xs" weight="medium" color="secondary" className="break-words [overflow-wrap:anywhere]">
+                {s.signal}
+              </Text>
+            </div>
             {isEmptyStat(s) && (
-              <span className="text-[10px] text-[var(--text-muted)]">
+              <Caption>
                 {t('signalStats.noDataInRange', 'No data in range')}
-              </span>
+              </Caption>
             )}
           </div>
         );
       },
     },
-    { key: 'min', header: t('Min'), render: (s) => renderNumeric(s.min) },
-    { key: 'max', header: t('Max'), render: (s) => renderNumeric(s.max) },
-    {
-      key: 'avg',
-      header: t('Avg'),
-      render: (s) =>
-        Number.isNaN(s.avg) || !Number.isFinite(s.avg) ? (
-          <span className="text-[var(--text-muted)]">—</span>
-        ) : (
-          <span className="font-mono text-[var(--text-primary)]">{fmtNumber(s.avg)}</span>
-        ),
-    },
+    { key: 'min', header: t('signalStats.min', 'Min'), align: 'right', groupStart: true, filterValue: (s) => Number.isFinite(s.min) ? s.min : null, filterValueLabel: (_value, s) => Number.isFinite(s.min) ? fmtNumber(s.min) : '—', render: (s) => renderNumeric(s.min, 'secondary') },
+    { key: 'max', header: t('signalStats.max', 'Max'), align: 'right', filterValue: (s) => Number.isFinite(s.max) ? s.max : null, filterValueLabel: (_value, s) => Number.isFinite(s.max) ? fmtNumber(s.max) : '—', render: (s) => renderNumeric(s.max, 'secondary') },
+    { key: 'avg', header: t('signalStats.avg', 'Avg'), align: 'right', filterValue: (s) => Number.isFinite(s.avg) ? s.avg : null, filterValueLabel: (_value, s) => Number.isFinite(s.avg) ? fmtNumber(s.avg) : '—', render: (s) => renderNumeric(s.avg, 'primary') },
     {
       key: 'count',
-      header: t('Count'),
+      header: t('signalStats.count', 'Count'),
+      align: 'right',
+      filterValue: (s) => s.count,
+      filterValueLabel: (_value, s) => fmtInt(s.count),
       render: (s) => (
-        <span className="font-mono text-[var(--text-muted)]">{fmtInt(s.count)}</span>
+        <Text mono size="xs" color="muted">{fmtInt(s.count)}</Text>
       ),
     },
-  ], [displayStats, signalIndex, t]);
+  ], [positionIndex, renderNumeric, signalIndex, t, fmtNumber, fmtInt]);
 
   return (
-    <FadeIn>
-      <GlassPanel className={cn('p-4 sm:p-5', className)}>
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <span className="section-title">{title ?? t('Stats Summary')}</span>
-          {emptyCount > 0 && (
+    <FadeIn className="min-w-0 max-w-full">
+      <GlassPanel className={cn('min-w-0 max-w-full p-4 sm:p-5', className)}>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <SectionTitle>{title ?? t('signalStats.title', 'Stats summary')}</SectionTitle>
+          {emptyCount > 0 && !error && (
             <Toggle
               checked={hideEmpty}
               onChange={setHideEmpty}
@@ -145,6 +183,14 @@ export function SignalStatsPanel({
             />
           )}
         </div>
+        <SourceContent
+          state={error ? 'error' : 'ready'}
+          label={title ?? t('signalStats.title', 'Stats summary')}
+          error={error}
+          errorMessage={t('error.loadFailed', 'Failed to load data')}
+          emptyMessage={t('signalStats.emptyMessage', 'No aggregate statistics are available.')}
+          errorRecovery={{ onRetry }}
+        >
         {loading ? (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-20" />)}
@@ -152,15 +198,28 @@ export function SignalStatsPanel({
         ) : visibleStats.length > 0 ? (
           <DataTable
             tableId="telemetry:signal-stats"
+            enableValueFilters
+            filterData={displayStats}
             columns={columns}
+            mobileColumns={['signal', 'avg', 'count']}
             data={visibleStats}
             keyExtractor={(s) => s.signal}
             compact
             pagination={{ defaultPageSize: 50 }}
           />
         ) : (
-          <span className="text-xs text-[var(--text-muted)]">{t('No stats available')}</span>
+          // no-action: recovery uses the signal and time-range controls in the parent workspace.
+          <EmptyState
+            icon={<Activity className="h-6 w-6" aria-hidden="true" />}
+            message={t('signalStats.emptyMessage', 'No aggregate statistics are available.')}
+            description={t(
+              'signalStats.emptyDescription',
+              'Select a signal with numeric samples or expand the queried time range.',
+            )}
+            className="py-8"
+          />
         )}
+        </SourceContent>
       </GlassPanel>
     </FadeIn>
   );

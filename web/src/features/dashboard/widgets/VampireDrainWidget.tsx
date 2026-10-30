@@ -1,175 +1,258 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BatteryWarning } from 'lucide-react';
-import { StatCard } from '@/components/data-display';
 import { EmptyState } from '@/components/feedback';
-import { Sparkline } from '@/components/charts';
+import { Badge } from '@/components/ui';
+import {
+  Bar,
+  BarChart,
+  EmbeddedChart,
+  ResponsiveContainer,
+  XAxis,
+  type ChartDataRow,
+} from '@/components/charts';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { useVampireDrainStats, useVampireDrainEvents } from '@/api/hooks/useEnergy';
-import { fmtNumber } from '@/lib/numberFormat';
+import {
+  useVampireDrainStats,
+  useVampireDrainEvents,
+  useVampireDrainWatch,
+} from '@/api/hooks/useEnergy';
+import { knownNumber } from '@/api/dataState';
+import { safeArray } from '@/lib/safeArray';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { STATUS_COLORS } from '@/lib/colors';
+import { dashboardTokens } from '../lib/dashboardTokens';
+import { fmtNumber as formatNumber } from '@/lib/numberFormat';
 import { WidgetShell } from './WidgetShell';
-import { WidgetEventFeed, type EventFeedItem } from './shared';
+import { WidgetBigNumber } from './shared';
 import type { WidgetProps } from './types';
 
-function drainColor(pctPerDay: number): string {
-  if (pctPerDay < 1) return '#10b981';   // green
-  if (pctPerDay < 3) return '#f59e0b';   // amber
-  return '#ef4444';                       // red
+export type DrainStatus = 'normal' | 'elevated' | 'high';
+
+export function getDrainStatus(rate: number | null | undefined): DrainStatus | null {
+  if (rate == null || !Number.isFinite(rate)) return null;
+  if (rate < 1) return 'normal';
+  if (rate < 3) return 'elevated';
+  return 'high';
 }
 
-function formatDuration(hours: number, t: (k: string, d: string) => string): string {
-  if (hours < 1) return `${fmtNumber(hours * 60, 0)}${t('widget.vampireDrain.min', 'm')}`;
-  return `${fmtNumber(hours, 1)}${t('widget.vampireDrain.hr', 'h')}`;
+export interface DrainBarPoint extends ChartDataRow {
+  index: string;
+  rate: number;
+}
+
+export function buildDrainBarData(
+  events: {
+    drain_pct_per_day?: number | null;
+  }[],
+): DrainBarPoint[] {
+  return safeArray(events)
+    .slice(-14)
+    .reduce<DrainBarPoint[]>((points, event) => {
+      const rate = knownNumber(event.drain_pct_per_day);
+      if (rate != null) {
+        points.push({ index: String(points.length + 1), rate });
+      }
+      return points;
+    }, []);
+}
+
+export function drainColor(rate: number): string {
+  const status = getDrainStatus(rate);
+  if (status === 'normal') return STATUS_COLORS.good;
+  if (status === 'elevated') return STATUS_COLORS.warning;
+  if (status === 'high') return STATUS_COLORS.critical;
+  return 'var(--text-muted)';
+}
+
+export function formatDuration(
+  hours: number,
+  t: (key: string, fallback: string) => string,
+  format = formatNumber,
+): string {
+  if (!Number.isFinite(hours) || hours < 0) return '—';
+  if (hours < 1) return `${format(hours * 60, 0)}${t('widget.vampireDrain.min', 'm')}`;
+  return `${format(hours, 1)}${t('widget.vampireDrain.hr', 'h')}`;
 }
 
 export default function VampireDrainWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const id = vehicleId ?? vehicles?.[0]?.id ?? null;
-  const idStr = id != null ? String(id) : null;
+  const { fmtNumber } = useNumberFormatting();
+  const { formatDate } = useDateFormat();
+  const vehiclesQuery = useVehicles();
+  const candidate = vehicleId ?? safeArray(vehiclesQuery.data)[0]?.id;
+  const id = Number.isSafeInteger(candidate) && Number(candidate) > 0 ? candidate : null;
+  const idStr = id == null ? null : String(id);
 
-  const {
-    data: stats,
-    isLoading: statsLoading,
-    isFetching: statsFetching,
-    isStale: statsStale,
-    isError: statsError,
-    dataUpdatedAt: statsUpdatedAt,
-    refetch: refetchStats,
-  } = useVampireDrainStats(idStr);
+  const statsQuery = useVampireDrainStats(idStr);
+  const eventsQuery = useVampireDrainEvents(idStr, 30);
+  const watchQuery = useVampireDrainWatch(idStr);
 
-  const {
-    data: rawEvents,
-    isLoading: eventsLoading,
-    isFetching: eventsFetching,
-    isStale: eventsStale,
-    isError: eventsError,
-    dataUpdatedAt: eventsUpdatedAt,
-    refetch: refetchEvents,
-  } = useVampireDrainEvents(idStr, 30);
-
-  const events = rawEvents ?? [];
-  const isLoading = statsLoading || eventsLoading;
+  const stats = statsQuery.data;
+  const events = useMemo(() => safeArray(eventsQuery.data), [eventsQuery.data]);
+  const watch = watchQuery.data;
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 3;
 
-  const avgDrainPctPerDay = (stats?.avg_drain_rate ?? 0) * 24;
+  const average = knownNumber(stats?.avg_drain_pct_per_day);
+  const measuredAverage =
+    average != null && knownNumber(stats?.event_count) != null && (stats?.event_count ?? 0) > 0
+      ? average
+      : null;
+  const bars = useMemo(() => buildDrainBarData(events), [events]);
 
-  // Map drain events → EventFeedItem[] for shared feed
-  const eventItems: EventFeedItem[] = useMemo(
-    () =>
-      events.map((ev) => {
-        const drainDay = (ev.drain_rate_pct_per_hour ?? 0) * 24;
-        return {
-          id: ev.id,
-          icon: <BatteryWarning className="h-3.5 w-3.5" style={{ color: drainColor(drainDay) }} />,
-          title: `${fmtNumber(ev.battery_lost ?? 0, 1)}% · ${formatDuration(ev.duration_hours ?? 0, t)}${ev.sentry_mode ? ` · ${t('widget.vampireDrain.sentry', 'Sentry')}` : ''}`,
-          subtitle: `${fmtNumber(drainDay, 1)}%/${t('widget.vampireDrain.perDay', '/day').replace('/', '')}`,
-          timestamp: ev.start_date,
-          color: drainColor(drainDay),
-          severity: drainDay >= 3 ? 'critical' as const : drainDay >= 1 ? 'warning' as const : 'info' as const,
-        };
-      }),
-    [events, t],
-  );
-
-  // Sparkline: daily drain rate from events (most recent 30)
-  const sparklineData = useMemo(() => {
-    if (events.length === 0) return [];
-    return events
-      .slice()
-      .reverse()
-      .map((e) => (e.drain_rate_pct_per_hour ?? 0) * 24);
+  const highest = useMemo(() => {
+    return events.reduce<{ rate: number; startedAt: string } | null>((best, event) => {
+      const rate = knownNumber(event.drain_pct_per_day);
+      if (rate == null) return best;
+      if (best == null || rate > best.rate) {
+        return { rate, startedAt: event.started_at };
+      }
+      return best;
+    }, null);
   }, [events]);
 
-  const updatedAt = Math.max(statsUpdatedAt ?? 0, eventsUpdatedAt ?? 0);
+  const discoveryState = useDataState(vehiclesQuery);
+  const statsState = useDataState(
+    { ...statsQuery, data: stats ?? null },
+    { provenance: 'historical', unavailable: stats == null },
+  );
+  const eventsState = useDataState(
+    { ...eventsQuery, data: events.length > 0 ? events : [] },
+    { provenance: 'historical', unavailable: events.length === 0 },
+  );
+  const watchState = useDataState(watchQuery, { provenance: 'inferred', unavailable: !watch });
+  const sourceStates =
+    !id && vehicleId == null && discoveryState.status !== 'ok'
+      ? [discoveryState]
+      : [statsState, eventsState, watchState];
 
-  const handleRefresh = () => {
-    refetchStats();
-    refetchEvents();
+  const hasData =
+    stats != null || measuredAverage != null || events.length > 0 || watch != null;
+  const refresh = () => {
+    if (vehicleId == null) void vehiclesQuery.refetch?.();
+    if (id != null) {
+      void statsQuery.refetch();
+      void eventsQuery.refetch();
+      void watchQuery.refetch();
+    }
   };
 
-  const hasData = stats != null || events.length > 0;
+  const status = getDrainStatus(measuredAverage);
+  const statusText =
+    status === null
+      ? t('widget.vampireDrain.averageUnavailable', 'Average unavailable')
+      : status === 'normal'
+        ? t('widget.vampireDrain.normal', 'Normal')
+        : status === 'elevated'
+          ? t('widget.vampireDrain.elevated', 'Elevated')
+          : t('widget.vampireDrain.high', 'High');
+  const statusVariant =
+    status === 'normal' ? 'success' : status === 'elevated' ? 'warning' : status === 'high' ? 'danger' : 'neutral';
 
   return (
     <WidgetShell
-      title={isCompact ? undefined : t('widget.vampireDrain.title', 'Vampire Drain')}
-      icon={isCompact ? undefined : <BatteryWarning className="h-3.5 w-3.5 text-neon-amber" />}
+      title={t('widget.vampireDrain.title', 'Vampire drain')}
+      icon={isCompact ? undefined : <BatteryWarning className="h-3.5 w-3.5" />}
       help={isCompact ? undefined : {
         i18nKey: 'help.vampireDrain.body',
         defaultValue:
-          'Idle energy lost while the car is parked and not charging. We compute it as the % of battery used per hour while the vehicle reports gear=Park and is not in motion.',
+          'Battery percentage lost per day while the vehicle is parked and not charging, derived from observed parked windows.',
       }}
-      loading={isLoading}
-      updatedAt={updatedAt}
-      isFetching={statsFetching || eventsFetching}
-      isStale={statsStale || eventsStale}
-      isError={statsError || eventsError}
-      onRefresh={handleRefresh}
+      dataState={sourceStates.length === 1
+        ? sourceStates[0]
+        : {
+            ...statsState,
+            status: hasData && eventsState.status === 'unavailable'
+              ? 'partial'
+              : statsState.status,
+          }}
+      updatedAt={Math.max(
+        statsQuery.dataUpdatedAt ?? 0,
+        eventsQuery.dataUpdatedAt ?? 0,
+        watchQuery.dataUpdatedAt ?? 0,
+      )}
+      isFetching={statsQuery.isFetching || eventsQuery.isFetching || watchQuery.isFetching}
+      isStale={statsQuery.isStale || eventsQuery.isStale || watchQuery.isStale}
+      isError={statsQuery.isError || eventsQuery.isError || watchQuery.isError}
+      onRefresh={refresh}
     >
       {hasData ? (
-        isCompact ? (
-          /* ── Compact (1×2): single stat ── */
-          <div className="h-full flex flex-col items-center justify-center min-h-[44px]">
-            <p
-              className="text-2xl font-bold"
-              style={{ color: drainColor(avgDrainPctPerDay) }}
+        <div className="flex h-full min-h-0 flex-col gap-3">
+          <div className="flex min-w-0 items-start justify-between gap-3">
+            <WidgetBigNumber
+              align="start"
+              value={measuredAverage == null ? null : fmtNumber(measuredAverage, 1)}
+              unit={measuredAverage == null ? undefined : '%/day'}
+              subtitle={t('widget.vampireDrain.averageWhileParked', 'Average while parked')}
+              nullDisplay="—"
+            />
+            <Badge
+              dot
+              variant={statusVariant}
+              size="sm"
+              aria-label={statusText}
             >
-              {fmtNumber(avgDrainPctPerDay, 1)}%
-            </p>
-            <p className="text-[10px] text-[var(--text-muted)]">
-              {t('widget.vampireDrain.perDay', '/day')}
-            </p>
+              {statusText}
+            </Badge>
           </div>
-        ) : (
-          /* ── Standard / Wide ── */
-          <div className="h-full flex flex-col gap-3 min-h-0">
-            {/* Stat card row */}
-            <StatCard
-              label={t('widget.vampireDrain.avgDrain', 'Avg Drain')}
-              value={`${fmtNumber(avgDrainPctPerDay, 1)}%/day`}
-              icon={<BatteryWarning className="h-4 w-4" style={{ color: drainColor(avgDrainPctPerDay) }} />}
-              sublabel={
-                stats
-                  ? t('widget.vampireDrain.eventCount', '{{count}} events · {{hours}}h total', {
-                      count: stats.event_count ?? 0,
-                      hours: fmtNumber(stats.total_hours ?? 0, 0),
-                    })
-                  : undefined
-              }
-            />
 
-            {/* Wide: sparkline */}
-            {isWide && sparklineData.length > 1 && (
-              <div className="flex-shrink-0">
-                <p className="text-[10px] text-[var(--text-muted)] mb-1">
-                  {t('widget.vampireDrain.trend', 'Daily drain rate (last 30)')}
-                </p>
-                <Sparkline
-                  data={sparklineData}
-                  color={drainColor(avgDrainPctPerDay)}
-                  width={260}
-                  height={36}
-                />
-              </div>
-            )}
+          {!isCompact && bars.length > 0 && (
+            <div className="min-h-16 flex-1">
+              <EmbeddedChart
+                title={t('widget.vampireDrain.chartTitle', 'Recent parked drain')}
+                ariaLabel={t('widget.vampireDrain.chartAria', 'Battery drain rate by recent parked window')}
+                data={bars}
+                dataColumns={[
+                  { key: 'index', label: t('widget.vampireDrain.window', 'Window') },
+                  { key: 'rate', label: t('widget.vampireDrain.rate', 'Drain (%/day)'), format: (value) => formatNumber(knownNumber(value), 1) },
+                ]}
+                className="h-full w-full"
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={bars}
+                    margin={{ top: 2, right: 2, bottom: 0, left: 2 }}
+                  >
+                    <XAxis dataKey="index" hide />
+                    <Bar
+                      dataKey="rate"
+                      fill={dashboardBarColor(bars)}
+                      radius={[3, 3, 0, 0]}
+                      maxBarSize={18}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+            </div>
+          )}
 
-            {/* Recent events feed */}
-            <WidgetEventFeed
-              items={eventItems}
-              maxItems={5}
-              emptyMessage={t('widget.vampireDrain.noEvents', 'No recent drain events')}
-              emptyIcon={<BatteryWarning className="h-4 w-4" />}
-            />
-          </div>
-        )
+          {!isCompact && highest && (
+            <p className="text-xs leading-snug text-[var(--text-secondary)]">
+              {t('widget.vampireDrain.highest', 'Highest: {{rate}}%/day on {{date}}', {
+                rate: fmtNumber(highest.rate, 1),
+                date: formatDate(highest.startedAt),
+              })}
+            </p>
+          )}
+        </div>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<BatteryWarning className="h-5 w-5" />}
           message={t('widget.vampireDrain.noData', 'No vampire drain data')}
+          description={t(
+            'widget.vampireDrain.emptyDescription',
+            'Observed parked windows will appear when drain history is available.',
+          )}
           className="py-4"
         />
       )}
     </WidgetShell>
   );
+}
+
+function dashboardBarColor(_points: readonly DrainBarPoint[]): string {
+  return dashboardTokens.chart.series[2];
 }

@@ -4,16 +4,21 @@ import { useTranslation } from 'react-i18next'
 import {
   Rocket,
   CheckCircle2,
-  Circle,
+  Check,
   ArrowRight,
   Sparkles,
   X,
-  RotateCcw,
 } from 'lucide-react'
 
 import { EmptyState } from '@/components/feedback'
-import { Button } from '@/components/ui'
+import { Badge, Button, IconButton } from '@/components/ui'
 import { cn } from '@/lib/cn'
+import { useVehicles } from '@/api/hooks/useVehicles'
+import { useAlertRules, useNotificationChannels } from '@/api/hooks/useNotifications'
+import { useDataState } from '@/hooks/useDataState'
+import { combineDataStates, deriveDataState } from '@/api/dataState'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting'
+import { dashboardTokens } from '../lib/dashboardTokens'
 
 import {
   COMMAND_PALETTE_CTA,
@@ -43,8 +48,37 @@ import type { WidgetProps } from './types'
 export default function OnboardingChecklistWidget(_props: WidgetProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const { fmtInt } = useNumberFormatting()
 
   const state = useChecklistTasks()
+  // Observe the same cached queries: the checklist's boolean projection does
+  // not expose transport state and must not turn a failed read into "not set up".
+  const vehicles = useVehicles()
+  const rules = useAlertRules()
+  const channels = useNotificationChannels()
+  const vehiclesState = useDataState(vehicles)
+  const rulesState = useDataState(rules)
+  const channelsState = useDataState(channels)
+  const localState = deriveDataState({ data: state }, { provenance: 'inferred' })
+  const retry = () => { void vehicles.refetch(); void rules.refetch(); void channels.refetch() }
+  const successfulQueryTimestamps = [vehicles.dataUpdatedAt, rules.dataUpdatedAt, channels.dataUpdatedAt]
+    .filter((timestamp): timestamp is number => typeof timestamp === 'number' && timestamp > 0)
+  // The checklist depends on all three sources, so its freshness follows the oldest
+  // successful read rather than the newest one.
+  const updatedAt = successfulQueryTimestamps.length > 0
+    ? Math.min(...successfulQueryTimestamps)
+    : 0
+  const dataState = {
+    ...combineDataStates([localState, vehiclesState, rulesState, channelsState]),
+    data: state,
+    hasData: true,
+    retry,
+  }
+  const taskSources = {
+    'connect-vehicle': vehiclesState,
+    'first-alert': rulesState,
+    'notification-channel': channelsState,
+  }
   const {
     visibleTasks,
     completeCount,
@@ -56,8 +90,15 @@ export default function OnboardingChecklistWidget(_props: WidgetProps) {
     restart,
   } = state
 
+  // Null-safe views over the hook payload before we iterate / divide. The
+  // hook is strongly typed, but guarding here keeps the widget robust if a
+  // future refactor lets a field arrive undefined (house null-safety rule).
+  const tasks = Array.isArray(visibleTasks) ? visibleTasks : []
+  const completed = completeCount ?? 0
+  const total = totalCount ?? 0
+
   const hidden = shouldHideChecklist({ dismissed, allComplete, completedAt })
-  const progressPct = totalCount === 0 ? 0 : Math.round((completeCount / totalCount) * 100)
+  const progressPct = total === 0 ? 0 : Math.round((completed / total) * 100)
 
   const handleCta = useCallback(
     (ctaTo: string) => {
@@ -73,12 +114,21 @@ export default function OnboardingChecklistWidget(_props: WidgetProps) {
   )
 
   const title = t('checklist.title', 'Get started')
-  const icon = <Rocket className="h-3.5 w-3.5 text-cyan-300" />
+  const icon = <Rocket className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
 
   // ── Hidden / dismissed state — small footprint with restart affordance ──
   if (hidden) {
     return (
-      <WidgetShell title={title} icon={icon}>
+      <WidgetShell
+        title={title}
+        icon={icon}
+        dataState={dataState}
+        updatedAt={updatedAt}
+        isFetching={vehicles.isFetching || rules.isFetching || channels.isFetching}
+        isStale={vehicles.isStale || rules.isStale || channels.isStale}
+        isError={vehicles.isError || rules.isError || channels.isError}
+        onRefresh={retry}
+      >
         <EmptyState
           icon={<Sparkles className="h-5 w-5" />}
           title={
@@ -102,106 +152,109 @@ export default function OnboardingChecklistWidget(_props: WidgetProps) {
 
   // ── Header actions: dismiss button (always visible while widget renders) ──
   const headerActions = (
-    <button
-      type="button"
-      onClick={dismiss}
-      className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-white/[0.06] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/40 transition-colors"
-      aria-label={t('checklist.dismiss', 'Dismiss')}
-      title={t('checklist.dismiss', 'Dismiss')}
-    >
-      <X className="h-3.5 w-3.5" />
-    </button>
+    <IconButton icon={<X className="h-4 w-4" aria-hidden="true" />}
+      label={t('checklist.dismiss', 'Dismiss')} aria-label={t('checklist.dismiss', 'Dismiss')} onClick={dismiss} />
   )
 
   return (
-    <WidgetShell title={title} icon={icon} actions={headerActions}>
-      <div className="flex flex-col h-full gap-4">
-        {/* Progress header */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-[var(--text-primary)]">
-              {t('checklist.progress', '{{done}}/{{total}} complete', {
-                done: completeCount,
-                total: totalCount,
-              })}
-            </span>
-            <span className="text-[var(--text-muted)] tabular-nums">{progressPct}%</span>
-          </div>
-          <div
-            className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={totalCount}
-            aria-valuenow={completeCount}
-            aria-label={t('checklist.progress', '{{done}}/{{total}} complete', {
-              done: completeCount,
-              total: totalCount,
+    <WidgetShell
+      title={title}
+      icon={icon}
+      actions={headerActions}
+      dataState={dataState}
+      updatedAt={updatedAt}
+      isFetching={vehicles.isFetching || rules.isFetching || channels.isFetching}
+      isStale={vehicles.isStale || rules.isStale || channels.isStale}
+      isError={vehicles.isError || rules.isError || channels.isError}
+      onRefresh={retry}
+    >
+      <div className="flex flex-col h-full">
+        {/* After hero: one headline ("X of Y done") + progress meter. The
+            standalone % is dropped — the meter carries it (spec rule 3). */}
+        <div className="flex flex-wrap items-end justify-between gap-2.5">
+          <span className={cn(dashboardTokens.density.text, 'font-semibold text-[var(--text-primary)]')}>
+            {t('checklist.progressDone', '{{done}} of {{total}} done', {
+              done: fmtInt(completed),
+              total: fmtInt(total),
             })}
-          >
-            <div
-              className={cn(
-                'h-full rounded-full transition-all duration-slow',
-                allComplete
-                  ? 'bg-gradient-to-r from-emerald-400 to-cyan-400'
-                  : 'bg-gradient-to-r from-cyan-400 to-indigo-400',
-              )}
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
+          </span>
+        </div>
+        <div
+          className={cn('mt-3 h-2 overflow-hidden bg-[var(--surface-2)]', dashboardTokens.radius.control)}
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={total}
+          aria-valuenow={completed}
+          aria-label={t('checklist.progressDone', '{{done}} of {{total}} done', {
+            done: completed,
+            total,
+          })}
+        >
+          <div
+            className={cn(
+              'h-full transition-all duration-slow motion-reduce:transition-none',
+              dashboardTokens.radius.control,
+              'bg-[var(--theme-primary)]',
+            )}
+            style={{ width: `${progressPct}%` }}
+          />
         </div>
 
-        {/* Task list */}
-        {totalCount === 0 ? (
+        {/* Task list — After `.check` rows: 18px round box + title only.
+            Descriptions and per-task icons are dropped per the preview;
+            the CTA and Unknown badge stay (navigation / trust semantics). */}
+        {total === 0 ? (
           <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
             icon={<CheckCircle2 className="h-5 w-5" />}
             message={t('checklist.empty', 'No setup steps available right now.')}
-            className="py-4"
+            className="py-4 mt-3"
           />
         ) : (
-          <ul className="flex flex-col gap-2" data-testid="onboarding-checklist">
-            {visibleTasks.map((task) => {
-              const Icon = task.icon
+          <ul className="mt-3 flex flex-col" data-testid="onboarding-checklist">
+            {tasks.map((task) => {
+              const source = taskSources[task.id as keyof typeof taskSources]
+              const unknown = source != null && !source.hasData
               return (
                 <li
                   key={task.id}
                   className={cn(
-                    'flex items-center gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] p-3 transition-colors',
-                    task.complete
-                      ? 'opacity-60'
-                      : 'hover:border-[var(--border-subtle)] hover:bg-white/[0.04]',
+                    'flex flex-wrap items-center py-[7px] transition-colors',
+                    dashboardTokens.density.row,
+                    dashboardTokens.density.rowGap,
                   )}
                   data-testid={`checklist-task-${task.id}`}
                   data-complete={task.complete ? 'true' : 'false'}
                 >
-                  <span className="flex-shrink-0" aria-hidden="true">
-                    {task.complete ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-300" />
-                    ) : (
-                      <Circle className="h-4 w-4 text-[var(--text-muted)]" />
+                  <span
+                    className={cn(
+                      'grid h-[18px] w-[18px] flex-none place-items-center rounded-full border-[1.5px]',
+                      task.complete
+                        ? 'border-[var(--semantic-success)] bg-[var(--semantic-success)] text-[var(--text-on-accent)]'
+                        : 'border-[var(--border-default)] text-transparent',
                     )}
+                    aria-hidden="true"
+                  >
+                    <Check className="h-3 w-3" strokeWidth={3} />
                   </span>
-                  <span className="flex-shrink-0 hidden sm:inline-flex h-7 w-7 items-center justify-center rounded-md bg-white/[0.04] text-[var(--text-secondary)]">
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 font-medium',
+                      dashboardTokens.density.text,
+                      task.complete
+                        ? 'text-[var(--text-muted)] line-through'
+                        : 'text-[var(--text-primary)]',
+                    )}
+                  >
+                    {t(task.titleKey, task.titleFallback)}
                   </span>
-                  <div className="flex-1 min-w-0">
-                    <p
-                      className={cn(
-                        'text-sm font-medium truncate',
-                        task.complete ? 'text-[var(--text-secondary)] line-through' : 'text-[var(--text-primary)]',
-                      )}
-                    >
-                      {t(task.titleKey, task.titleFallback)}
-                    </p>
-                    <p className="text-xs text-[var(--text-secondary)] truncate">
-                      {t(task.descriptionKey, task.descriptionFallback)}
-                    </p>
-                  </div>
+                  {unknown && <Badge variant="neutral">{t('common.unknown', 'Unknown')}</Badge>}
                   {!task.complete && (
                     <Button
                       variant="ghost"
                       size="sm"
+                      wrapLabel
                       onClick={() => handleCta(task.ctaTo)}
-                      className="flex-shrink-0 text-cyan-300 hover:text-cyan-200"
+                      className="min-h-11 flex-shrink-0 text-[var(--theme-primary)]"
                     >
                       {t(task.ctaKey, task.ctaFallback)}
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -211,27 +264,6 @@ export default function OnboardingChecklistWidget(_props: WidgetProps) {
               )
             })}
           </ul>
-        )}
-
-        {/* Completion footer — celebrates 100 % and offers restart */}
-        {allComplete && (
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-300/20 bg-emerald-300/[0.06] p-3">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="h-4 w-4 text-emerald-300 flex-shrink-0" />
-              <p className="text-sm font-medium text-emerald-200 truncate">
-                {t('checklist.completeMessage', "You're all set! 🎉")}
-              </p>
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={dismiss}
-              className="flex-shrink-0 text-[var(--text-secondary)] hover:text-white"
-              icon={<RotateCcw className="h-3.5 w-3.5" />}
-            >
-              {t('checklist.dismiss', 'Dismiss')}
-            </Button>
-          </div>
         )}
       </div>
     </WidgetShell>

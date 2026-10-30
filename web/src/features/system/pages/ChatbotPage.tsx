@@ -11,14 +11,14 @@ import { useTranslation } from 'react-i18next';
 import { Send, Square, History as HistoryIcon } from 'lucide-react';
 import { HelixMark } from '@/components/branding/HelixMark';
 
-import { PageContainer } from '@/components/layout/PageContainer';
-import { GlassPanel, Button, Textarea } from '@/components/ui';
+import { PageLayout } from '@/components/layout';
+import { GlassPanel, Button, Drawer, Textarea, Text, Icon, IconBox, IconButton } from '@/components/ui';
 import { FadeIn } from '@/components/motion';
 import { VisuallyHidden } from '@/components/a11y';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useMotionPreference } from '@/hooks/useMotionPreference';
 import { useIsMobile } from '@/hooks/useMediaQuery';
-import { cn } from '@/lib/cn';
+import { iconSize, neonColorMap } from '@/lib/tokens';
 import {
   useChatSessions,
   useChatHistory,
@@ -28,21 +28,22 @@ import {
 } from '@/api/hooks/useChat';
 import type { ChatMessage } from '@/api/types';
 import { useAiEnabled } from '@/hooks/useAiEnabled';
-import { useAiStream, type AiStreamEvent } from '@/hooks/useAiStream';
+import { useAiStream, mergeAiToolActivity, type AiStreamEvent } from '@/hooks/useAiStream';
 
 import {
   ChatMessageItem,
   type UIChatMessage,
 } from '../components/chatbot/ChatMessageItem';
 import { SessionList } from '../components/chatbot/SessionList';
-import { SuggestedPrompts } from '../components/chatbot/SuggestedPrompts';
+import { extractKnowledgeEvidence, mergeKnowledgeEvidence } from '../components/chatbot/knowledgeEvidence';
+import { ChatWelcome } from '../components/chatbot/ChatWelcome';
 // Chatbot LLM surface
 // rendered conditionally via withAiFeature('chatbot-llm', …); absent
 // in off mode (ADR-015 §I5 + §I6).
-import { AIChatbotIndicator } from '@/components/ai/AIChatbotIndicator';
+import { AIChatbotIndicator } from '@/components/ai';
 // Optional browser STT/TTS panel
 // mounted above the conversation; absent in off mode via withAiFeature.
-import { AIVoiceMode } from '@/components/ai/AIVoiceMode';
+import { AIVoiceMode } from '@/components/ai';
 
 // History sidebar visibility persists across reloads via localStorage so
 // that a desktop user who opens the History panel finds it still open
@@ -96,6 +97,16 @@ export default function ChatbotPage() {
   const [sessionId, setSessionId] = useState('');
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<UIChatMessage[]>([]);
+  const sessionIdRef = useRef('');
+  const generationRef = useRef(0);
+  const [sessionGeneration, setSessionGeneration] = useState(0);
+  const localTranscriptRef = useRef(false);
+  const requestRef = useRef<{
+    generation: number;
+    sessionId: string;
+    revision?: { prefix: UIChatMessage[]; resolve: (accepted: boolean) => void };
+  } | null>(null);
+  const [baselinePending, setBaselinePending] = useState(false);
   const isMobile = useIsMobile();
   // History panel visibility:
   //   - Default: hidden (cleaner first-launch focus on the conversation).
@@ -105,7 +116,12 @@ export default function ChatbotPage() {
   //     small viewport); flipping back to desktop restores the stored
   //     preference.
   const [showSessions, setShowSessionsState] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
+    // `window.matchMedia` is absent under SSR and in some test/jsdom
+    // environments — guard it the same way useMediaQuery does so the
+    // initializer never throws before the effect below can sync.
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
     const isMobileView = window.matchMedia('(max-width: 640px)').matches;
     if (isMobileView) return false;
     return readStoredHistoryVisible();
@@ -159,22 +175,12 @@ export default function ChatbotPage() {
   //      sessionId so switching to a *different* session that happens to
   //      be empty still clears the panel correctly.)
   useEffect(() => {
-    if (!historyQuery.data) return;
+    if (!historyQuery.data || historyQuery.isPlaceholderData || sessionId !== sessionIdRef.current ||
+        localTranscriptRef.current || requestRef.current) return;
     const data = historyQuery.data;
-    setMessages((prev) => {
-      const firstSessionId = prev[0]?.session_id;
-      const optimisticForCurrent =
-        typeof firstSessionId === 'string' &&
-        firstSessionId === sessionIdRef.current;
-      if (optimisticForCurrent && streamingMsgIdRef.current !== null) {
-        return prev;
-      }
-      if (data.length === 0 && optimisticForCurrent) {
-        return prev;
-      }
-      return data.map(toUIMessage);
-    });
-  }, [historyQuery.data]);
+    if (data.some((message) => message.session_id !== sessionId)) return;
+    setMessages(data.map(toUIMessage));
+  }, [historyQuery.data, historyQuery.isPlaceholderData, sessionId, sessionGeneration]);
 
   const renameMut = useRenameChatSession();
   const deleteMut = useDeleteChatSession();
@@ -197,25 +203,7 @@ export default function ChatbotPage() {
     },
   });
 
-  const sendMut = useSendChatMessage({
-    onSuccess: (data) => {
-      if (!sessionId) setSessionId(data.session_id);
-      const assistantId = nextLocalId();
-      const created = new Date().toISOString();
-      const assistantMsg: UIChatMessage = {
-        id: assistantId,
-        session_id: data.session_id,
-        role: 'assistant',
-        content: data.response,
-        created_at: created,
-        isStreaming: true,
-        streamedText: '',
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
-      stream.start(assistantId, data.response);
-      sessionsQuery.refetch();
-    },
-  });
+  const sendMut = useSendChatMessage();
 
   /* ─── AI-on path ─────────────────────────────────────────────────────── */
 
@@ -236,24 +224,67 @@ export default function ChatbotPage() {
   // on done/error/stop so the next click can target a fresh row.
   const [streamingMsgId, setStreamingMsgId] = useState<number | null>(null);
   const streamingMsgIdRef = useRef<number | null>(null);
-  useEffect(() => {
-    streamingMsgIdRef.current = streamingMsgId;
-  }, [streamingMsgId]);
-
-  const sessionIdRef = useRef<string>(sessionId);
-  useEffect(() => {
-    sessionIdRef.current = sessionId;
-  }, [sessionId]);
+  const finishAiRequest = useCallback((accepted: boolean) => {
+    const request = requestRef.current;
+    if (request?.revision && accepted) {
+      const id = streamingMsgIdRef.current;
+      setMessages((previous) => [
+        ...request.revision!.prefix.map((message) => ({ ...message, session_id: request.sessionId })),
+        ...previous.filter((message) => message.id === id),
+      ]);
+    }
+    request?.revision?.resolve(accepted);
+    requestRef.current = null;
+    streamingMsgIdRef.current = null;
+    setStreamingMsgId(null);
+    setPendingAiRequest(null);
+  }, []);
 
   const handleAiEvent = useCallback(
     (ev: AiStreamEvent) => {
       const id = streamingMsgIdRef.current;
-      if (!id) return;
+      const request = requestRef.current;
+      if (id === null || !request || request.generation !== generationRef.current ||
+          request.sessionId !== sessionIdRef.current) return;
       if (ev.type === 'delta') {
+        aiStreamTextRef.current += ev.text;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === id
               ? { ...m, streamedText: (m.streamedText ?? '') + ev.text }
+              : m,
+          ),
+        );
+      } else if (ev.type === 'tool_call') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === id
+              ? {
+                  ...m,
+                  aiActivity: mergeAiToolActivity(m.aiActivity ?? [], {
+                    id: ev.id,
+                    name: ev.name,
+                    status: 'running',
+                  }),
+                }
+              : m,
+          ),
+        );
+      } else if (ev.type === 'tool_result') {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === id
+              ? {
+                  ...m,
+                  aiActivity: mergeAiToolActivity(m.aiActivity ?? [], {
+                    id: ev.id,
+                    name: ev.name,
+                    status: ev.ok ? 'succeeded' : 'failed',
+                  }),
+                  knowledgeEvidence: ev.ok && ev.name === 'retrieve_app_knowledge'
+                    ? mergeKnowledgeEvidence(m.knowledgeEvidence ?? [], extractKnowledgeEvidence(ev.data, pendingAiRequest?.message ?? ''))
+                    : m.knowledgeEvidence,
+                }
               : m,
           ),
         );
@@ -266,12 +297,16 @@ export default function ChatbotPage() {
                   isStreaming: false,
                   content: m.streamedText ?? m.content,
                   streamedText: undefined,
+                  aiUsage: ev.usage,
+                  aiActivity: settlePendingActivity(m.aiActivity),
+                  aiState: 'done',
+                  outcome: (m.streamedText ?? m.content).trim() ? undefined : 'empty',
                 }
               : m,
           ),
         );
-        setStreamingMsgId(null);
-        setPendingAiRequest(null);
+        // Only an actual text delta accepts a revision; tool execution alone is not an answer.
+        finishAiRequest(aiStreamTextRef.current.trim().length > 0);
         sessionsQuery.refetch();
       } else if (ev.type === 'error') {
         // AI error: keep what was streamed so far (if any) and append
@@ -287,23 +322,37 @@ export default function ChatbotPage() {
                   content:
                     (m.streamedText && m.streamedText.length > 0
                       ? m.streamedText + '\n\n'
-                      : '') + `(AI error: ${ev.message})`,
+                      : '') +
+                    t('chatbot.aiError', '(AI error: {{message}})', {
+                      message: ev.message,
+                    }),
                   streamedText: undefined,
+                  aiActivity: settlePendingActivity(m.aiActivity),
+                  aiState: 'error',
+                  outcome: 'error',
                 }
               : m,
           ),
         );
-        setStreamingMsgId(null);
-        setPendingAiRequest(null);
+        finishAiRequest(false);
+      } else if (ev.type === 'confirm_request') {
+        setMessages((prev) => prev.map((m) => m.id === id ? {
+          ...m, isStreaming: false, content: m.streamedText ?? m.content,
+          streamedText: undefined, aiActivity: settlePendingActivity(m.aiActivity),
+          aiState: 'paused-confirm', outcome: 'canceled',
+        } : m));
+        finishAiRequest(false);
       }
     },
-    [sessionsQuery],
+    [sessionsQuery, t, pendingAiRequest?.message, finishAiRequest],
   );
 
+  const aiStreamTextRef = useRef('');
   const aiStream = useAiStream({
     url: '/ai/chatbot',
     body: pendingAiRequest,
     onEvent: handleAiEvent,
+    scopeKey: `${sessionGeneration}:${sessionId}`,
   });
 
   // Trigger the stream whenever a fresh pendingAiRequest is set. The
@@ -316,6 +365,10 @@ export default function ChatbotPage() {
     // intentionally omit aiStream from deps — start is idempotent and
     // including it would re-fire on every state change inside the hook
   }, [pendingAiRequest]);
+
+  useEffect(() => {
+    if (aiStream.state === 'paused-confirm') aiStream.cancel();
+  }, [aiStream.state, aiStream.cancel]);
 
   // When the AI feature is toggled off mid-stream, cancel the SSE and
   // clear in-flight state. Keeps any user message already persisted
@@ -333,14 +386,56 @@ export default function ChatbotPage() {
                 isStreaming: false,
                 content: m.streamedText ?? m.content,
                 streamedText: undefined,
+                aiActivity: settlePendingActivity(m.aiActivity),
+                aiState: 'idle',
+                outcome: 'canceled',
               }
             : m,
         ),
       );
-      setStreamingMsgId(null);
-      setPendingAiRequest(null);
+      finishAiRequest(false);
     }
-  }, [aiEnabled, streamingMsgId, aiStream]);
+  }, [aiEnabled, streamingMsgId, aiStream, finishAiRequest]);
+
+  // Transport-level SSE failure (non-2xx response, dropped connection)
+  // flips useAiStream to state='error' WITHOUT emitting an 'error' event
+  // to onEvent — so handleAiEvent never runs. Without this effect the
+  // optimistic assistant placeholder would stay pinned as "streaming"
+  // forever and pendingAiRequest would never clear, permanently blocking
+  // every subsequent send (the submit guard bails while pendingAiRequest
+  // is non-null). Finalize the row with a user-visible error marker and
+  // reset the in-flight state so the user can retry. SSE 'error' *frames*
+  // are handled earlier by handleAiEvent, which clears streamingMsgId /
+  // pendingAiRequest first — so this effect is a no-op for that path.
+  useEffect(() => {
+    if (aiStream.state !== 'error') return;
+    const id = streamingMsgIdRef.current;
+    if (id === null && pendingAiRequest === null) return;
+    if (id !== null) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === id
+            ? {
+                ...m,
+                isStreaming: false,
+                content:
+                  (m.streamedText && m.streamedText.length > 0
+                    ? m.streamedText + '\n\n'
+                    : '') +
+                  t('chatbot.aiError', '(AI error: {{message}})', {
+                    message: aiStream.error ?? 'stream failed',
+                  }),
+                streamedText: undefined,
+                aiActivity: settlePendingActivity(m.aiActivity),
+                aiState: 'error',
+                outcome: 'error',
+              }
+            : m,
+        ),
+      );
+    }
+    finishAiRequest(false);
+  }, [aiStream.state, aiStream.error, t, finishAiRequest]);
 
   // Auto-scroll on every new message AND while a reveal is in progress
   // (so the user sees the text grow rather than having it appear below
@@ -371,36 +466,37 @@ export default function ChatbotPage() {
 
   /* ─── handlers ─────────────────────────────────────────────────────── */
 
-  // newAiSessionId mints a client-side session id when none exists,
-  // following the server's `s_<unix-ns>` style closely enough that
-  // server-side logs/joins remain readable. Server accepts any
-  // non-empty string per ai_chatbot_handler.go.
-  const newAiSessionId = () =>
-    `s_${Date.now()}${Math.floor(Math.random() * 1e6)
-      .toString()
-      .padStart(6, '0')}`;
+  const newAiSessionId = () => `s_${crypto.randomUUID()}`;
 
   const submitMessage = useCallback(
-    (text: string) => {
+    (text: string, revision?: { prefix: UIChatMessage[]; resolve: (accepted: boolean) => void }) => {
       const msg = text.trim();
-      if (!msg) return;
+      if (!msg || requestRef.current || stream.isActive ||
+          (sessionId && !localTranscriptRef.current && (historyQuery.isPending || historyQuery.isError)) ||
+          (deleteMut.isPending && deleteMut.variables?.sessionId === sessionId)) return false;
       if (aiEnabled) {
         // AI-on path: SSE stream against /api/v1/ai/chatbot.
-        if (aiStream.state === 'streaming' || pendingAiRequest) return;
+        if (aiStream.state === 'streaming' || pendingAiRequest) return false;
+        localTranscriptRef.current = true;
         const sid = sessionId || newAiSessionId();
-        if (!sessionId) setSessionId(sid);
+        if (!sessionId) {
+          sessionIdRef.current = sid;
+          setSessionId(sid);
+        }
+        requestRef.current = { generation: generationRef.current, sessionId: sid, revision };
+        aiStreamTextRef.current = '';
         const userId = nextLocalId();
         const assistantId = nextLocalId();
         const created = new Date().toISOString();
         setMessages((prev) => [
           ...prev,
-          {
+          ...(!revision ? [{
             id: userId,
             session_id: sid,
-            role: 'user',
+            role: 'user' as const,
             content: msg,
             created_at: created,
-          },
+          }] : []),
           {
             id: assistantId,
             session_id: sid,
@@ -411,14 +507,18 @@ export default function ChatbotPage() {
             streamedText: '',
           },
         ]);
+        streamingMsgIdRef.current = assistantId;
         setStreamingMsgId(assistantId);
         setPendingAiRequest({ message: msg, session_id: sid });
-        return;
+        return true;
       }
       // AI-off path: legacy heuristic POST /chatbot.
-      if (sendMut.isPending) return;
+      localTranscriptRef.current = true;
+      const request = { generation: generationRef.current, sessionId: sessionIdRef.current, revision };
+      requestRef.current = request;
+      setBaselinePending(true);
       const userId = nextLocalId();
-      setMessages((prev) => [
+      if (!revision) setMessages((prev) => [
         ...prev,
         {
           id: userId,
@@ -428,14 +528,59 @@ export default function ChatbotPage() {
           created_at: new Date().toISOString(),
         },
       ]);
-      sendMut.mutate({ message: msg, sessionId: sessionId || undefined });
+      sendMut.mutate({ message: msg, sessionId: sessionId || undefined }, {
+        onSuccess: (data) => {
+          if (requestRef.current !== request || request.generation !== generationRef.current ||
+              request.sessionId !== sessionIdRef.current) return;
+          const accepted = !!data.response?.trim() &&
+            (!request.sessionId || request.sessionId === data.session_id);
+          if (!accepted) {
+            requestRef.current = null;
+            setBaselinePending(false);
+            revision?.resolve(false);
+            setMessages((prev) => [...prev, {
+              id: nextLocalId(), session_id: sessionIdRef.current, role: 'assistant',
+              content: '', created_at: new Date().toISOString(), outcome: 'empty',
+            }]);
+            return;
+          }
+          sessionIdRef.current = data.session_id;
+          setSessionId(data.session_id);
+          const assistantId = nextLocalId();
+          const assistantMsg: UIChatMessage = {
+            id: assistantId, session_id: data.session_id, role: 'assistant',
+            content: data.response, created_at: new Date().toISOString(),
+            isStreaming: true, streamedText: '', links: data.links ?? [],
+          };
+          setMessages((prev) => [
+            ...(revision?.prefix ?? prev).map((m) => ({ ...m, session_id: data.session_id })),
+            assistantMsg,
+          ]);
+          requestRef.current = null;
+          setBaselinePending(false);
+          revision?.resolve(true);
+          stream.start(assistantId, data.response);
+          void sessionsQuery.refetch();
+        },
+        onError: () => {
+          if (requestRef.current !== request) return;
+          requestRef.current = null;
+          setBaselinePending(false);
+          revision?.resolve(false);
+          setMessages((prev) => [...prev, {
+            id: nextLocalId(), session_id: sessionIdRef.current, role: 'assistant',
+            content: '', created_at: new Date().toISOString(), outcome: 'error',
+          }]);
+        },
+      });
+      return true;
     },
-    [aiEnabled, aiStream.state, pendingAiRequest, sendMut, sessionId],
+    [aiEnabled, aiStream.state, pendingAiRequest, sendMut, sessionId, stream,
+      historyQuery.isPending, historyQuery.isError, deleteMut.isPending, deleteMut.variables, sessionsQuery],
   );
 
   const handleSend = useCallback(() => {
-    submitMessage(input);
-    setInput('');
+    if (submitMessage(input)) setInput('');
   }, [input, submitMessage]);
 
   const handleKeyDown = useCallback(
@@ -476,21 +621,31 @@ export default function ChatbotPage() {
                       isStreaming: false,
                       content: m.streamedText ?? m.content,
                       streamedText: undefined,
+                      aiActivity: settlePendingActivity(m.aiActivity),
+                      aiState: 'idle',
+                      outcome: 'canceled',
                     }
                   : m,
               ),
             );
-            setStreamingMsgId(null);
-            setPendingAiRequest(null);
+            finishAiRequest(false);
           }
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [stream, aiStream]);
+  }, [stream, aiStream, finishAiRequest]);
 
   const startNewSession = useCallback(() => {
+    generationRef.current++;
+    setSessionGeneration(generationRef.current);
+    sessionIdRef.current = '';
+    localTranscriptRef.current = false;
+    requestRef.current?.revision?.resolve(false);
+    requestRef.current = null;
+    streamingMsgIdRef.current = null;
+    setBaselinePending(false);
     stream.stop();
     aiStream.cancel();
     setStreamingMsgId(null);
@@ -503,11 +658,20 @@ export default function ChatbotPage() {
 
   const loadSession = useCallback(
     (sid: string) => {
+      generationRef.current++;
+      setSessionGeneration(generationRef.current);
+      sessionIdRef.current = sid;
+      localTranscriptRef.current = false;
+      requestRef.current?.revision?.resolve(false);
+      requestRef.current = null;
+      streamingMsgIdRef.current = null;
+      setBaselinePending(false);
       stream.stop();
       aiStream.cancel();
       setStreamingMsgId(null);
       setPendingAiRequest(null);
       setSessionId(sid);
+      setMessages([]);
     },
     [stream, aiStream],
   );
@@ -523,44 +687,12 @@ export default function ChatbotPage() {
         .reverse()
         .find((m) => m.role === 'user');
       if (!userMsg) return;
-      stream.stop();
-      aiStream.cancel();
       const truncated = messages.slice(0, idx);
-      if (aiEnabled) {
-        if (aiStream.state === 'streaming' || pendingAiRequest) return;
-        const sid = sessionId || newAiSessionId();
-        if (!sessionId) setSessionId(sid);
-        const assistantId = nextLocalId();
-        setMessages([
-          ...truncated,
-          {
-            id: assistantId,
-            session_id: sid,
-            role: 'assistant',
-            content: '',
-            created_at: new Date().toISOString(),
-            isStreaming: true,
-            streamedText: '',
-          },
-        ]);
-        setStreamingMsgId(assistantId);
-        setPendingAiRequest({ message: userMsg.content, session_id: sid });
-        return;
-      }
-      setMessages(truncated);
-      sendMut.mutate({
-        message: userMsg.content,
-        sessionId: sessionId || undefined,
-      });
+      submitMessage(userMsg.content, { prefix: truncated, resolve: () => undefined });
     },
     [
-      aiEnabled,
-      aiStream,
       messages,
-      pendingAiRequest,
-      sendMut,
-      sessionId,
-      stream,
+      submitMessage,
     ],
   );
 
@@ -569,9 +701,8 @@ export default function ChatbotPage() {
       // Truncate history at this user message and resubmit with the new
       // text — same model as ChatGPT-style "edit and regenerate".
       const idx = messages.findIndex((m) => m.id === userMsg.id);
-      if (idx < 0) return;
-      stream.stop();
-      aiStream.cancel();
+      if (idx < 0 || (userMsg.session_id !== sessionIdRef.current &&
+          !(userMsg.session_id === 'pending' && !sessionIdRef.current))) return false;
       const truncated = messages.slice(0, idx);
       const editedId = nextLocalId();
       const editedMsg: UIChatMessage = {
@@ -580,39 +711,13 @@ export default function ChatbotPage() {
         content: newText,
         created_at: new Date().toISOString(),
       };
-      if (aiEnabled) {
-        if (aiStream.state === 'streaming' || pendingAiRequest) return;
-        const sid = sessionId || newAiSessionId();
-        if (!sessionId) setSessionId(sid);
-        const assistantId = nextLocalId();
-        setMessages([
-          ...truncated,
-          editedMsg,
-          {
-            id: assistantId,
-            session_id: sid,
-            role: 'assistant',
-            content: '',
-            created_at: new Date().toISOString(),
-            isStreaming: true,
-            streamedText: '',
-          },
-        ]);
-        setStreamingMsgId(assistantId);
-        setPendingAiRequest({ message: newText, session_id: sid });
-        return;
-      }
-      setMessages([...truncated, editedMsg]);
-      sendMut.mutate({ message: newText, sessionId: sessionId || undefined });
+      return new Promise<boolean>((resolve) => {
+        if (!submitMessage(newText, { prefix: [...truncated, editedMsg], resolve })) resolve(false);
+      });
     },
     [
-      aiEnabled,
-      aiStream,
       messages,
-      pendingAiRequest,
-      sendMut,
-      sessionId,
-      stream,
+      submitMessage,
     ],
   );
 
@@ -625,18 +730,21 @@ export default function ChatbotPage() {
 
   const handleDelete = useCallback(
     (sid: string) => {
-      deleteMut.mutate({ sessionId: sid });
-      if (sid === sessionId) {
-        startNewSession();
-      }
+      const generation = generationRef.current;
+      deleteMut.mutate({ sessionId: sid }, {
+        onSuccess: () => {
+          if (sid === sessionIdRef.current && generation === generationRef.current) startNewSession();
+        },
+      });
     },
-    [deleteMut, sessionId, startNewSession],
+    [deleteMut, startNewSession],
   );
 
   /* ─── derived ─────────────────────────────────────────────────────── */
 
   const lastAssistantId = useMemo(
-    () => [...messages].reverse().find((m) => m.role === 'assistant')?.id,
+    () => [...messages].reverse().find((m) => m.role === 'assistant' && !m.outcome)?.id ??
+      [...messages].reverse().find((m) => m.role === 'assistant')?.id,
     [messages],
   );
   const lastUserId = useMemo(
@@ -644,10 +752,10 @@ export default function ChatbotPage() {
     [messages],
   );
 
-  const isAiStreaming = aiStream.state === 'streaming';
+  const isAiStreaming = pendingAiRequest !== null && streamingMsgId !== null;
   const isStreaming = stream.isActive || isAiStreaming;
   const isWaiting =
-    (sendMut.isPending && !stream.isActive) ||
+    (baselinePending && !stream.isActive) ||
     (isAiStreaming &&
       messages.find((m) => m.id === streamingMsgId)?.streamedText === '');
 
@@ -664,213 +772,219 @@ export default function ChatbotPage() {
                 isStreaming: false,
                 content: m.streamedText ?? m.content,
                 streamedText: undefined,
+                aiActivity: settlePendingActivity(m.aiActivity),
+                aiState: 'idle',
+                outcome: 'canceled',
               }
             : m,
         ),
       );
-      setStreamingMsgId(null);
-      setPendingAiRequest(null);
+      finishAiRequest(false);
     }
-  }, [stream, aiStream]);
+  }, [stream, aiStream, finishAiRequest]);
 
   /* ─── render ──────────────────────────────────────────────────────── */
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('chatbot.title', 'Helix')}
-      subtitle={t('chatbot.subtitle', 'Ask Helix anything about your Tesla fleet')}
-      actions={
+      subtitle={t(
+        'chatbot.subtitle',
+        'Evidence-grounded intelligence across your fleet and TeslaSync knowledge',
+      )}
+      metadataActions={<AIChatbotIndicator />}
+      secondaryActions={
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <AIChatbotIndicator />
-          <Button
-            onClick={() => setShowSessions((s) => !s)}
-            variant="ghost"
-            size="sm"
-            icon={<HistoryIcon className="h-4 w-4" />}
-            aria-pressed={showSessions}
-          >
-            {t('chatbot.history', 'History')}
-          </Button>
+          <IconButton icon={<Icon icon={HistoryIcon} />} label={t('chatbot.history', 'History')} onClick={() => setShowSessions((s) => !s)} aria-pressed={showSessions} />
         </div>
       }
     >
-      <div className="flex flex-col flex-1 gap-4 min-h-0">
+      <section
+        aria-label={t('chatbot.aria.workspace', 'Assistant workspace')}
+        className="flex flex-1 flex-col gap-4 min-h-0"
+      >
         <AIVoiceMode />
-        <div
-          className="flex flex-1 gap-4 min-h-0 relative"
-          style={{ height: 'calc(100dvh - 12rem)' }}
-        >
-          {showSessions && (
-          isMobile ? (
-            <div
-              className="fixed inset-0 z-40 flex"
-              role="dialog"
-              aria-modal="true"
-              aria-label={t('chatbot.history', 'History')}
-            >
-              <div
-                className="absolute inset-0 bg-[var(--surface-overlay)] backdrop-blur-sm"
-                onClick={() => setShowSessions(false)}
-                aria-hidden="true"
-              />
-              <div className="relative h-full w-[85vw] max-w-sm">
+
+        <div className="relative flex min-h-0 gap-4 h-[calc(100dvh_-_12rem)]">
+          {showSessions &&
+            (isMobile ? (
+              <Drawer
+                open
+                side="left"
+                size="sm"
+                title={t('chatbot.history', 'History')}
+                onClose={() => setShowSessions(false)}
+              >
+                  <SessionList
+                    sessions={sessions}
+                    activeSessionId={sessionId}
+                    onSelect={(id) => {
+                      loadSession(id);
+                      setShowSessions(false);
+                    }}
+                    onNewChat={() => {
+                      startNewSession();
+                      setShowSessions(false);
+                    }}
+                    onRename={handleRename}
+                    onDelete={handleDelete}
+                    isLoading={sessionsQuery.isLoading}
+                    className="h-full w-full"
+                  />
+              </Drawer>
+            ) : (
+              <FadeIn>
                 <SessionList
                   sessions={sessions}
                   activeSessionId={sessionId}
-                  onSelect={(id) => {
-                    loadSession(id);
-                    setShowSessions(false);
-                  }}
-                  onNewChat={() => {
-                    startNewSession();
-                    setShowSessions(false);
-                  }}
+                  onSelect={loadSession}
+                  onNewChat={startNewSession}
                   onRename={handleRename}
                   onDelete={handleDelete}
                   isLoading={sessionsQuery.isLoading}
-                  className="h-full w-full"
+                  className="h-full"
                 />
-              </div>
-            </div>
-          ) : (
-            <FadeIn>
-              <SessionList
-                sessions={sessions}
-                activeSessionId={sessionId}
-                onSelect={loadSession}
-                onNewChat={startNewSession}
-                onRename={handleRename}
-                onDelete={handleDelete}
-                isLoading={sessionsQuery.isLoading}
-                className="h-full"
-              />
-            </FadeIn>
-          )
-        )}
-
-        <GlassPanel className="flex flex-col flex-1 min-w-0 !p-0 overflow-hidden">
-          <div
-            role="log"
-            aria-live="polite"
-            aria-relevant="additions"
-            aria-label={t('chatbot.aria.conversation', 'Conversation')}
-            className="flex-1 overflow-y-auto p-4 space-y-3"
-          >
-            {messages.length === 0 ? (
-              <div className="flex flex-col items-center justify-center h-full space-y-6 py-12">
-                <div className="relative">
-                  <div className="absolute inset-0 rounded-full bg-purple-500/10 blur-xl scale-150" />
-                  <div className="relative rounded-full bg-gradient-to-br from-purple-500/20 to-blue-500/20 p-6 border border-[var(--border-subtle)]">
-                    <HelixMark className="h-12 w-12 text-purple-300" aria-hidden="true" />
-                  </div>
-                </div>
-                <div className="text-center space-y-2">
-                  <p className="text-lg font-semibold text-[var(--text-primary)]">
-                    {t('chatbot.howCanIHelp', 'How can Helix help you?')}
-                  </p>
-                  <p className="text-sm text-[var(--text-secondary)]">
-                    {t(
-                      'chatbot.askAbout',
-                      'Ask about your vehicles, drives, charging, and more',
-                    )}
-                  </p>
-                </div>
-                <SuggestedPrompts
-                  onPick={(text) => {
-                    setInput(text);
-                    inputRef.current?.focus();
-                  }}
-                />
-              </div>
-            ) : (
-              messages.map((msg, i) => {
-                const prev = messages[i - 1];
-                const next = messages[i + 1];
-                const isFirstInGroup = !prev || prev.role !== msg.role;
-                const isLastInGroup = !next || next.role !== msg.role;
-                return (
-                  <ChatMessageItem
-                    key={msg.id}
-                    message={msg}
-                    isLastAssistant={msg.id === lastAssistantId}
-                    isLastUser={msg.id === lastUserId}
-                    isFirstInGroup={isFirstInGroup}
-                    isLastInGroup={isLastInGroup}
-                    actionsDisabled={isStreaming || sendMut.isPending}
-                    onRegenerate={handleRegenerate}
-                    onEditAndResend={handleEditAndResend}
-                  />
-                );
-              })
-            )}
-
-            {isWaiting && (
-              <FadeIn>
-                <div className="flex gap-3 items-start">
-                  <div className="rounded-lg bg-gradient-to-br from-purple-500/20 to-blue-500/20 p-1.5 border border-purple-500/20">
-                    <HelixMark className="h-4 w-4 text-purple-300" aria-hidden="true" />
-                  </div>
-                  <GlassPanel className="!p-3 flex items-center gap-2">
-                    <TypingDots reduceMotion={motion.reduce} />
-                    <span className="text-sm text-[var(--text-secondary)]">
-                      {t('chatbot.thinking', 'Helix is thinking…')}
-                    </span>
-                  </GlassPanel>
-                </div>
               </FadeIn>
-            )}
+            ))}
 
-            <div ref={messagesEndRef} />
-          </div>
-
-          <div className="p-3 sm:p-4 border-t border-[var(--glass-border)]">
-            <VisuallyHidden as="label" htmlFor="chatbot-input">
-              {t('chatbot.inputLabel', 'Message')}
-            </VisuallyHidden>
-            <div className="flex items-end gap-2 sm:gap-3">
-              <div className="flex-1 min-w-0">
-                <Textarea
-                  ref={inputRef}
-                  id="chatbot-input"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={handleKeyDown}
-                  placeholder={t(
-                    'chatbot.placeholder',
-                    'Ask about your fleet…',
+          <GlassPanel className="flex min-w-0 flex-1 flex-col overflow-hidden !p-0">
+            <div
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+              aria-label={t('chatbot.aria.conversation', 'Conversation')}
+              className="flex-1 overflow-y-auto"
+            >
+              <div className="flex min-h-full flex-col items-center px-3 py-4 sm:px-4">
+                <div className="flex w-full max-w-3xl flex-1 flex-col space-y-3">
+                  {sessionId && !localTranscriptRef.current && (
+                    historyQuery.isPending || historyQuery.isError || historyQuery.fetchStatus === 'paused'
+                  ) && (
+                    <div role={historyQuery.isError ? 'alert' : 'status'}>
+                      <Text as="p" variant="bodySm">
+                        {historyQuery.isError
+                          ? t('chatbot.historyFailed', 'Conversation history could not be loaded.')
+                          : historyQuery.fetchStatus === 'paused'
+                            ? t('chatbot.historyPaused', 'Conversation history is waiting for a connection.')
+                            : t('chatbot.historyLoading', 'Loading conversation history…')}
+                      </Text>
+                      {historyQuery.isError && (
+                        <Button variant="secondary" size="sm" onClick={() => void historyQuery.refetch()}>
+                          {t('common.retry', 'Retry')}
+                        </Button>
+                      )}
+                    </div>
                   )}
-                  rows={1}
-                  className="resize-none min-h-[40px] max-h-40"
-                  aria-label={t('chatbot.inputLabel', 'Message')}
-                />
+                  {deleteMut.variables?.sessionId === sessionId && (deleteMut.isPending || deleteMut.isError) && (
+                    <Text as="p" variant="bodySm" role={deleteMut.isError ? 'alert' : 'status'}>
+                      {deleteMut.isPending
+                        ? t('chatbot.deleting', 'Deleting conversation…')
+                        : t('chatbot.deleteFailed', 'Conversation was not deleted. Your messages and draft are retained; try again from History.')}
+                    </Text>
+                  )}
+                  {messages.length === 0 && (!sessionId || historyQuery.isSuccess) ? (
+                    <ChatWelcome
+                      onPick={(text) => {
+                        setInput(text);
+                        inputRef.current?.focus();
+                      }}
+                    />
+                  ) : (
+                    messages.map((msg, i) => {
+                      const prev = messages[i - 1];
+                      const next = messages[i + 1];
+                      const isFirstInGroup = !prev || prev.role !== msg.role;
+                      const isLastInGroup = !next || next.role !== msg.role;
+                      return (
+                        <ChatMessageItem
+                          key={msg.id}
+                          message={msg}
+                          isLastAssistant={msg.id === lastAssistantId}
+                          isLastUser={msg.id === lastUserId}
+                          isFirstInGroup={isFirstInGroup}
+                          isLastInGroup={isLastInGroup}
+                          actionsDisabled={isStreaming || baselinePending || deleteMut.isPending}
+                          onRegenerate={handleRegenerate}
+                          onEditAndResend={handleEditAndResend}
+                        />
+                      );
+                    })
+                  )}
+
+                  {isWaiting && (
+                    <FadeIn>
+                      <div className="flex items-start gap-3">
+                        <IconBox color="neutral" size="sm">
+                          <HelixMark className={iconSize.md} aria-hidden="true" />
+                        </IconBox>
+                        <GlassPanel variant="embedded" className="min-w-0 !p-3">
+                          <Text as="p" variant="bodySm" className="break-words">
+                            {t('chatbot.processing', 'Helix is processing your request…')}
+                          </Text>
+                        </GlassPanel>
+                      </div>
+                    </FadeIn>
+                  )}
+
+                  <div ref={messagesEndRef} />
+                </div>
               </div>
-              {isStreaming ? (
-                <Button
-                  onClick={stopAll}
-                  variant="secondary"
-                  icon={<Square className="h-4 w-4" />}
-                  aria-label={t('chatbot.actions.stopStreaming', 'Stop streaming')}
-                  title={t('chatbot.actions.stopHint', 'Stop reveal (Esc)')}
-                  className="shrink-0"
-                >
-                  <span className="hidden sm:inline">{t('chatbot.actions.stop', 'Stop')}</span>
-                </Button>
-              ) : (
-                <Button
-                  onClick={handleSend}
-                  disabled={!input.trim() || sendMut.isPending || isAiStreaming}
-                  variant="primary"
-                  icon={<Send className="h-4 w-4" />}
-                  aria-label={t('chatbot.actions.send', 'Send message')}
-                  className="shrink-0"
-                />
-              )}
             </div>
-          </div>
-        </GlassPanel>
+
+            <div className={`border-t ${neonColorMap.neutral.border} px-3 py-3 sm:px-4`}>
+              <div className="flex justify-center">
+                <div className="w-full max-w-3xl">
+                  <VisuallyHidden as="label" htmlFor="chatbot-input">
+                    {t('chatbot.inputLabel', 'Message')}
+                  </VisuallyHidden>
+                  <div className="flex items-end gap-2 sm:gap-3">
+                    <div className="min-w-0 flex-1">
+                      <Textarea
+                        ref={inputRef}
+                        id="chatbot-input"
+                        value={input}
+                        onChange={(e) => setInput(e.target.value)}
+                        onKeyDown={handleKeyDown}
+                        placeholder={t(
+                          'chatbot.placeholder',
+                          'Ask Helix to investigate, compare, or explain…',
+                        )}
+                        rows={1}
+                        className="max-h-40 min-h-11 resize-none"
+                        aria-label={t('chatbot.inputLabel', 'Message')}
+                      />
+                    </div>
+                    {isStreaming ? (
+                      <Button
+                        onClick={stopAll}
+                        variant="secondary"
+                        icon={<Icon icon={Square} />}
+                        aria-label={t('chatbot.actions.stopStreaming', 'Stop streaming')}
+                        title={t('chatbot.actions.stopHint', 'Stop reveal (Esc)')}
+                        className="min-h-11 min-w-11 shrink-0 md:min-h-10 md:min-w-0"
+                      >
+                        <span className="hidden sm:inline">{t('chatbot.actions.stop', 'Stop')}</span>
+                      </Button>
+                    ) : (
+                      <Button
+                        onClick={handleSend}
+                        disabled={!input.trim() || baselinePending || isAiStreaming ||
+                          (deleteMut.isPending && deleteMut.variables?.sessionId === sessionId) ||
+                          (!!sessionId && !localTranscriptRef.current && (historyQuery.isPending || historyQuery.isError))}
+                        variant="primary"
+                        icon={<Icon icon={Send} />}
+                        aria-label={t('chatbot.actions.send', 'Send message')}
+                        className="min-h-11 min-w-11 shrink-0 md:min-h-10 md:min-w-0"
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </GlassPanel>
         </div>
-      </div>
-    </PageContainer>
+      </section>
+    </PageLayout>
   );
 }
 
@@ -878,6 +992,14 @@ export default function ChatbotPage() {
 
 function toUIMessage(m: ChatMessage): UIChatMessage {
   return { ...m };
+}
+
+function settlePendingActivity(
+  activity: UIChatMessage['aiActivity'],
+): UIChatMessage['aiActivity'] {
+  return activity?.map((item) =>
+    item.status === 'running' ? { ...item, status: 'failed' } : item,
+  );
 }
 
 let localIdSeq = 0;
@@ -995,33 +1117,4 @@ function useTypewriterStream(opts: TypewriterOptions): TypewriterStream {
   useEffect(() => () => cleanup(), [cleanup]);
 
   return { start, stop, isActive: active };
-}
-
-/**
- * Three-dot "thinking" indicator. Honors prefers-reduced-motion by
- * collapsing to a static dot trio when motion is suppressed.
- */
-function TypingDots({ reduceMotion }: { reduceMotion: boolean }) {
-  return (
-    <span
-      className="inline-flex items-center gap-1"
-      aria-hidden="true"
-      role="presentation"
-    >
-      {[0, 1, 2].map((i) => (
-        <span
-          key={i}
-          className={cn(
-            'h-1.5 w-1.5 rounded-full bg-purple-300',
-            !reduceMotion && 'motion-safe:animate-bounce',
-          )}
-          style={
-            !reduceMotion
-              ? { animationDelay: `${i * 120}ms`, animationDuration: '900ms' }
-              : undefined
-          }
-        />
-      ))}
-    </span>
-  );
 }

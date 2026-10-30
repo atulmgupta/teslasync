@@ -1,0 +1,352 @@
+{
+  "commands": {
+    "title": "Commands",
+    "pageTitle": "Vehicle command center",
+    "subtitle": "Review vehicle readiness, send remote actions, and verify recent outcomes.",
+    "viewHistory": "View history",
+    "selectVehicle": "Select vehicle",
+    "centerRegion": "Selected vehicle command center",
+    "lastKnownActiveCount": "{{active}}/{{total}} last reported active",
+    "statesError": "Failed to load vehicle states",
+    "noVehicles": "No vehicles found",
+    "connectFleet": "Connect your Tesla account and sync your fleet to start sending commands.",
+    "search": {
+      "placeholder": "Search commands...",
+      "noResults": "No commands match your search",
+      "aria": "Search commands",
+      "results": "Command search results",
+      "emptyTitle": "No matching commands",
+      "clear": "Clear search"
+    },
+    "toggleFavorite": "Toggle favorite",
+    "cat": {
+      "quickActions": "Quick actions",
+      "alerts": "Alerts & location",
+      "charging": "Charging",
+      "climate": "Climate & comfort",
+      "climateProtect": "Climate protection",
+      "doors": "Doors & trunk",
+      "drive": "Drive",
+      "media": "Media",
+      "navigation": "Navigation",
+      "schedules": "Schedules",
+      "security": "Security & access",
+      "software": "Software",
+      "sunroof": "Sunroof",
+      "vehicle": "Vehicle",
+      "windows": "Windows"
+    },
+    "on": "On",
+    "off": "Off",
+    "domain": {
+      "aria": "Command domains",
+      "access": {
+        "title": "Access & security",
+        "description": "Locks, security modes, openings, and drive authorization."
+      },
+      "comfort": {
+        "title": "Climate & comfort",
+        "description": "Cabin temperature, seats, steering heat, and protection modes."
+      },
+      "charging": {
+        "title": "Charging & Schedules",
+        "description": "Charge controls, limits, and recurring vehicle schedules."
+      },
+      "vehicle": {
+        "title": "Vehicle controls",
+        "description": "Location, navigation, software, identity, and media controls."
+      }
+    },
+    "status": {
+      "online": "Online",
+      "driving": "Driving",
+      "charging": "Charging",
+      "asleep": "Asleep",
+      "offline": "Offline",
+      "updating": "Updating",
+      "unknown": "Unknown"
+    },
+    "hero": {
+      "title": "Selected vehicle",
+      "selectedVehicle": "Selected vehicle",
+      "vehicleState": "Vehicle state",
+      "loadingState": "Loading vehicle state",
+      "lastKnownStatus": "Last known: {{status}}",
+      "lastSignal": "Last signal",
+      "noSignalTime": "No verified signal time",
+      "battery": "Battery",
+      "range": "Estimated range",
+      "cabin": "Cabin",
+      "access": "Access state",
+      "noTelemetryTitle": "Live state unavailable",
+      "noTelemetry": "Commands remain available, but state-dependent controls may not reflect the vehicle yet.",
+      "briefDescription": "Battery, estimated range, cabin temperature, and access state from the selected vehicle readings."
+    },
+    "readiness": {
+      "title": "Command readiness",
+      "description": "Connection, telemetry, and motion context before a remote request is sent.",
+      "connection": "Connection",
+      "availability": "Command delivery",
+      "motion": "Motion context",
+      "telemetry": "Telemetry",
+      "checking": "Checking",
+      "stateUnknown": "State unknown",
+      "deliveryUncertain": "Delivery uncertain",
+      "wakeRecommended": "Wake recommended",
+      "ready": "Ready",
+      "motionUnknown": "Motion unknown",
+      "moving": "Vehicle moving",
+      "stationary": "No motion reported",
+      "freshnessUnknown": "Unknown",
+      "outdated": "Outdated",
+      "current": "Current",
+      "locked": "Locked",
+      "unlocked": "Unlocked",
+      "asleepHelp": "The vehicle is asleep. Commands remain selectable; waking it first can improve delivery speed.",
+      "offlineHelp": "The vehicle reports offline. Commands remain selectable, but delivery may fail until connectivity returns.",
+      "lastKnownAsleep": "Last reported asleep. Commands remain selectable; waking it first may improve delivery speed.",
+      "lastKnownOffline": "Last reported offline. Commands remain selectable, but delivery may fail until connectivity returns."
+    },
+    "freshness": {
+      "title": "Telemetry may be outdated",
+      "message": "Last vehicle update: {{age}}. Verify the car is awake and reachable before sending a safety-sensitive command."
+    },
+    "workspace": {
+      "title": "Command workspace",
+      "description": "Find an action by domain or search the complete command catalogue.",
+      "count": "{{count}} actions",
+      "domainCount": "{{count}} actions"
+    },
+    "feedback": {
+      "pending": "Sending {{command}}…",
+      "success": "{{command}} request sent to {{vehicle}}.",
+      "failed": "{{command}} was not accepted by {{vehicle}}.",
+      "error": "{{command}} failed: {{message}}",
+      "idle": "No command is currently running. Results will appear here."
+    },
+    "safety": {
+      "title": "Safety & execution",
+      "description": "Remote commands can affect a physical vehicle. Review context before acting.",
+      "requestTitle": "A request is not physical proof",
+      "requestBody": "Confirm the resulting vehicle state after access, charging, or drive-sensitive actions.",
+      "confirmTitle": "Sensitive actions add friction",
+      "confirmBody": "High-impact commands require confirmation, a countdown, or typed acknowledgement.",
+      "contextTitle": "Check the surroundings",
+      "contextBody": "Verify the vehicle is parked and clear before opening panels or enabling drive access.",
+      "contextDisconnected": "Current vehicle context may be unavailable while it is asleep or offline."
+    },
+    "activity": {
+      "title": "Recent command activity",
+      "description": "Latest delivery outcomes for the selected vehicle.",
+      "resource": "Command activity",
+      "loading": "Loading command activity",
+      "emptyTitle": "No commands sent yet",
+      "empty": "Command outcomes will appear here after the first request.",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "pending": "Pending",
+      "failedReason": "{{status}} · {{reason}}",
+      "unknownCommand": "{{command}}",
+      "commands": {
+        "unlock": "Unlock",
+        "sentry_off": "Sentry off",
+        "valet_off": "Valet off",
+        "guest_mode_off": "Guest Mode off",
+        "climate_off": "Climate off",
+        "bioweapon_off": "Bioweapon off",
+        "climate_keeper_off": "Climate keeper off",
+        "charge_stop": "Stop charging"
+      }
+    },
+    "fallback": {
+      "unavailable": "Vehicle controls are unavailable until fleet data can be loaded.",
+      "loadingFleet": "Loading your fleet",
+      "fleet": "Vehicle fleet"
+    },
+    "confirm": {
+      "default": "Are you sure?",
+      "typeToConfirm": "Type \"{{word}}\" to confirm:",
+      "countdown": "Confirm ({{seconds}}s)"
+    },
+    "input": {
+      "required": "Required",
+      "pin": "Enter a 4-digit PIN",
+      "wholeNumber": "Enter a whole number",
+      "min": "Minimum: {{min}}",
+      "max": "Maximum: {{max}}",
+      "decimal": "Enter a valid number"
+    },
+    "select": {
+      "noOptions": "No options available"
+    },
+    "toast": {
+      "success": "Command sent successfully",
+      "failed": "Command failed",
+      "error": "Command failed: {{message}}"
+    },
+    "alerts": {
+      "boombox": "Boombox",
+      "findMyCar": "Find my car",
+      "flashLights": "Flash lights",
+      "horn": "Horn",
+      "locatePing": "Locate ping",
+      "randomFart": "Random fart"
+    },
+    "charging": {
+      "amperage": "Amperage",
+      "charge": "Charge",
+      "chargePort": "Charge port",
+      "close": "Close",
+      "dailyMode": "Daily mode",
+      "enterAmps": "Enter charging amps (e.g., 16, 32, 48):",
+      "enterLimit": "Enter charge limit % (50–100):",
+      "maxRange": "Max range",
+      "open": "Open",
+      "percent": "Charge %",
+      "setAmps": "Set amps",
+      "setLimit": "Set limit",
+      "standard": "Standard",
+      "tripMode": "Trip mode"
+    },
+    "climate": {
+      "bioweapon": "Bioweapon",
+      "campMode": "Camp Mode",
+      "climate": "Climate",
+      "climateKeeper": "Climate keeper",
+      "cop": "Overheat protect",
+      "copFan": "Overheat protect",
+      "copHigh": "High",
+      "copHighTemperature": "100°F / 40°C",
+      "copLow": "Low",
+      "copLowTemperature": "90°F / 30°C",
+      "copMedium": "Medium",
+      "copMediumTemperature": "95°F / 35°C",
+      "copOff": "Overheat protect",
+      "copOn": "On (AC)",
+      "copTemp": "COP temp",
+      "default": "Default",
+      "defenseMode": "Defense mode",
+      "dogMode": "Dog Mode",
+      "driver": "Driver",
+      "driverPassenger": "Driver/passenger",
+      "enterTemp": "Enter temperature in °C (e.g., 21):",
+      "fanOnly": "Fan only",
+      "keepMode": "Keep",
+      "maxPrecondition": "Max precondition",
+      "off": "Off",
+      "override": "Override",
+      "resetPrecondition": "Reset precondition",
+      "seatCool": "Seat cool",
+      "seatHeat": "Seat heat",
+      "setLevel": "Low/Med/high",
+      "setTemps": "Set temps",
+      "steeringHeat": "Steering heat",
+      "toggle": "Toggle"
+    },
+    "doors": {
+      "frunk": "Frunk",
+      "open": "Open",
+      "trunk": "Trunk"
+    },
+    "drive": {
+      "confirmRemoteStart": "This will enable keyless driving for 2 minutes. Continue?",
+      "keylessDrive": "Keyless drive",
+      "remoteStart": "Remote start"
+    },
+    "homelink": {
+      "garage": "Garage door",
+      "latitude": "Latitude",
+      "longitude": "Longitude",
+      "trigger": "HomeLink",
+      "triggerTitle": "Enter vehicle coordinates"
+    },
+    "media": {
+      "enterVolume": "Enter volume level (0.0 – 11.0):",
+      "nextFav": "Next favorite",
+      "nextTrack": "Next track",
+      "playPause": "Play / Pause",
+      "prevFav": "Prev favorite",
+      "prevTrack": "Prev track",
+      "volumeDown": "Volume down",
+      "volumeUp": "Volume up"
+    },
+    "nav": {
+      "byId": "By ID",
+      "coordinates": "Lat / Lon",
+      "enterAddress": "Enter destination address:",
+      "enterScId": "Enter Supercharger ID:",
+      "latitude": "Latitude",
+      "longitude": "Longitude",
+      "sendAddress": "Send address",
+      "sendGPS": "Send GPS",
+      "sendGPSTitle": "Enter GPS coordinates",
+      "supercharger": "Supercharger",
+      "toVehicleNav": "To vehicle nav"
+    },
+    "schedules": {
+      "addCharge": "Add charge schedule",
+      "addPrecondition": "Add precondition",
+      "byId": "By ID",
+      "enterScheduleId": "Enter schedule ID to remove:",
+      "midnight": "Midnight daily",
+      "morning": "7 AM daily",
+      "removeCharge": "Remove schedule",
+      "removePrecondition": "Remove precondition"
+    },
+    "security": {
+      "admin": "Admin",
+      "clearPin": "Clear PIN",
+      "clearSpeedPin": "Clear speed PIN",
+      "confirmClearDrivePin": "Clear PIN to drive without authentication?",
+      "confirmClearPin": "Clear speed limit PIN without authentication?",
+      "confirmErase": "This will erase all user data from the vehicle touchscreen. Continue?",
+      "enable": "Enable",
+      "enterPin": "Enter 4-digit PIN:",
+      "enterSpeedLimit": "Enter speed limit (50-90 MPH):",
+      "enterSpeedPin": "Enter 4-digit PIN:",
+      "enterValetPin": "Enter 4-digit valet PIN:",
+      "eraseData": "Erase data",
+      "guestMode": "Guest Mode",
+      "guestOnly": "Guest mode only",
+      "lock": "Lock",
+      "pinToDrive": "PIN to drive",
+      "requiresPin": "Requires PIN",
+      "resetPin": "Reset PIN",
+      "resetValetPin": "Reset Valet PIN",
+      "sentry": "Sentry",
+      "setMph": "Set MPH",
+      "speedActivate": "Activate",
+      "speedDeactivate": "Deactivate",
+      "speedLimit": "Speed limit",
+      "speedLimitMode": "Speed limit",
+      "valetMode": "Valet Mode",
+      "wakeUp": "Wake up",
+      "wakeVehicle": "Wake vehicle"
+    },
+    "software": {
+      "cancelUpdate": "Cancel update",
+      "enterDelay": "Install in how many minutes? (0 = now, 120 = 2 hours)",
+      "installNow": "Install now",
+      "scheduleUpdate": "Schedule update",
+      "stopPending": "Stop pending"
+    },
+    "sunroof": {
+      "close": "Sunroof",
+      "closeMode": "Close",
+      "stop": "Sunroof",
+      "stopMode": "Stop",
+      "vent": "Sunroof",
+      "ventMode": "Vent"
+    },
+    "vehicle": {
+      "fallbackName": "Vehicle {{id}}",
+      "changeName": "Change name",
+      "enterName": "Enter new vehicle name:",
+      "rename": "Rename"
+    },
+    "windows": {
+      "close": "Close windows",
+      "vent": "Vent windows"
+    }
+  }
+}

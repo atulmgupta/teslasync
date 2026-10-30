@@ -2,16 +2,16 @@ package mqtt
 
 // Production wiring helper for the PipelineSubscriber MQTT client and DLQ publisher.
 //
-// Per ADR-004 #8 and the manual-ack contract documented at
-// internal/mqtt/mqtt.go:224-236, PipelineSubscriber requires a paho client
-// constructed with SetAutoAckDisabled(true) so messages are acked only AFTER
-// pipeline.Process returns. Without manual ack:
+// Per ADR-004 #8 and the manual-ack contract documented in mqtt.go,
+// PipelineSubscriber requires a paho client constructed with
+// SetAutoAckDisabled(true) so messages are acked only AFTER pipeline.Process
+// returns or the payload has received a terminal DLQ disposition. Without
+// manual ack:
 //
 //   - A successful Process is acked at message-arrival time (default paho
 //     behavior), so a crash mid-Process loses the message.
-//   - An ErrPayloadDrop cannot be NACKed — the broker would never redeliver,
-//     so poison pills would be silently dropped on the floor instead of
-//     captured for forensic analysis in the DLQ.
+//   - An ErrPayloadDrop is acked before the bounded DLQ publish attempt,
+//     so poison pills can be silently dropped instead of quarantined.
 //
 // SCOPE — what this file does NOT do:
 //   - It does NOT implement ack/nack logic. Ack/nack lives in
@@ -31,11 +31,13 @@ import (
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/rs/zerolog"
+
+	"github.com/ev-dev-labs/teslasync/internal/metrics"
 )
 
 const (
-	// pipelineConnectTimeout caps how long NewProductionPipelineMQTT waits for
-	// the broker handshake. If the caller-supplied ctx has an earlier
+	// pipelineConnectTimeout caps how long ConnectProductionPipelineMQTT waits
+	// for the broker handshake. If the caller-supplied ctx has an earlier
 	// deadline, that takes precedence (Decision #3).
 	pipelineConnectTimeout = 30 * time.Second
 
@@ -49,7 +51,11 @@ const (
 
 	// pipelineMaxReconnectInterval is the cap on backoff between reconnect
 	// attempts.
-	pipelineMaxReconnectInterval = 5 * time.Minute
+	pipelineMaxReconnectInterval = 30 * time.Second
+
+	// pipelineWriteTimeout bounds socket writes, including SUBSCRIBE packets.
+	// Token waiting is bounded separately by PipelineSubscriber.
+	pipelineWriteTimeout = 10 * time.Second
 )
 
 // productionPipelineOptions builds the paho ClientOptions used for the
@@ -57,17 +63,19 @@ const (
 // manual-ack contract + session-persistence + concurrency-tolerant settings
 // per Decision #2:
 //
-//   - SetAutoAckDisabled(true)        — pipeline.Process owns ack timing.
+//   - SetAutoAckDisabled(true)        — PipelineSubscriber owns ack timing.
 //   - SetCleanSession(false)          — broker-side queue persists across
 //     reconnects so in-flight messages survive a pod restart.
 //   - SetKeepAlive(30s)               — matches legacy + mosquitto default.
 //   - SetPingTimeout(10s)             — half-open detection cutoff.
 //   - SetConnectTimeout(30s)          — initial handshake cap.
-//   - SetMaxReconnectInterval(5min)   — backoff cap between reconnects.
+//   - SetWriteTimeout(10s)            — bounds MQTT control-packet writes.
+//   - SetMaxReconnectInterval(30s)    — bounded recovery without a multi-minute
+//     broker-queue growth window.
 //   - SetOrderMatters(false)          — writers are idempotent so concurrent
 //     message handling is safe and lets paho fan out across goroutines.
-//   - SetAutoReconnect(true)          — broker reconnect is mandatory; the
-//     PipelineSubscriber explicitly relies on broker redelivery.
+//   - SetAutoReconnect(true)          — reconnect after transport failures;
+//     the persistent broker queue then resumes delivery.
 //
 // We deliberately leave SetResumeSubs at its default (false). Combining it
 // with the explicit re-Subscribe path in PipelineSubscriber.OnBrokerReconnect
@@ -91,6 +99,7 @@ func productionPipelineOptions(brokerURL, clientID, username, password string) *
 		SetKeepAlive(pipelineKeepAlive).
 		SetPingTimeout(pipelinePingTimeout).
 		SetConnectTimeout(pipelineConnectTimeout).
+		SetWriteTimeout(pipelineWriteTimeout).
 		SetMaxReconnectInterval(pipelineMaxReconnectInterval).
 		SetOrderMatters(false).
 		SetAutoReconnect(true)
@@ -104,17 +113,10 @@ func productionPipelineOptions(brokerURL, clientID, username, password string) *
 }
 
 // NewProductionPipelineMQTT constructs the paho client and DLQPublisher used
-// by PipelineSubscriber in production. It returns the connected client AND a
-// *MQTTDLQPublisher wired against the same client.
-//
-// Connection contract (Decision #3): the function blocks until either
-//
-//	(a) the broker handshake completes within the lesser of 30 seconds and
-//	    ctx.Deadline(), in which case the connected client is returned, or
-//	(b) the connection fails / ctx is cancelled / the timeout elapses, in
-//	    which case the client is disconnected before the function returns
-//	    (so the caller does not have to remember to clean up) and the
-//	    returned error wraps the broker URL for triage context.
+// by PipelineSubscriber in production. It does not Connect: the caller must
+// install PipelineSubscriber (and DefaultPublishHandler) first, then call
+// ConnectProductionPipelineMQTT. Otherwise EMQX can deliver queued QoS 1
+// messages after CONNACK into a client that has no handler yet.
 //
 // dlqTopic naming convention (Decision #4 — recommended, NOT enforced):
 // "tesla/dlq/{env}" where {env} is one of "dev"/"staging"/"prod". The
@@ -125,7 +127,15 @@ func productionPipelineOptions(brokerURL, clientID, username, password string) *
 // callbacks attached to the client; subsequent broker events log against
 // this logger asynchronously.
 //
-// onConnect (optional, may be nil) is invoked from inside the paho
+// onConnect and onConnectionLost (optional, may be nil) are invoked from the
+// corresponding paho callbacks so PipelineSubscriber can keep its connection
+// and subscription state accurate.
+//
+// onMessage (optional) is SetDefaultPublishHandler before the client is
+// created so early deliveries have a route. Pass PipelineSubscriber.HandlePublish
+// via an atomic pointer the caller stores before Connect.
+//
+// onConnect is invoked from inside the paho
 // SetOnConnectHandler AFTER the broker-connected log line, on every
 // successful (re)connect. This is the seam the PipelineSubscriber wires
 // its re-subscribe + tracker-reset into so that a session-expired
@@ -147,6 +157,8 @@ func NewProductionPipelineMQTT(
 	dlqTopic string,
 	log zerolog.Logger,
 	onConnect func(pahomqtt.Client),
+	onConnectionLost func(error),
+	onMessage pahomqtt.MessageHandler,
 ) (pahomqtt.Client, *MQTTDLQPublisher, error) {
 	if strings.TrimSpace(brokerURL) == "" {
 		return nil, nil, fmt.Errorf("mqtt: NewProductionPipelineMQTT: brokerURL must be non-empty")
@@ -158,27 +170,43 @@ func NewProductionPipelineMQTT(
 		return nil, nil, fmt.Errorf("mqtt: NewProductionPipelineMQTT: dlqTopic must be non-empty")
 	}
 
+	_ = ctx
+
 	opts := productionPipelineOptions(brokerURL, clientID, username, password)
 	opts.SetOnConnectHandler(func(c pahomqtt.Client) {
+		metrics.MQTTPipelineConnected.WithLabelValues(fleetTelemetryConsumerLabel).Set(1)
 		log.Info().Str("broker", brokerURL).Msg("mqtt: PipelineSubscriber broker connected")
 		if onConnect != nil {
 			onConnect(c)
 		}
 	})
 	opts.SetConnectionLostHandler(func(_ pahomqtt.Client, err error) {
+		metrics.MQTTPipelineConnected.WithLabelValues(fleetTelemetryConsumerLabel).Set(0)
+		metrics.MQTTPipelineSubscribed.WithLabelValues(fleetTelemetryConsumerLabel).Set(0)
 		log.Warn().Err(err).Str("broker", brokerURL).Msg("mqtt: PipelineSubscriber broker connection lost")
+		if onConnectionLost != nil {
+			onConnectionLost(err)
+		}
 	})
+	if onMessage != nil {
+		opts.SetDefaultPublishHandler(onMessage)
+	}
 
 	client := pahomqtt.NewClient(opts)
+	dlq := NewMQTTDLQPublisher(client, dlqTopic)
+	return client, dlq, nil
+}
+
+// ConnectProductionPipelineMQTT performs the broker handshake. Call this only
+// after PipelineSubscriber exists and subRef / DefaultPublishHandler can route
+// early deliveries. On failure the client is disconnected.
+func ConnectProductionPipelineMQTT(ctx context.Context, client pahomqtt.Client, brokerURL string) error {
+	if client == nil {
+		return fmt.Errorf("mqtt: ConnectProductionPipelineMQTT: client is nil")
+	}
+
 	token := client.Connect()
 
-	// Decision #3: 30s timeout, but observe ctx.Deadline if earlier;
-	// ctx.Done() short-circuits the wait so a shutdown signal is not delayed
-	// by the timeout. A token.Wait() that never returns is acceptable
-	// because client.Disconnect(0) on the failure path causes paho to fail
-	// the in-flight token, which unblocks the wait goroutine; if it does
-	// not (paho-internal bug) the goroutine leaks at most once per failed
-	// startup attempt — bounded by the deployment's restart count.
 	timeout := pipelineConnectTimeout
 	if d, ok := ctx.Deadline(); ok {
 		if rem := time.Until(d); rem < timeout {
@@ -202,16 +230,14 @@ func NewProductionPipelineMQTT(
 	case <-done:
 		if err := token.Error(); err != nil {
 			client.Disconnect(0)
-			return nil, nil, fmt.Errorf("mqtt: NewProductionPipelineMQTT: connect %s: %w", brokerURL, err)
+			return fmt.Errorf("mqtt: ConnectProductionPipelineMQTT: connect %s: %w", brokerURL, err)
 		}
+		return nil
 	case <-ctx.Done():
 		client.Disconnect(0)
-		return nil, nil, fmt.Errorf("mqtt: NewProductionPipelineMQTT: connect %s: %w", brokerURL, ctx.Err())
+		return fmt.Errorf("mqtt: ConnectProductionPipelineMQTT: connect %s: %w", brokerURL, ctx.Err())
 	case <-timer.C:
 		client.Disconnect(0)
-		return nil, nil, fmt.Errorf("mqtt: NewProductionPipelineMQTT: connect %s: timeout after %s", brokerURL, timeout)
+		return fmt.Errorf("mqtt: ConnectProductionPipelineMQTT: connect %s: timeout after %s", brokerURL, timeout)
 	}
-
-	dlq := NewMQTTDLQPublisher(client, dlqTopic)
-	return client, dlq, nil
 }

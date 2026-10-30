@@ -1,14 +1,30 @@
-import { useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Trophy } from 'lucide-react';
 import { EmptyState } from '@/components/feedback';
 import { useLifetimeStats } from '@/api/hooks/useAnalytics';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useAchievementCelebrationPrefs } from '@/hooks/useAchievementCelebrationPrefs';
-import { AchievementBadge } from '@/features/analytics/components/AchievementBadge';
+import { useDataState } from '@/hooks/useDataState';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { safeArray } from '@/lib/safeArray';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
+import { Caption, Text } from '@/components/ui';
+
+/**
+ * Parse an achievement `unlocked_at` ISO string into a sortable epoch-ms value.
+ * A missing or unparseable timestamp collapses to 0 (⇒ sorts oldest) so a
+ * malformed payload can never feed `NaN` into the newest-first comparator —
+ * V8 treats a `NaN` comparator result as "equal" and silently scrambles the
+ * badge-strip order.
+ */
+export function unlockedTs(unlockedAt: string | null): number {
+  if (!unlockedAt) return 0;
+  const parsed = Date.parse(unlockedAt);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 
 /**
  * RecentlyUnlockedAchievementsWidget — surfaces the user's most recently
@@ -20,42 +36,55 @@ import type { WidgetProps } from './types';
  *
  * Sort order: `unlocked_at desc`. Achievements with no `unlocked_at` (still
  * locked) are excluded entirely. Click a badge → deep-link into the lifetime
- * page with `?achievement={id}` so the deep-link logic scrolls
- * to + pulses the badge.
+ * page with `?achievement={id}` so the deep-link logic identifies the card.
  *
  * Honours `useAchievementCelebrationPrefs.showOnDashboard`: when off, the
  * widget renders an opt-out empty state instead of the badge strip so the
  * widget slot doesn't disappear from the layout (avoids surprising the user
  * with a hole in their dashboard grid).
+ *
+ * Resilience: a background-refetch failure preserves the last-known strip
+ * with shared trust/recovery instead of replacing it with an error panel.
  */
 export default function RecentlyUnlockedAchievementsWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const navigate = useNavigate();
-  const { data: vehicles } = useVehicles();
+  const { formatDate } = useDateFormat();
+  const vehiclesQuery = useVehicles();
+  const { data: vehicles } = vehiclesQuery;
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
+  const idStr = Number.isSafeInteger(id) && id > 0 ? String(id) : undefined;
   const prefs = useAchievementCelebrationPrefs();
 
+  const lifetimeQuery = useLifetimeStats(idStr);
   const {
-    data, isLoading, error,
+    data, isLoading,
     isFetching, isStale, isError, dataUpdatedAt, refetch,
-  } = useLifetimeStats(id > 0 ? String(id) : undefined);
+  } = lifetimeQuery;
+  const lifetimeState = useDataState(lifetimeQuery, {
+    partial: data !== undefined && !Array.isArray(data?.achievements),
+  });
+  const vehiclesState = useDataState(vehiclesQuery);
 
-  const isWide = size.cols >= 3;
+  const isWide = (size?.cols ?? 0) >= 3;
   const limit = isWide ? 5 : 3;
 
   const recent = useMemo(() => {
-    const all = data?.achievements ?? [];
+    const all = safeArray(data?.achievements);
     return all
       .filter(a => a.unlocked && a.unlocked_at)
-      .sort((a, b) => {
-        const ta = a.unlocked_at ? Date.parse(a.unlocked_at) : 0;
-        const tb = b.unlocked_at ? Date.parse(b.unlocked_at) : 0;
-        return tb - ta;
-      })
+      .sort((a, b) => unlockedTs(b.unlocked_at) - unlockedTs(a.unlocked_at))
       .slice(0, limit);
   }, [data?.achievements, limit]);
 
-  const title = t('widget.recentlyUnlocked.title', 'Recently Unlocked');
+  const handleRefresh = useCallback(() => {
+    if (!idStr) {
+      void vehiclesQuery.refetch();
+      return;
+    }
+    void refetch();
+  }, [idStr, vehiclesQuery.refetch, refetch]);
+
+  const title = t('widget.recentlyUnlocked.title', 'Recently unlocked');
   const icon = <Trophy className="h-3.5 w-3.5 text-amber-400" />;
 
   if (!prefs.showOnDashboard) {
@@ -78,27 +107,49 @@ export default function RecentlyUnlockedAchievementsWidget({ vehicleId, size }: 
       title={title}
       icon={icon}
       loading={isLoading}
-      error={error ? String(error) : null}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
+      dataState={idStr ? lifetimeState : vehiclesState}
+      updatedAt={idStr ? dataUpdatedAt : vehiclesQuery.dataUpdatedAt}
+      isFetching={idStr ? isFetching : vehiclesQuery.isFetching}
+      isStale={idStr ? isStale : vehiclesQuery.isStale}
+      isError={idStr ? isError : vehiclesQuery.isError}
+      onRefresh={handleRefresh}
     >
       {recent.length > 0 ? (
-        <ul className="flex flex-wrap gap-3 items-start" data-testid="recently-unlocked-list">
-          {recent.map(a => (
-            <li key={a.id}>
-              <button
-                type="button"
-                onClick={() => navigate(`/lifetime?achievement=${encodeURIComponent(a.id)}`)}
-                className="rounded-lg p-1 transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-yellow-500/50"
-                aria-label={t('achievements.viewNamed', 'View achievement: {{name}}', { name: a.name })}
+        <ul
+          className="grid grid-cols-3 gap-2"
+          data-testid="recently-unlocked-list"
+        >
+          {recent.map((achievement, index) => {
+            const timestamp = unlockedTs(achievement.unlocked_at);
+            const dateLabel = timestamp > 0
+              ? formatDate(achievement.unlocked_at)
+              : '—';
+            const name = achievement.name?.trim() || '—';
+            const icon = achievement.icon?.trim() || null;
+
+            return (
+            <li key={achievement.id || `achievement-${index}`} className="min-w-0">
+              <Link
+                to={`/lifetime?achievement=${encodeURIComponent(achievement.id)}`}
+                aria-label={t('achievements.viewNamed', 'View achievement: {{name}}', { name })}
+                className="group flex min-h-24 min-w-0 flex-col items-center rounded-lg border border-[var(--border-subtle)] px-2.5 py-2 text-center transition-colors duration-fast motion-reduce:transition-none hover:bg-[var(--surface-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
               >
-                <AchievementBadge achievement={a} size="sm" />
-              </button>
+                <span
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--semantic-warning)]/20 bg-[var(--semantic-warning)]/10 text-amber-300"
+                  aria-hidden="true"
+                >
+                  {icon || <Trophy className="h-4 w-4" />}
+                </span>
+                <Text as="span" size="sm" weight="semibold" className="mt-1 max-w-full truncate text-[var(--text-primary)]">
+                  {name}
+                </Text>
+                <Caption className="mt-0.5 block max-w-full truncate tabular-nums text-[var(--text-muted)]">
+                  {dateLabel}
+                </Caption>
+              </Link>
             </li>
-          ))}
+            );
+          })}
         </ul>
       ) : (
         <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */

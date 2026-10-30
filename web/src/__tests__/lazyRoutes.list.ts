@@ -9,7 +9,7 @@
  * dependency in tests; keeps the smoke test deterministic and the
  * failure messages grep-friendly. The `parity check` test in
  * `lazyRoutes.smoke.test.ts` keeps this list in sync with App.tsx by
- * counting `lazy(()` occurrences in the source file.
+ * parsing every lazy binding, including conditional and async loaders.
  *
  * Background: the production "L is not defined" crash on `/live` and
  * `/drives` slipped past tsc, eslint, and unit tests because the lazy
@@ -21,6 +21,18 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   name: string
   load: () => Promise<unknown>
 }> = [
+  {
+    name: 'TaskOnboardingHost',
+    load: async () => {
+      const module = await import('../features/onboarding/components/TaskOnboardingHost')
+      return { default: module.TaskOnboardingHost }
+    },
+  },
+  { name: 'MobileGridReference', load: () => import('../features/developer-reference/mobile-grid/MobileGridReferencePage') },
+  { name: 'LayoutReference', load: () => import('../features/developer-reference/layout/LayoutReferencePage') },
+  { name: 'StatReference', load: () => import('../features/developer-reference/stats/StatReferencePage') },
+  { name: 'SharedLibraryReference', load: () => import('../features/developer-reference/shared-library/SharedLibraryCompletionPage') },
+  { name: 'ConnectPage', load: () => import('../features/server/ConnectPage') },
   // Dashboard
   { name: 'Dashboard', load: () => import('../features/dashboard/pages/DashboardPage') },
   { name: 'QuickStats', load: () => import('../features/dashboard/pages/QuickStatsPage') },
@@ -30,7 +42,9 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   { name: 'Vehicles', load: () => import('../features/vehicles/pages/VehicleListPage') },
   { name: 'VehicleDetail', load: () => import('../features/vehicles/pages/VehicleDetailPage') },
   { name: 'VehicleAccess', load: () => import('../features/vehicles/pages/VehicleAccessPage') },
+  { name: 'VehicleManagement', load: () => import('../features/vehicles/pages/VehicleManagementPage') },
   { name: 'DigitalTwin', load: () => import('../features/vehicles/pages/DigitalTwinPage') },
+  { name: 'DayLog', load: () => import('../features/vehicles/pages/DayLogPage') },
 
   // Charging
   { name: 'Charging', load: () => import('../features/charging/pages/ChargingListPage') },
@@ -46,6 +60,7 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   // Trips
   { name: 'Trips', load: () => import('../features/trips/pages/TripListPage') },
   { name: 'TripDetail', load: () => import('../features/trips/pages/TripDetailPage') },
+  { name: 'Journeys', load: () => import('../features/trips/pages/JourneysPage') },
 
   // Battery & Energy
   { name: 'Energy', load: () => import('../features/battery/pages/EnergyPage') },
@@ -103,19 +118,19 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   // Automations
   { name: 'AutomationsListPage', load: () => import('../features/automations/pages/AutomationsListPage') },
   { name: 'AutomationListPage', load: () => import('../features/automations/pages/AutomationListPage') },
+  { name: 'AutomationHistoryPage', load: () => import('../features/automations/pages/AutomationHistoryPage') },
   { name: 'AutomationBuilderPage', load: () => import('../features/automations/pages/AutomationBuilderPage') },
 
   // Notifications
-  { name: 'AlertsListPage', load: () => import('../features/notifications/pages/AlertsListPage') },
   { name: 'AlertStudio', load: () => import('../features/notifications/pages/AlertStudioPage') },
   { name: 'AlertRulesPage', load: () => import('../features/notifications/pages/AlertRulesPage') },
+  { name: 'AlertPacksPage', load: () => import('../features/notifications/pages/AlertPacksPage') },
   { name: 'InboxPage', load: () => import('../features/notifications/pages/InboxPage') },
   { name: 'ArchivedPage', load: () => import('../features/notifications/pages/ArchivedPage') },
   { name: 'ChannelsPage', load: () => import('../features/notifications/pages/ChannelsPage') },
-  { name: 'WebhooksPage', load: () => import('../features/notifications/pages/WebhooksPage') },
   { name: 'BrowserNotificationsPage', load: () => import('../features/notifications/pages/BrowserNotificationsPage') },
   { name: 'QuietHoursPage', load: () => import('../features/notifications/pages/QuietHoursPage') },
-  { name: 'AuditLog', load: () => import('../features/notifications/pages/AuditLogPage') },
+  { name: 'NotificationsAudit', load: () => import('../features/notifications/pages/AuditLogPage') },
 
   // Telemetry
   { name: 'SignalExplorer', load: () => import('../features/telemetry/pages/SignalExplorerPage') },
@@ -142,6 +157,7 @@ export const LAZY_ROUTE_IMPORTS: Array<{
 
   // System
   { name: 'SystemStatus', load: () => import('../features/system/pages/SystemStatusPage') },
+  { name: 'TeslaApiUsage', load: () => import('../features/system/pages/TeslaApiUsagePage') },
   { name: 'DataExport', load: () => import('../features/system/pages/DataExportPage') },
   { name: 'ExportsPage', load: () => import('../features/exports/pages/ExportsPage') },
   { name: 'DataRepair', load: () => import('../features/system/pages/DataRepairPage') },
@@ -153,6 +169,7 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   { name: 'Roadmap', load: () => import('../features/system/pages/RoadmapPage') },
   { name: 'TeslaAccount', load: () => import('../features/system/pages/TeslaAccountPage') },
   { name: 'MyActivity', load: () => import('../features/system/pages/MyActivityPage') },
+  { name: 'ActivityTimeline', load: () => import('../features/system/pages/ActivityTimelinePage') },
 
   // Settings, onboarding, misc
   { name: 'Settings', load: () => import('../features/settings/pages/SettingsPage') },
@@ -163,8 +180,6 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   { name: 'WatchFace', load: () => import('../features/watch/pages/WatchFacePage') },
 
   // Additional routes — kept in App.tsx order so the parity counter stays honest.
-  { name: 'LegacyAlertsRedirect', load: () => import('../features/notifications/components/LegacyAlertsRedirect') },
-  { name: 'LegacyNotificationsRedirect', load: () => import('../features/notifications/components/LegacyNotificationsRedirect') },
   { name: 'LegacyAlertRulesRedirect', load: () => import('../features/notifications/components/LegacyAlertRulesRedirect') },
   { name: 'LegacyAlertStudioRedirect', load: () => import('../features/notifications/components/LegacyAlertStudioRedirect') },
   { name: 'SignalsWorkspace', load: () => import('../features/telemetry/pages/SignalsWorkspacePage') },
@@ -172,14 +187,134 @@ export const LAZY_ROUTE_IMPORTS: Array<{
   { name: 'TeslaRegion', load: () => import('../features/admin/pages/TeslaRegionPage') },
   { name: 'TeslaOrders', load: () => import('../features/admin/pages/TeslaOrdersPage') },
   { name: 'GasPriceAutoPoll', load: () => import('../features/admin/pages/GasPriceAutoPollPage') },
-  { name: 'SqlPlayground', load: () => import('../features/power-user/pages/SqlPlaygroundPage') },
-  { name: 'GrafanaPanel', load: () => import('../features/power-user/pages/GrafanaPanelPage') },
-  { name: 'Dashboards', load: () => import('../features/power-user/pages/DashboardsPage') },
+  { name: 'PowerSqlPlayground', load: () => import('../features/power-user/pages/SqlPlaygroundPage') },
+  { name: 'PowerGrafanaPanel', load: () => import('../features/power-user/pages/GrafanaPanelPage') },
+  { name: 'PowerDashboards', load: () => import('../features/power-user/pages/DashboardsPage') },
   { name: 'IncidentTimeline', load: () => import('../features/system/pages/IncidentTimelinePage') },
   { name: 'StatusApiDocs', load: () => import('../features/system/pages/StatusApiDocsPage') },
-  { name: 'Safety', load: () => import('../features/settings/pages/SafetyPage') },
+  { name: 'Help', load: () => import('../features/system/pages/HelpPage') },
+  { name: 'SafetySettingsPage', load: () => import('../features/settings/pages/SafetyPage') },
+  { name: 'FleetSetupPage', load: () => import('../features/settings/pages/FleetSetupPage') },
   { name: 'TwoFactorAuth', load: () => import('../features/settings/pages/TwoFactorAuthPage') },
   { name: 'ActiveSessions', load: () => import('../features/settings/pages/ActiveSessionsPage') },
   { name: 'Privacy', load: () => import('../features/settings/pages/PrivacyPage') },
   { name: 'SharingTrips', load: () => import('../features/sharing/pages/SharingTripsPage') },
+
+  // Phase-45 / Phase-50 admin, settings & explore surfaces — wired into
+  // App.tsx after this list was first authored. Mirrored here so the parity
+  // check in lazyRoutes.smoke.test.ts stays green and every chunk is exercised
+  // by the smoke import (the file's whole reason to exist). Kept in App.tsx
+  // order so the parity counter stays honest.
+  { name: 'DLQInspector', load: () => import('../features/admin/pages/DLQInspectorPage') },
+  { name: 'FeatureFlagsAdmin', load: () => import('../features/admin/pages/FeatureFlagsPage') },
+  { name: 'IngestXRay', load: () => import('../features/admin/pages/IngestXRayPage') },
+  { name: 'LiveSignalInspector', load: () => import('../features/admin/pages/LiveSignalInspectorPage') },
+  { name: 'SchemaDrift', load: () => import('../features/admin/pages/SchemaDriftPage') },
+  { name: 'SlowQueriesAdmin', load: () => import('../features/admin/pages/SlowQueriesPage') },
+  { name: 'VehicleCostAdmin', load: () => import('../features/admin/pages/VehicleCostPage') },
+  { name: 'DataQualityAdmin', load: () => import('../features/admin/pages/DataQualityPage') },
+  { name: 'DiskForecast', load: () => import('../features/admin/pages/DiskForecastPage') },
+  { name: 'SecretRotation', load: () => import('../features/admin/pages/SecretRotationPage') },
+  { name: 'AuditLogAdmin', load: () => import('../features/admin/pages/AuditLogPage') },
+  { name: 'GDPRExportAdmin', load: () => import('../features/admin/pages/GDPRExportPage') },
+  { name: 'Helix', load: () => import('../features/settings/pages/HelixPage') },
+  { name: 'Explore', load: () => import('../features/explore/pages/ExplorePage') },
+
+  // Pre-existing drift closed alongside the phase-51 wiring: these App.tsx
+  // lazy chunks had never been mirrored here, so the parity guard was red.
+  { name: 'TimeMachine', load: () => import('../features/vehicles/pages/TimeMachinePage') },
+  { name: 'BatteryPassport', load: () => import('../features/battery/pages/BatteryPassportPage') },
+  { name: 'DriveDNA', load: () => import('../features/driving/pages/DriveDNAPage') },
+  { name: 'WhatIf', load: () => import('../features/driving/pages/WhatIfPage') },
+  { name: 'TripLogbook', load: () => import('../features/driving/pages/TripLogbookPage') },
+  { name: 'RangeBuffer', load: () => import('../features/driving/pages/RangeBufferPage') },
+  { name: 'DrivingRhythm', load: () => import('../features/driving/pages/DrivingRhythmPage') },
+  { name: 'FSDInsights', load: () => import('../features/driving/pages/FSDInsightsPage') },
+  { name: 'SpeedSweetSpot', load: () => import('../features/driving/pages/SpeedSweetSpotPage') },
+  { name: 'ParkingAnalytics', load: () => import('../features/vehicles/pages/ParkingAnalyticsPage') },
+  { name: 'MileageBudget', load: () => import('../features/analytics/pages/MileageBudgetPage') },
+  { name: 'BatteryCare', load: () => import('../features/battery/pages/BatteryCarePage') },
+  { name: 'ChargeAdvisor', load: () => import('../features/battery/pages/ChargeAdvisorPage') },
+  { name: 'DriveCalendar', load: () => import('../features/analytics/pages/DriveCalendarPage') },
+  { name: 'Explorer', load: () => import('../features/driving/pages/ExplorerPage') },
+  { name: 'DriveCompare', load: () => import('../features/driving/pages/DriveComparePage') },
+  { name: 'EfficiencyTarget', load: () => import('../features/driving/pages/EfficiencyTargetPage') },
+  { name: 'Milestones', load: () => import('../features/analytics/pages/MilestonesPage') },
+  { name: 'ColdStart', load: () => import('../features/driving/pages/ColdStartPage') },
+  { name: 'ShareCard', load: () => import('../features/sharing/pages/ShareCardPage') },
+  { name: 'Utilization', load: () => import('../features/vehicles/pages/UtilizationPage') },
+  { name: 'Segments', load: () => import('../features/driving/pages/SegmentsPage') },
+  { name: 'CarbonIntelligence', load: () => import('../features/analytics/pages/CarbonIntelligencePage') },
+  { name: 'RemainingUsefulLife', load: () => import('../features/diagnostics/pages/RemainingUsefulLifePage') },
+
+  // Phase-51 — advanced analytics family
+  { name: 'PackCapacity', load: () => import('../features/battery/pages/PackCapacityPage') },
+  { name: 'EnergyLedger', load: () => import('../features/battery/pages/EnergyLedgerPage') },
+  { name: 'DepartureForecast', load: () => import('../features/driving/pages/DepartureForecastPage') },
+  { name: 'DriveArchetypes', load: () => import('../features/analytics/pages/DriveArchetypesPage') },
+  { name: 'FirmwareImpact', load: () => import('../features/analytics/pages/FirmwareImpactPage') },
+  { name: 'CabinThermal', load: () => import('../features/vehicle-systems/pages/CabinThermalPage') },
+  { name: 'ChargerHealth', load: () => import('../features/charging/pages/ChargerHealthPage') },
+  { name: 'NotificationHealth', load: () => import('../features/notifications/pages/NotificationHealthPage') },
+  { name: 'CommandReliability', load: () => import('../features/system/pages/CommandReliabilityPage') },
+  { name: 'SignalCorrelation', load: () => import('../features/telemetry/pages/SignalCorrelationPage') },
+
+  // Phase-52 — decision intelligence family
+  { name: 'ArrivalReliability', load: () => import('../features/driving/pages/ArrivalReliabilityPage') },
+  { name: 'DestinationTransitions', load: () => import('../features/driving/pages/DestinationTransitionsPage') },
+  { name: 'JourneyFragmentation', load: () => import('../features/driving/pages/JourneyFragmentationPage') },
+  { name: 'SeasonalEfficiency', load: () => import('../features/driving/pages/SeasonalEfficiencyPage') },
+  { name: 'ChargeInterruption', load: () => import('../features/charging/pages/ChargeInterruptionPage') },
+  { name: 'ChargerResilience', load: () => import('../features/charging/pages/ChargerResiliencePage') },
+  { name: 'ChargeDepartureAlignment', load: () => import('../features/charging/pages/ChargeDepartureAlignmentPage') },
+  { name: 'ChargingThermalTax', load: () => import('../features/charging/pages/ChargingThermalTaxPage') },
+  { name: 'CycleStress', load: () => import('../features/battery/pages/CycleStressPage') },
+  { name: 'HvacCycling', load: () => import('../features/vehicle-systems/pages/HvacCyclingPage') },
+  { name: 'ComfortConsistency', load: () => import('../features/vehicle-systems/pages/ComfortConsistencyPage') },
+  { name: 'PreconditioningEffectiveness', load: () => import('../features/vehicle-systems/pages/PreconditioningEffectivenessPage') },
+  { name: 'TireDifferentialDrift', load: () => import('../features/vehicle-systems/pages/TireDifferentialDriftPage') },
+  { name: 'SignalEntropy', load: () => import('../features/telemetry/pages/SignalEntropyPage') },
+  { name: 'SignalTrend', load: () => import('../features/telemetry/pages/SignalTrendPage') },
+  { name: 'SignalChangePoints', load: () => import('../features/telemetry/pages/SignalChangePointsPage') },
+  { name: 'SignalDeadband', load: () => import('../features/telemetry/pages/SignalDeadbandPage') },
+  { name: 'SignalMutualInformation', load: () => import('../features/telemetry/pages/SignalMutualInformationPage') },
+
+  // Differentiated local intelligence and operations
+  { name: 'RootCauseIntelligence', load: () => import('../features/diagnostics/pages/RootCauseIntelligencePage') },
+  { name: 'ServiceEvidencePack', load: () => import('../features/diagnostics/pages/ServiceEvidencePackPage') },
+  { name: 'DashcamIntelligence', load: () => import('../features/dashcam/pages/DashcamIntelligencePage') },
+  { name: 'WholeHomeEnergy', load: () => import('../features/home-energy/pages/WholeHomeEnergyPage') },
+  { name: 'ServiceIntelligence', load: () => import('../features/service-intelligence/pages/ServiceIntelligencePage') },
+  { name: 'PrivacyBenchmarks', load: () => import('../features/benchmarks/pages/PrivacyBenchmarksPage') },
+  { name: 'IntelligencePackMarketplace', load: () => import('../features/intelligence-packs/pages/IntelligencePackMarketplacePage') },
+  { name: 'WarrantyResaleVault', load: () => import('../features/resale-vault/pages/WarrantyResaleVaultPage') },
+  { name: 'FleetOperations', load: () => import('../features/fleet-ops/pages/FleetOperationsPage') },
+  { name: 'ActionCenter', load: () => import('../features/action-center/pages/ActionCenterPage') },
+  { name: 'TwinLab', load: () => import('../features/advanced-intelligence/pages/TwinLabPage') },
+  { name: 'FirmwareCanary', load: () => import('../features/advanced-intelligence/pages/FirmwareCanaryPage') },
+  { name: 'ComponentSurvival', load: () => import('../features/advanced-intelligence/pages/ComponentSurvivalPage') },
+  { name: 'RoadHazardMesh', load: () => import('../features/advanced-intelligence/pages/RoadHazardMeshPage') },
+  { name: 'BehavioralSentinel', load: () => import('../features/advanced-intelligence/pages/BehavioralSentinelPage') },
+  { name: 'ChargingForensics', load: () => import('../features/advanced-intelligence/pages/ChargingForensicsPage') },
+  { name: 'JourneyAssurance', load: () => import('../features/advanced-intelligence/pages/JourneyAssurancePage') },
+  { name: 'ChargingSiteTwin', load: () => import('../features/advanced-intelligence/pages/ChargingSiteTwinPage') },
+  { name: 'FederatedLearningStudio', load: () => import('../features/advanced-intelligence/pages/FederatedLearningStudioPage') },
+  { name: 'EmergencyResilience', load: () => import('../features/advanced-intelligence/pages/EmergencyResiliencePage') },
+  { name: 'CausalExperimentLab', load: () => import('../features/advanced-intelligence/pages/CausalExperimentationPage') },
+  { name: 'TCOOptimizer', load: () => import('../features/advanced-intelligence/pages/TCOOptimizerPage') },
+  { name: 'InsuranceTelematics', load: () => import('../features/ownership/pages/InsuranceTelematicsPage') },
+  { name: 'TariffLab', load: () => import('../features/ownership/pages/TariffLabPage') },
+  { name: 'ChargingReconciliation', load: () => import('../features/ownership/pages/ChargingReconciliationPage') },
+  { name: 'DriverAttribution', load: () => import('../features/ownership/pages/DriverAttributionPage') },
+  { name: 'WarrantyCommand', load: () => import('../features/ownership/pages/WarrantyCommandPage') },
+  { name: 'DataGovernance', load: () => import('../features/ownership/pages/DataGovernancePage') },
+  { name: 'ModelTrust', load: () => import('../features/ownership/pages/ModelTrustPage') },
+  { name: 'JurisdictionCompliance', load: () => import('../features/ownership/pages/JurisdictionCompliancePage') },
+  { name: 'ConsumablesLifecycle', load: () => import('../features/ownership/pages/ConsumablesLifecyclePage') },
+  { name: 'SubscriptionROI', load: () => import('../features/ownership/pages/SubscriptionROIPage') },
+  { name: 'PhysicsCockpit', load: () => import('../features/vehicles/pages/PhysicsCockpitPage') },
+  { name: 'TeslaPhysics', load: () => import('../features/vehicles/pages/TeslaPhysicsPage') },
+  { name: 'PhysicsLedger', load: () => import('../features/vehicles/pages/PhysicsLedgerPage') },
+  { name: 'ScienceLab', load: () => import('../features/science/pages/ScienceLabPage') },
+  { name: 'OutageAutobiography', load: () => import('../features/system/pages/OutageAutobiographyPage') },
 ]

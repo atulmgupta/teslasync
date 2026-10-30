@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { request } from '../client';
 import { safeArray } from '@/lib/safeArray';
+import { validateAnalyticalHistory } from '@/lib/analyticalHistory';
 import { INTERVALS, STALE_TIMES } from '@/lib/constants';
 import { useMutationToast } from './_toastHelpers';
 import { invalidateAndBroadcast } from '@/lib/queryBroadcast';
@@ -11,25 +12,57 @@ import type {
   BatteryHealthAnalytics,
   BatteryCellSummary,
   DegradationData,
-  EnergyFlowData,
   VampireDrainStats,
   VampireDrainEvent,
+  VampireDrainEventsResponse,
+  VampireDrainWatch,
   ProjectedRangeData,
   SleepEfficiencyData,
   TeslaEnergyHistoryEntry,
   TeslaBackupEvent,
   TeslaWCChargingEntry,
   TeslaEnergyLiveStatus,
+  SolarChargeAdvice,
   TeslaEnergySite,
   TeslaEnergySiteInfoResponse,
   TOUSettingsPayload,
 } from '@/types/energy';
 
-export function useEnergyStats(vehicleId: string | null, days = 30) {
+export type EnergyStatsWindow = number | { start: string; end?: string };
+
+/** Live-state power is already normalized to watts; EnergyRemaining has no verified unit. */
+export interface EnergyFlowSnapshot {
+  dc_charging_power_w: number | null;
+  ac_charging_power_w: number | null;
+  /** Raw stored reading, intentionally not labeled or converted to Wh/kWh. */
+  energy_remaining: number | null;
+  pack_voltage: number | null;
+  pack_current: number | null;
+  soc: number | null;
+  charge_state: string | null;
+}
+
+export function useEnergyStats(
+  vehicleId: string | null,
+  window: EnergyStatsWindow = 30,
+) {
+  const windowKey = typeof window === 'number' ? `days:${window}` : `start:${window.start}${window.end ? `:end:${window.end}` : ""}`;
+  const query = typeof window === 'number'
+    ? `days=${window}`
+    : `start=${encodeURIComponent(window.start)}${window.end ? `&end=${encodeURIComponent(window.end)}` : ""}`;
+
   return useQuery({
-    queryKey: ['energy-stats', vehicleId, days],
-    queryFn: ({ signal }) => request<EnergyStats>(`/vehicles/${vehicleId}/energy?days=${days}`, { signal }),
+    queryKey: ['energy-stats', vehicleId, windowKey],
+    queryFn: async ({ signal }) => {
+      const stats = await request<EnergyStats>(`/vehicles/${vehicleId}/energy?${query}`, { signal });
+      if (!stats || typeof stats !== 'object' || Array.isArray(stats)) {
+        throw new Error('Invalid energy history response: expected statistics');
+      }
+      validateAnalyticalHistory(stats.daily_breakdown, 'energy');
+      return stats;
+    },
     enabled: vehicleId !== null,
+    staleTime: STALE_TIMES.STANDARD,
   });
 }
 
@@ -59,11 +92,25 @@ export function useBatteryCells(vehicleId: string | null) {
   });
 }
 
-export function useBatteryHealthAnalytics(vehicleId: string | null) {
+export interface BatteryHealthWindow {
+  start: string;
+  end: string;
+}
+
+export function useBatteryHealthAnalytics(vehicleId: string | null, window?: BatteryHealthWindow) {
+  const params = new URLSearchParams({ vehicle_id: vehicleId ?? '' });
+  if (window) {
+    params.set('start', window.start);
+    params.set('end', window.end);
+  }
   return useQuery({
-    queryKey: ['battery-health-analytics', vehicleId],
-    queryFn: ({ signal }) => request<BatteryHealthAnalytics>(`/analytics/battery-health?vehicle_id=${vehicleId}`, { signal }),
+    queryKey: window
+      ? ['battery-health-analytics', vehicleId, window.start, window.end]
+      : ['battery-health-analytics', vehicleId],
+    queryFn: ({ signal }) => request<BatteryHealthAnalytics>(`/analytics/battery-health?${params.toString()}`, { signal }),
     enabled: vehicleId !== null,
+    staleTime: STALE_TIMES.ANALYTICS,
+    retry: false,
   });
 }
 
@@ -78,7 +125,7 @@ export function useBatteryDegradation(vehicleId: string | null) {
 export function useEnergyFlow(vehicleId: string | null) {
   return useQuery({
     queryKey: ['energy-flow', vehicleId],
-    queryFn: ({ signal }) => request<EnergyFlowData>(`/vehicles/${vehicleId}/energy/flow`, { signal }),
+    queryFn: ({ signal }) => request<EnergyFlowSnapshot>(`/vehicles/${vehicleId}/energy/flow`, { signal }),
     enabled: vehicleId !== null,
     refetchInterval: INTERVALS.REALTIME,
     retry: false,
@@ -86,34 +133,49 @@ export function useEnergyFlow(vehicleId: string | null) {
   });
 }
 
-/**
- * DEPRECATED. The backend `/vampire-drain/stats`
- * route was deleted alongside the `vampire_drain_events` table; this hook
- * will reliably 404 in production. Kept (not removed) because the
- * `features/dashboard` VampireDrainWidget and the legacy VampireDrainPage
- * still call it; their UI surfaces the resulting query error gracefully.
- * A future replacement should derive vampire-drain metrics from `signal_log`
- * (BatteryLevel + IdleNumberOfMinutes) and route through `useSleepEfficiency`
- * style aggregates.
- */
-export function useVampireDrainStats(vehicleId: string | null) {
+/** Fetches 90-day parked, non-charging drain statistics derived from canonical history. */
+export function useVampireDrainStats(vehicleId: string | null, staleTime: number = STALE_TIMES.STANDARD) {
   return useQuery({
     queryKey: ['vampire-drain-stats', vehicleId],
     queryFn: ({ signal }) => request<VampireDrainStats>(`/vampire-drain/stats?vehicle_id=${vehicleId}`, { signal }),
-    enabled: vehicleId !== null,
+    enabled: vehicleId !== null && vehicleId !== '',
+    staleTime,
   });
 }
 
-/**
- * DEPRECATED. See `useVampireDrainStats` for the
- * deletion rationale and migration plan. Returns 404 from the backend.
- */
+function vampireDrainEventsQuery(vehicleId: string | null, limit: number) {
+  return {
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      request<VampireDrainEventsResponse>(`/vampire-drain?vehicle_id=${vehicleId}&limit=${limit}`, { signal }),
+    enabled: vehicleId !== null && vehicleId !== '',
+  };
+}
+
+/** Preserves the drain page's 200-window envelope and historical cache identity. */
+export function useVampireDrainHistory(vehicleId: string) {
+  return useQuery({
+    ...vampireDrainEventsQuery(vehicleId, 200),
+    queryKey: ['vampire-drain-events', vehicleId],
+  });
+}
+
+/** Fetches parked, non-charging drain windows and unwraps the API envelope. */
 export function useVampireDrainEvents(vehicleId: string | null, limit = 50) {
   return useQuery({
+    ...vampireDrainEventsQuery(vehicleId, limit),
     queryKey: ['vampire-drain-events', vehicleId, limit],
-    queryFn: ({ signal }) => request<VampireDrainEvent[]>(`/vampire-drain?vehicle_id=${vehicleId}&limit=${limit}`, { signal }),
+    staleTime: STALE_TIMES.STANDARD,
+    select: (response): VampireDrainEvent[] => safeArray(response?.events),
+  });
+}
+
+/** Fetches the watchdog evaluation: status, breach streak, and diagnosis. */
+export function useVampireDrainWatch(vehicleId: string | null, threshold = 3) {
+  return useQuery({
+    queryKey: ['vampire-drain-watch', vehicleId, threshold],
+    queryFn: ({ signal }) => request<VampireDrainWatch>(`/vampire-drain/watch?vehicle_id=${vehicleId}&threshold_pct_per_day=${threshold}`, { signal }),
     enabled: vehicleId !== null,
-    select: safeArray,
+    staleTime: STALE_TIMES.STANDARD,
   });
 }
 
@@ -133,19 +195,21 @@ export function useSleepEfficiency(
   startDate?: string,
   endDate?: string,
 ) {
-  // When the caller passes an explicit start/end (canonical RangePicker
-  // window), prefer those over the rolling-from-now `days` so historical
-  // presets like `yesterday`/`lastMonth` and custom calendar picks return
-  // the actual chosen window. The `days` param is still sent for backward
-  // compatibility with backends that may not yet support start/end (and is
-  // ignored by the modern handler when start/end are present).
-  const dateParams =
-    startDate && endDate ? `&start=${startDate}&end=${endDate}` : '';
+  // Workspace callers pass exact [start, end) instants from useRangeState.
+  // Date-only callers retain the endpoint's legacy UTC calendar behavior.
+  const params = new URLSearchParams({
+    vehicle_id: vehicleId ?? '',
+    days: String(days),
+  });
+  if (startDate && endDate) {
+    params.set('start', startDate);
+    params.set('end', endDate);
+  }
   return useQuery({
     queryKey: ['sleep-efficiency', vehicleId, days, startDate ?? '', endDate ?? ''],
     queryFn: ({ signal }) =>
       request<SleepEfficiencyData>(
-        `/analytics/sleep?vehicle_id=${vehicleId}&days=${days}${dateParams}`,
+        `/analytics/sleep?${params.toString()}`,
         { signal },
       ),
     enabled: vehicleId !== null,
@@ -213,6 +277,7 @@ export function useUpdateTOUSettings() {
     mutationFn: ({ siteId, settings }: { siteId: number; settings: TOUSettingsPayload }) =>
       request(`/tesla/energy-sites/${siteId}/tou-settings`, {
         method: 'POST',
+        requiresLiveMode: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings),
       }),
@@ -375,6 +440,17 @@ export function useTeslaEnergyLiveStatus(siteId?: number) {
     queryKey: ['tesla-live-status', siteId],
     queryFn: ({ signal }) =>
       request<TeslaEnergyLiveStatus>(`/tesla/energy-sites/${siteId}/live-status`, { signal }),
+    enabled: !!siteId,
+    refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+/** Fetches the solar-surplus car-charging advice for an energy site. */
+export function useSolarChargeAdvice(siteId?: number) {
+  return useQuery({
+    queryKey: ['tesla-charge-advice', siteId],
+    queryFn: ({ signal }) =>
+      request<SolarChargeAdvice>(`/tesla/energy-sites/${siteId}/charge-advice`, { signal }),
     enabled: !!siteId,
     refetchInterval: INTERVALS.STANDARD,
   });

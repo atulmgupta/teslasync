@@ -11,9 +11,11 @@ import (
 	"time"
 
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/ev-dev-labs/teslasync/internal/adapter/teslausage"
 	"github.com/ev-dev-labs/teslasync/internal/apilog"
 	"github.com/ev-dev-labs/teslasync/internal/automation"
 	"github.com/ev-dev-labs/teslasync/internal/automation/action"
@@ -26,7 +28,10 @@ import (
 	dbnotif "github.com/ev-dev-labs/teslasync/internal/database/notification"
 	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
 	systemdb "github.com/ev-dev-labs/teslasync/internal/database/system"
+	teslabudgetdb "github.com/ev-dev-labs/teslasync/internal/database/teslabudget"
 	vehicledb "github.com/ev-dev-labs/teslasync/internal/database/vehicle"
+	healthprobe "github.com/ev-dev-labs/teslasync/internal/health"
+	automationmodel "github.com/ev-dev-labs/teslasync/internal/models/automation"
 	tsmqtt "github.com/ev-dev-labs/teslasync/internal/mqtt"
 	"github.com/ev-dev-labs/teslasync/internal/notification"
 	"github.com/ev-dev-labs/teslasync/internal/resilience"
@@ -153,6 +158,13 @@ func main() {
 
 	// ── Tesla Client ──────────────────────────────────────────────────
 	teslaClient := tesla.NewClient(cfg.Tesla)
+	teslausage.BindClient(ctx, teslaClient, db)
+	budgetPolicy := tesla.NewBudgetPolicy(cfg.Tesla.DailyBudgetUSD, cfg.Tesla.CommandReserveUSD)
+	if budgetPolicy.Enabled() {
+		teslaClient.SetRequestBudget(teslabudgetdb.New(db.Pool, budgetPolicy))
+	} else {
+		log.Warn().Msg("Tesla Fleet API request budget disabled; automation spend is unbounded")
+	}
 	log.Info().Msg("Tesla client initialised")
 
 	// ── Repositories ──────────────────────────────────────────────────
@@ -161,6 +173,7 @@ func main() {
 	vehicleRepo := vehicledb.NewVehicleRepo(db)
 	commandLogRepo := energydb.NewCommandLogRepo(db)
 	settingsRepo := settingsdb.NewSettingsRepo(db)
+	teslaClient.SetEndpointControlsReader(settingsRepo)
 	notifRepo := dbnotif.NewNotificationRepo(db)
 	varRepo := dbauto.NewAutomationVariableRepo(db)
 
@@ -293,15 +306,9 @@ func main() {
 	// ── Health Endpoint ───────────────────────────────────────────────
 	port := healthPort()
 	healthMux := http.NewServeMux()
-	healthMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.Health(r.Context()); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			fmt.Fprintf(w, `{"status":"unhealthy","error":"%s"}`, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"status":"ok"}`)
-	})
+	healthMux.Handle("/healthz", healthprobe.LivenessHandler())
+	healthMux.Handle("/readyz", healthprobe.ReadinessHandler(db))
+	healthMux.Handle("/metrics", promhttp.Handler())
 	go func() {
 		log.Info().Str("port", port).Msg("health endpoint listening")
 		if err := http.ListenAndServe(":"+port, healthMux); err != nil && err != http.ErrServerClosed {
@@ -361,15 +368,22 @@ func safePrefix(token string) string {
 	return token[:8] + "***"
 }
 
-// variableRepoAdapter wraps dbauto.AutomationVariableRepo to satisfy action.VariableRepo.
+// variableStore is the persistence surface variableRepoAdapter needs.
+// *dbauto.AutomationVariableRepo satisfies it in production; tests use a fake.
+type variableStore interface {
+	Get(ctx context.Context, key string) (*automationmodel.AutomationVariable, error)
+	Set(ctx context.Context, key, value string, vehicleID *int64) error
+}
+
+// variableRepoAdapter wraps a variableStore to satisfy action.VariableRepo.
 type variableRepoAdapter struct {
-	repo *dbauto.AutomationVariableRepo
+	repo variableStore
 }
 
 func (a *variableRepoAdapter) Get(ctx context.Context, key string) (*action.VariableEntry, error) {
 	v, err := a.repo.Get(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("get automation variable %q: %w", key, err)
 	}
 	if v == nil {
 		return nil, nil
@@ -378,7 +392,10 @@ func (a *variableRepoAdapter) Get(ctx context.Context, key string) (*action.Vari
 }
 
 func (a *variableRepoAdapter) Set(ctx context.Context, key, value string, vehicleID *int64) error {
-	return a.repo.Set(ctx, key, value, vehicleID)
+	if err := a.repo.Set(ctx, key, value, vehicleID); err != nil {
+		return fmt.Errorf("set automation variable %q: %w", key, err)
+	}
+	return nil
 }
 
 func setupLogger(level string) {

@@ -12,9 +12,14 @@ import (
 	"github.com/ev-dev-labs/teslasync/internal/api/httpx"
 	"github.com/ev-dev-labs/teslasync/internal/database"
 	chargingdb "github.com/ev-dev-labs/teslasync/internal/database/charging"
+	tesladb "github.com/ev-dev-labs/teslasync/internal/database/tesla"
+	vehicledb "github.com/ev-dev-labs/teslasync/internal/database/vehicle"
 	chargingmodel "github.com/ev-dev-labs/teslasync/internal/models/charging"
+	teslamodel "github.com/ev-dev-labs/teslasync/internal/models/tesla"
+	vehiclemodel "github.com/ev-dev-labs/teslasync/internal/models/vehicle"
 	"github.com/ev-dev-labs/teslasync/internal/signal"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel"
 )
 
 // ChargingHandler handles charging session HTTP requests.
@@ -32,10 +37,22 @@ type ChargingHandler struct {
 	charging          chargingByIDFetcher
 	state             signal.StateReader
 	live              signal.LiveStateReader
+	vehicles          vehicleVINReader
+	teslaBills        teslaBillFinder
 	forwardAuthHeader string
 	// bulkOverride lets tests substitute the bulk store without standing up a
 	// real *chargingdb.ChargingRepo. Always nil in production.
 	bulkOverride chargingBulkStore
+	// varianceOverride lets tests substitute the measured-DC aggregate and
+	// invoice summary. Always nil in production.
+	varianceOverride *varianceTestSeam
+}
+
+// varianceTestSeam bundles the BillVariance data sources for tests.
+type varianceTestSeam struct {
+	measured measuredDCSummer
+	invoiced invoicedTotalsReader
+	vin      string
 }
 
 // chargingByIDFetcher is the narrow interface needed by the migrated handlers
@@ -46,6 +63,24 @@ type chargingByIDFetcher interface {
 	GetByID(ctx context.Context, id int64) (*chargingmodel.ChargingSession, error)
 }
 
+// vehicleVINReader is the narrow VIN lookup used to match Supercharger
+// invoices onto a measured charging session. *vehicledb.VehicleRepo
+// satisfies it; tests leave it nil to skip billed overlay.
+type vehicleVINReader interface {
+	GetByID(ctx context.Context, id int64) (*vehiclemodel.Vehicle, error)
+}
+
+// teslaBillFinder locates the Tesla charging-history invoice that overlaps
+// a measured session. *tesladb.TeslaChargingHistoryRepo satisfies it.
+type teslaBillFinder interface {
+	FindBestMatch(ctx context.Context, vin string, startedAt time.Time) (*teslamodel.TeslaChargingHistoryEntry, error)
+}
+
+var (
+	_ vehicleVINReader = (*vehicledb.VehicleRepo)(nil)
+	_ teslaBillFinder  = (*tesladb.TeslaChargingHistoryRepo)(nil)
+)
+
 func NewChargingHandler(db *database.DB, state signal.StateReader, live signal.LiveStateReader) *ChargingHandler {
 	repo := chargingdb.NewChargingRepo(db)
 	return &ChargingHandler{
@@ -54,6 +89,8 @@ func NewChargingHandler(db *database.DB, state signal.StateReader, live signal.L
 		charging:     repo,
 		state:        state,
 		live:         live,
+		vehicles:     vehicledb.NewVehicleRepo(db),
+		teslaBills:   tesladb.NewTeslaChargingHistoryRepo(db),
 	}
 }
 
@@ -66,17 +103,16 @@ func (h *ChargingHandler) WithForwardAuthHeader(name string) *ChargingHandler {
 }
 
 // chargeTelemetryFieldMappings projects the signal_log change feed into the
-// legacy ChargeTelemetryReading JSON shape. Field names match the old
-// pivot-mapping signal/field pairs so the wire contract is unchanged.
-// AC/DC power is merged into a canonical "power_kw" by the
-// TelemetryReadings handler post-processing.
+// ChargeTelemetryReading response. AC/DC power remains in canonical watts
+// and is merged into power_w by the TelemetryReadings post-processing.
 var chargeTelemetryFieldMappings = []signal.FieldMapping{
 	{Signal: "BatteryLevel", Field: "battery_level"},
 	{Signal: "ChargerVoltage", Field: "voltage"},
 	{Signal: "ChargerActualCurrent", Field: "current_amps"},
-	{Signal: "ACChargingPower", Field: "power_kw"},
-	{Signal: "DCChargingPower", Field: "dc_power_kw"},
+	{Signal: "ACChargingPower", Field: "ac_power_w"},
+	{Signal: "DCChargingPower", Field: "dc_power_w"},
 	{Signal: "ACChargingEnergyIn", Field: "energy_added"},
+	{Signal: "DCChargingEnergyIn", Field: "dc_energy_wh"},
 	{Signal: "ChargeRateMilePerHour", Field: "range_added_meters_per_hour"},
 	{Signal: "BatteryHeaterOn", Field: "battery_heater_on"},
 	{Signal: "InsideTemp", Field: "inside_temp"},
@@ -85,23 +121,36 @@ var chargeTelemetryFieldMappings = []signal.FieldMapping{
 }
 
 func (h *ChargingHandler) ListByVehicle(w http.ResponseWriter, r *http.Request) {
+	ctx, span := otel.Tracer("api").Start(r.Context(), "api.charging.list")
+	defer span.End()
+
 	vehicleIDStr := r.URL.Query().Get("vehicle_id")
 	if vehicleIDStr == "" {
+		span.RecordError(fmt.Errorf("vehicle_id query parameter required"))
 		httpx.WriteError(w, http.StatusBadRequest, "vehicle_id query parameter required")
 		return
 	}
 
 	vehicleID, err := strconv.ParseInt(vehicleIDStr, 10, 64)
-	if err != nil {
+	if err != nil || vehicleID <= 0 {
+		span.RecordError(fmt.Errorf("invalid vehicle_id"))
 		httpx.WriteError(w, http.StatusBadRequest, "invalid vehicle_id")
 		return
 	}
 
 	limit, offset := apiparams.Pagination(r)
-	startTime, endTime := apiparams.ParseDateRange(r)
-	sessions, err := h.chargingRepo.GetByVehicle(r.Context(), vehicleID, limit, offset, startTime, endTime)
+	startTime, endTime, err := apiparams.ParseDateRangeValues(r.URL.Query().Get("start"), r.URL.Query().Get("end"))
 	if err != nil {
-		log.Error().Err(err).Int64("vehicleID", vehicleID).Msg("failed to list charging sessions")
+		span.RecordError(err)
+		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sessions, err := h.chargingRepo.GetByVehicle(ctx, vehicleID, limit, offset, startTime, endTime)
+	if err != nil {
+		span.RecordError(err)
+		log.Error().Err(err).Int64("vehicle_id", vehicleID).
+			Str("trace_id", span.SpanContext().TraceID().String()).
+			Msg("failed to list charging sessions")
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to list charging sessions")
 		return
 	}
@@ -111,6 +160,7 @@ func (h *ChargingHandler) ListByVehicle(w http.ResponseWriter, r *http.Request) 
 	if sessions == nil {
 		sessions = []*chargingmodel.ChargingSession{}
 	}
+	apiparams.SetPaginationHeaders(w, limit, offset, len(sessions))
 	httpx.WriteJSON(w, http.StatusOK, sessions)
 }
 
@@ -143,14 +193,14 @@ func (h *ChargingHandler) Get(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	httpx.WriteJSON(w, http.StatusOK, chargingSessionResponse(session, live))
+	httpx.WriteJSON(w, http.StatusOK, chargingSessionResponse(session, live, h.lookupTeslaBill(ctx, session)))
 }
 
 // chargingSessionResponse builds the JSON response map for a charging session,
 // including the live indicator. This preserves the original JSON field names
 // from the ChargingSession model while adding the extra "live" field.
-func chargingSessionResponse(s *chargingmodel.ChargingSession, live bool) map[string]interface{} {
-	return map[string]interface{}{
+func chargingSessionResponse(s *chargingmodel.ChargingSession, live bool, bill *teslamodel.TeslaChargingHistoryEntry) map[string]interface{} {
+	resp := map[string]interface{}{
 		"id":                    s.ID,
 		"vehicle_id":            s.VehicleID,
 		"started_at":            s.StartedAt,
@@ -172,6 +222,67 @@ func chargingSessionResponse(s *chargingmodel.ChargingSession, live bool) map[st
 		"cable_type":            s.CableType,
 		"live":                  live,
 	}
+	if s.EndedAt != nil {
+		durationS := s.EndedAt.Sub(s.StartedAt).Seconds()
+		if durationS >= 0 {
+			resp["duration_s"] = durationS
+		}
+	}
+	if bill == nil {
+		return resp
+	}
+	if bill.UsageWh != nil {
+		resp["billed_energy_wh"] = *bill.UsageWh
+	}
+	if bill.TotalDue != nil {
+		resp["billed_cost_decimal"] = *bill.TotalDue
+	}
+	if bill.CurrencyCode != nil && *bill.CurrencyCode != "" {
+		resp["billed_currency"] = *bill.CurrencyCode
+	}
+	if bill.RateBase != nil {
+		resp["billed_rate_per_kwh"] = *bill.RateBase
+	}
+	if bill.SiteLocationName != "" {
+		resp["billed_site"] = bill.SiteLocationName
+	}
+	if bill.FeeType != nil && *bill.FeeType != "" {
+		resp["billed_fee_type"] = *bill.FeeType
+	}
+	resp["billed_source"] = "tesla_charging_history"
+	return resp
+}
+
+// chargeEnergyBaselineLookback excludes the session-start telemetry batch from
+// the cumulative energy baseline. See telemetry.chargeEnergyBaselineLookback.
+const chargeEnergyBaselineLookback = time.Millisecond
+
+func chargeEnergyBaselineTime(start time.Time) time.Time {
+	if start.IsZero() {
+		return start
+	}
+	return start.Add(-chargeEnergyBaselineLookback)
+}
+
+func (h *ChargingHandler) lookupTeslaBill(ctx context.Context, session *chargingmodel.ChargingSession) *teslamodel.TeslaChargingHistoryEntry {
+	if h == nil || h.teslaBills == nil || h.vehicles == nil || session == nil {
+		return nil
+	}
+	vehicle, err := h.vehicles.GetByID(ctx, session.VehicleID)
+	if err != nil || vehicle == nil || vehicle.VIN == "" {
+		if err != nil {
+			log.Warn().Err(err).Int64("vehicle_id", session.VehicleID).
+				Msg("charging: VIN lookup failed for Tesla bill overlay")
+		}
+		return nil
+	}
+	bill, err := h.teslaBills.FindBestMatch(ctx, vehicle.VIN, session.StartedAt)
+	if err != nil {
+		log.Warn().Err(err).Int64("session_id", session.ID).
+			Msg("charging: Tesla bill match failed")
+		return nil
+	}
+	return bill
 }
 
 // enrichLiveCharge computes live values for an in-progress charging session
@@ -187,6 +298,17 @@ func (h *ChargingHandler) enrichLiveCharge(ctx context.Context, session *chargin
 		return fmt.Errorf("start snapshot at %s: %w", session.StartedAt.Format(time.RFC3339Nano), err)
 	}
 	startSnap := stateToSignalMap(startState)
+
+	energyStartSnap := startSnap
+	if energyStartAt := chargeEnergyBaselineTime(session.StartedAt); !energyStartAt.Equal(session.StartedAt) {
+		energyStartState, energyErr := h.state.State(ctx, session.VehicleID, energyStartAt)
+		if energyErr != nil {
+			log.Warn().Err(energyErr).Int64("session_id", session.ID).
+				Msg("charging: energy baseline snapshot failed; using inclusive start")
+		} else {
+			energyStartSnap = stateToSignalMap(energyStartState)
+		}
+	}
 
 	currentSnap, err := h.currentSignals(ctx, session.VehicleID)
 	if err != nil {
@@ -206,14 +328,20 @@ func (h *ChargingHandler) enrichLiveCharge(ctx context.Context, session *chargin
 		}
 	}
 
-	startEnergy, startOk := signalFloat(startSnap, "ACChargingEnergyIn")
-	currentEnergy, currentOk := signalFloat(currentSnap, "ACChargingEnergyIn")
-	if startOk && currentOk && currentEnergy > startEnergy {
-		delta := safeFloat(currentEnergy - startEnergy)
-		session.TotalEnergyAddedWh = &delta
+	for _, field := range []string{"DCChargingEnergyIn", "ACChargingEnergyIn"} {
+		startEnergy, startOK := signalFloat(energyStartSnap, field)
+		currentEnergy, currentOK := signalFloat(currentSnap, field)
+		if startOK && currentOK && currentEnergy > startEnergy {
+			delta := safeFloat(currentEnergy - startEnergy)
+			session.TotalEnergyAddedWh = &delta
+			break
+		}
 	}
 
-	if power, ok := signalFloat(currentSnap, "ACChargingPower"); ok {
+	if power, ok := signalFloat(currentSnap, "DCChargingPower"); ok && power > 0 {
+		v := safeFloat(power)
+		session.PeakPowerW = &v
+	} else if power, ok := signalFloat(currentSnap, "ACChargingPower"); ok {
 		v := safeFloat(power)
 		session.PeakPowerW = &v
 	}
@@ -268,27 +396,7 @@ func (h *ChargingHandler) TelemetryReadings(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to get telemetry")
 		return
 	}
-	rows := timelineRowsToFlat(timelineRows)
-	// Merge AC/DC power into a canonical power_kw field.
-	// DC fast-charging sessions report DCChargingPower, not ACChargingPower.
-	// Per ADR-002: if neither is present, leave power_kw as nil (not zero).
-	for _, row := range rows {
-		ac, acOk := signal.Float64(row["power_kw"])
-		dc, dcOk := signal.Float64(row["dc_power_kw"])
-		if dcOk && dc > 0 {
-			row["power_kw"] = dc
-		} else if !acOk || ac == 0 {
-			// Neither AC nor DC has a positive value — leave power_kw as-is (nil)
-		}
-		delete(row, "dc_power_kw")
-	}
-	// Rename "ts" → "created_at" to match old ChargeTelemetryReading JSON shape
-	for _, row := range rows {
-		if ts, ok := row["ts"]; ok {
-			row["created_at"] = ts
-			delete(row, "ts")
-		}
-	}
+	rows := timelineRowsToChargeRows(timelineRows)
 	httpx.WriteJSON(w, http.StatusOK, rows)
 }
 
@@ -319,15 +427,66 @@ func stateToSignalMap(s signal.State) map[string]interface{} {
 	return out
 }
 
-func timelineRowsToFlat(rows []signal.TimelineRow) []map[string]interface{} {
-	out := make([]map[string]interface{}, 0, len(rows))
-	for _, tr := range rows {
-		row := make(map[string]interface{}, len(tr.Fields)+1)
-		for k, v := range tr.Fields {
-			row[k] = v
+// chargeTelemetryRow is the typed equivalent of one flat telemetry map: the
+// ChargeTelemetryReading JSON shape (battery_level, voltage,
+// power_w, ...) with "ts" renamed to "created_at" and the intermediate
+// dc_power_w / dc_energy_wh merge inputs omitted. Fields stay `any` so a
+// missing signal still marshals as an explicit null exactly like the map
+// version did. Struct fields are declared in alphabetical JSON-key order to
+// match encoding/json's sorted map output key-for-key.
+//
+// A struct row avoids three per-row map allocations plus encoding/json's
+// per-row key sort — the dominant cost on long (48-100h) home-charging
+// sessions where this endpoint returns hundreds of thousands of rows.
+type chargeTelemetryRow struct {
+	BatteryHeaterOn any       `json:"battery_heater_on"`
+	BatteryLevel    any       `json:"battery_level"`
+	BatteryTemp     any       `json:"battery_temp"`
+	CreatedAt       time.Time `json:"created_at"`
+	CurrentAmps     any       `json:"current_amps"`
+	EnergyAdded     any       `json:"energy_added"`
+	InsideTemp      any       `json:"inside_temp"`
+	OutsideTemp     any       `json:"outside_temp"`
+	PowerW          any       `json:"power_w"`
+	RangeAdded      any       `json:"range_added_meters_per_hour"`
+	Voltage         any       `json:"voltage"`
+}
+
+// timelineRowsToChargeRows converts ordered TimelineRows into the legacy
+// flat-pivot response shape in a single pass. The signal change feed is
+// canonical W/Wh; power remains in watts through the HTTP boundary.
+// Energy retains the existing energy_added chart contract in kWh.
+// DC readings win over AC when positive; otherwise the AC value is used.
+// When neither converts, the
+// folded value passes through untouched.
+func timelineRowsToChargeRows(rows []signal.TimelineRow) []chargeTelemetryRow {
+	out := make([]chargeTelemetryRow, len(rows))
+	for i, tr := range rows {
+		f := tr.Fields
+		row := chargeTelemetryRow{
+			BatteryHeaterOn: f["battery_heater_on"],
+			BatteryLevel:    f["battery_level"],
+			BatteryTemp:     f["battery_temp"],
+			CreatedAt:       tr.Timestamp,
+			CurrentAmps:     f["current_amps"],
+			EnergyAdded:     f["energy_added"],
+			InsideTemp:      f["inside_temp"],
+			OutsideTemp:     f["outside_temp"],
+			PowerW:          f["ac_power_w"],
+			RangeAdded:      f["range_added_meters_per_hour"],
+			Voltage:         f["voltage"],
 		}
-		row["ts"] = tr.Timestamp
-		out = append(out, row)
+		if dcPowerW, ok := signal.Float64(f["dc_power_w"]); ok && dcPowerW > 0 {
+			row.PowerW = safeFloat(dcPowerW)
+		} else if acPowerW, ok := signal.Float64(f["ac_power_w"]); ok {
+			row.PowerW = safeFloat(acPowerW)
+		}
+		if dcEnergyWh, ok := signal.Float64(f["dc_energy_wh"]); ok && dcEnergyWh > 0 {
+			row.EnergyAdded = safeFloat(dcEnergyWh / 1000.0)
+		} else if acEnergyWh, ok := signal.Float64(f["energy_added"]); ok {
+			row.EnergyAdded = safeFloat(acEnergyWh / 1000.0)
+		}
+		out[i] = row
 	}
 	return out
 }

@@ -5,61 +5,96 @@ import { EmptyState } from '@/components/feedback';
 import { useTeslaChargingHistory } from '@/api/hooks/useCharging';
 import { useFormatting } from '@/hooks/useFormatting';
 import { useUnits } from '@/hooks/useUnits';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { formatDuration } from '@/lib/unitConversion';
 import { WidgetShell } from './WidgetShell';
-import { WidgetRankedList, type RankedItem } from './shared';
-import { WidgetBigNumber } from './shared';
+import { WidgetBigNumber, WidgetDetailCard, type DetailEntry } from './shared';
 import type { WidgetProps } from './types';
+import { useDataState } from '@/hooks/useDataState';
+import { knownNumber } from '@/api/dataState';
+import { safeArray } from '@/lib/safeArray';
+
+/**
+ * Parse an entry's ISO start timestamp to epoch milliseconds. A missing or
+ * unparseable value is treated as epoch 0 (ranked oldest) so the recency sort
+ * stays deterministic — a raw `new Date(bad).getTime()` yields NaN, and NaN
+ * comparisons scramble the order (and which rows survive the top-10 slice).
+ */
+function startTimeMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const ms = new Date(raw).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
 
 export default function SuperchargerHistoryWidget({ size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
   const { formatCurrency } = useFormatting();
-  const { formatEnergy } = useUnits();
+  const { formatEnergy, unitPrefs } = useUnits();
+  const { formatDateShort } = useDateFormat();
 
+  const query = useTeslaChargingHistory();
   const {
     data,
     isLoading,
-    error,
     isFetching,
     isStale,
     isError,
     dataUpdatedAt,
     refetch,
-  } = useTeslaChargingHistory();
+  } = query;
 
-  const entries = data?.entries ?? [];
+  const entries = safeArray(data?.entries);
   const summary = data?.summary;
+  const dataState = useDataState({
+    ...query,
+    data: data ?? (!isLoading && !query.isPending && !isError ? null : undefined),
+  }, {
+    provenance: 'historical', unavailable: entries.length === 0,
+    partial: entries.length > 0 && (
+      knownNumber(summary?.total_wh) == null
+      || knownNumber(summary?.total_spend) == null
+      || entries.some((entry) => knownNumber(entry.usage_wh) == null)
+    ),
+  });
   const isCompact = size.cols <= 1;
 
-  const rankedItems: RankedItem[] = useMemo(() => {
+  const detailEntries: DetailEntry[] = useMemo(() => {
     const sorted = [...entries]
-      .sort((a, b) => new Date(b.charge_start_datetime).getTime() - new Date(a.charge_start_datetime).getTime())
+      .sort((a, b) => startTimeMs(b.charge_start_datetime) - startTimeMs(a.charge_start_datetime))
       .slice(0, 10);
 
     return sorted.map((entry) => {
-      const wh = entry.usage_wh ?? 0;
-      const cost = entry.total_due ?? 0;
+      const wh = knownNumber(entry.usage_wh);
+      const cost = knownNumber(entry.total_due);
+      const startMs = startTimeMs(entry.charge_start_datetime);
+      const stopMs = entry.charge_stop_datetime ? startTimeMs(entry.charge_stop_datetime) : 0;
+      const durationS = startMs > 0 && stopMs >= startMs ? (stopMs - startMs) / 1000 : null;
+      const date = startMs > 0 ? formatDateShort(entry.charge_start_datetime) : '—';
+      const duration = durationS == null
+        ? null
+        : formatDuration(durationS, { ...unitPrefs, duration: 'min' }, { precision: 0 });
+
       return {
         id: entry.id,
         label: entry.site_location_name ?? '—',
-        value: wh,
-        formattedValue: formatEnergy(wh, { precision: 1 }),
-        badge: cost > 0
+        sublabel: duration == null ? date : `${date} · ${duration}`,
+        value: wh == null ? '—' : formatEnergy(wh, { precision: 0 }),
+        badge: cost != null
           ? { text: formatCurrency(cost), variant: 'neutral' as const }
           : undefined,
-        barColor: 'bg-yellow-400',
       };
     });
-  }, [entries, formatCurrency, formatEnergy]);
+  }, [entries, formatCurrency, formatDateShort, formatEnergy, unitPrefs]);
 
-  const totalWh = summary?.total_wh ?? 0;
-  const totalSpend = summary?.total_spend ?? 0;
+  const totalSpend = knownNumber(summary?.total_spend);
+  const totalSessions = knownNumber(summary?.total_sessions);
 
   // Compact: show 30-day Supercharger spend as big number
   if (isCompact) {
     return (
       <WidgetShell
-        loading={isLoading}
-        error={error ? String(error) : null}
+        title={t('widget.superchargerHistory.title', 'Supercharger history')}
+        dataState={dataState}
         updatedAt={dataUpdatedAt}
         isFetching={isFetching}
         isStale={isStale}
@@ -67,11 +102,12 @@ export default function SuperchargerHistoryWidget({ size }: WidgetProps) {
         onRefresh={() => refetch()}
       >
         {entries.length > 0 ? (
-          <WidgetBigNumber
-            value={totalSpend}
-            unit={t('widget.superchargerHistory.currencyUnit', '$')}
-            label={t('widget.superchargerHistory.compactLabel', '30-day Supercharger')}
-          />
+          <div role="group" aria-label={t('widget.superchargerHistory.compactLabel', '30-day Supercharger')}>
+            <WidgetBigNumber
+              value={totalSpend == null ? null : formatCurrency(totalSpend)}
+              label={t('widget.superchargerHistory.compactLabel', '30-day Supercharger')}
+            />
+          </div>
         ) : (
           <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
             icon={<Zap className="h-5 w-5" />}
@@ -86,37 +122,36 @@ export default function SuperchargerHistoryWidget({ size }: WidgetProps) {
   // Standard: list of sessions + totals
   return (
     <WidgetShell
-      title={t('widget.superchargerHistory.title', 'Supercharger History')}
-      icon={<Zap className="h-3.5 w-3.5 text-yellow-400" />}
-      loading={isLoading}
-      error={error ? String(error) : null}
+      title={t('widget.superchargerHistory.title', 'Supercharger history')}
+      icon={<Zap className="h-3.5 w-3.5 text-[var(--text-secondary)]" />}
+      dataState={dataState}
       updatedAt={dataUpdatedAt}
       isFetching={isFetching}
       isStale={isStale}
       isError={isError}
       onRefresh={() => refetch()}
+      footer={entries.length > 0 ? (
+        <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+          <span>
+            {totalSessions != null && (
+              <>
+                {t('widget.chargeCost.sessions', '{{count}} sessions', { count: totalSessions })}
+                {totalSpend != null && ' · '}
+              </>
+            )}
+            {totalSpend == null ? '—' : formatCurrency(totalSpend)}
+          </span>
+        </div>
+      ) : undefined}
     >
       {entries.length > 0 ? (
         <div className="flex flex-col gap-2 h-full">
           <div className="flex-1 min-h-0 overflow-y-auto">
-            <WidgetRankedList
-              items={rankedItems}
-              maxItems={10}
-              showBars
+            <WidgetDetailCard
+              entries={detailEntries}
               emptyMessage={t('widget.superchargerHistory.noData', 'No Supercharger sessions')}
               emptyIcon={<Zap className="h-5 w-5" />}
             />
-          </div>
-
-          {/* Totals row */}
-          <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 px-1">
-            <span className="text-xs text-[var(--text-secondary)]">
-              {t('widget.superchargerHistory.totals', '30-day totals')}
-            </span>
-            <div className="flex items-center gap-3 text-sm font-semibold tabular-nums text-[var(--text-primary)]">
-              <span>{formatEnergy(totalWh, { precision: 1 })}</span>
-              <span>{formatCurrency(totalSpend)}</span>
-            </div>
           </div>
         </div>
       ) : (

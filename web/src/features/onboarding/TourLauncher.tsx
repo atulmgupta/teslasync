@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { Check, PlayCircle, RotateCcw, Sparkles, X } from 'lucide-react'
 
-import { Modal, Button } from '@/components/ui'
+import { Modal, Button } from '@/components/ui/runtime'
+import { EmptyState } from '@/components/feedback/runtime'
 import { cn } from '@/lib/cn'
 import {
   TOUR_OPEN_LAUNCHER_EVENT,
@@ -24,21 +25,23 @@ import {
  *  - The {@link TOUR_OPEN_LAUNCHER_EVENT} CustomEvent (dispatched by the
  *    sidebar help button, the command palette command `tour.openLauncher`,
  *    and the Settings page tour card).
- *  - Direct controlled use via the `open` prop is intentionally not
- *    supported — keeping ownership of state inside this component avoids
- *    threading additional props through Layout for what is essentially a
- *    one-off modal.
+ *  - `initialOpen` retains the first request when the host loads this dialog
+ *    on demand. Subsequent events and close actions remain owned here.
  *
  * Each row exposes the tour title + one-line description, marks completed
  * tours with a check, and highlights the tour matching the current route as
  * "Recommended for this page". Starting a tour dispatches
  * {@link TOUR_START_EVENT} so Layout can promote it to active state.
  */
-export function TourLauncher() {
+export function TourLauncher({ initialOpen = false }: { initialOpen?: boolean }) {
   const { t } = useTranslation()
   const location = useLocation()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(initialOpen)
   const [, setVersionTick] = useState(0)
+
+  useEffect(() => {
+    if (initialOpen) markTourListSeen()
+  }, [initialOpen])
 
   // Listen for the global open event so any caller (palette, help button,
   // settings page) can pop the launcher without a ref.
@@ -60,26 +63,31 @@ export function TourLauncher() {
     return () => window.removeEventListener(TOUR_START_EVENT, handler as EventListener)
   }, [])
 
-  const tours = listTours()
+  // The registry is static, so derive the ordered list once. Completion state
+  // is read per-row via isTourCompleted() below, so re-renders triggered by
+  // versionTick still pick up freshly-written localStorage flags.
+  const tours = useMemo(() => listTours() ?? [], [])
 
-  const handleStart = (def: TourDefinition) => {
+  const handleStart = useCallback((def: TourDefinition) => {
     setOpen(false)
     // Defer the dispatch one tick so Layout's tour state machine sees the
     // event after the modal-close re-render settles. Without the timeout,
     // React batches the two state updates and the modal's portal can still
     // be in the DOM when the spotlight tries to query its target.
     window.setTimeout(() => dispatchTourStart(def.id), 0)
-  }
+  }, [])
 
-  const handleResetAll = () => {
+  const handleResetAll = useCallback(() => {
     resetAllTours()
     setVersionTick((n) => n + 1)
-  }
+  }, [])
+
+  const handleClose = useCallback(() => setOpen(false), [])
 
   return (
     <Modal
       open={open}
-      onClose={() => setOpen(false)}
+      onClose={handleClose}
       title={t('tour.launcher.title', 'Take a tour')}
       size="md"
     >
@@ -91,6 +99,11 @@ export function TourLauncher() {
           )}
         </p>
 
+        {tours.length === 0 ? (
+          <EmptyState /* no-action: listTours() reads the static TOURS registry (8 hardcoded tour definitions in tourRegistry.ts); there is no user action that adds or removes a tour from it. */
+            message={t('tour.launcher.empty', 'No tours are available yet.')}
+          />
+        ) : (
         <ul className="space-y-2">
           {tours.map((def) => {
             const completed = isTourCompleted(def.id, def.version)
@@ -128,7 +141,7 @@ export function TourLauncher() {
                     </h3>
                     {recommended && (
                       <span
-                        className="inline-flex items-center gap-1 rounded-md bg-[rgba(var(--theme-primary-rgb),0.12)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--theme-primary)]"
+                        className="inline-flex items-center gap-1 rounded-md bg-[rgba(var(--theme-primary-rgb),0.12)] px-1.5 py-0.5 text-2xs font-semibold tracking-wider text-[var(--theme-primary)]"
                         title={t('tour.launcher.recommendedHere', 'Recommended for this page')}
                       >
                         <Sparkles className="h-3 w-3" aria-hidden />
@@ -136,7 +149,7 @@ export function TourLauncher() {
                       </span>
                     )}
                     {completed && (
-                      <span className="rounded-md bg-emerald-300/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                      <span className="rounded-md bg-emerald-300/10 px-1.5 py-0.5 text-2xs font-semibold tracking-wider text-emerald-300">
                         {t('tour.launcher.completed', 'Completed')}
                       </span>
                     )}
@@ -169,17 +182,20 @@ export function TourLauncher() {
             )
           })}
         </ul>
+        )}
 
         <div className="flex items-center justify-between border-t border-[var(--glass-border)] pt-3">
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             onClick={handleResetAll}
-            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-primary)]"
+            className="h-auto gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden />
             {t('tour.launcher.resetAll', 'Reset all tours')}
-          </button>
-          <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleClose}>
             <X className="mr-1 h-3.5 w-3.5" aria-hidden />
             {t('tour.launcher.close', 'Close')}
           </Button>

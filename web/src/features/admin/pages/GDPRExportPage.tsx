@@ -1,271 +1,269 @@
 /**
  * GDPR Export Page — admin observability surface.
  *
- * Polls a specific export artifact by id and exposes a Download
- * button that hits the binary streaming endpoint. The id can be
+ * Looks up a persisted manifest by id with explicit refresh and exposes a
+ * browser-owned download for supported, unexpired artifacts. The id can be
  * supplied via `?id=<uuid>` so links to specific exports work.
  *
  * Backed by:
- *   GET /api/v1/admin/gdpr/exports/{id}           (artifact status)
- *   GET /api/v1/admin/gdpr/exports/{id}/download  (binary stream)
+ *   GET  admin/gdpr/exports/{id}           (persisted manifest)
+ *   GET  admin/gdpr/exports/{id}/download  (binary stream)
  *
  * See internal/handler/v1/gdpr_export_handler.go.
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
-import { HardDriveDownload, Search } from 'lucide-react';
+import { HardDriveDownload, RefreshCw } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Badge, Button, Input, CopyButton } from '@/components/ui';
-import { PanelTitle, Caption, Text } from '@/components/ui/Typography';
-import { StatCard } from '@/components/data-display';
+import { PageLayout } from '@/components/layout';
+import { GlassPanel, Button, Icon } from '@/components/ui';
+import type { StatMetric } from '@/components/data-display';
+import { AdminSummary } from '../components/operationalbrief-a-g/AdminSummary';
 import { FadeIn } from '@/components/motion';
-import { EmptyState, AlertBanner, SectionErrorBoundary } from '@/components/feedback';
+import {
+  EmptyState,
+  AlertBanner,
+  DataStateNotice,
+  QueryError,
+  SectionErrorBoundary,
+} from '@/components/feedback';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { formatBytes } from '@/lib/numberFormat';
-import { formatDateTime, formatRelative } from '@/lib/dateFormat';
 import { useGDPRExport } from '@/api/hooks/useOperatorConfidence';
+import { apiUrl } from '@/api/client';
 import { isApiError } from '@/lib/resilience';
-import type { GDPRArtifactStatus } from '@/types/admin-operator-confidence';
 
-const STATUS_VARIANT: Record<GDPRArtifactStatus, 'info' | 'success' | 'danger' | 'warning' | 'neutral'> = {
-  queued: 'info',
-  running: 'info',
-  complete: 'success',
-  failed: 'danger',
-  expired: 'warning',
-};
+import { useDateFormat } from '@/hooks/useDateFormat';
+
+import {
+  GDPRLookupPanel,
+  GDPRArtifactDetails,
+  GDPRDownloadPanel,
+  GDPRLifecyclePanel,
+} from '../components/gdpr-export';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { deriveDataState } from '@/api/dataState';
 
 export default function GDPRExportPage() {
+  const { formatBytes } = useNumberFormatting();
+  const { formatRelative } = useDateFormat();
   const { t } = useTranslation();
-  usePageTitle(t('admin.gdprExport.pageTitle', 'GDPR Export'));
+  usePageTitle(t('admin.gdprExport.pageTitle', 'GDPR export'));
 
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialId = searchParams.get('id') ?? '';
-  const [idInput, setIdInput] = useState(initialId);
-  const [activeId, setActiveId] = useState(initialId);
+  // The URL `?id=` param is the single source of truth for which artifact is
+  // shown. Deriving `activeId` from it — rather than mirroring it into a second
+  // piece of state — means a shared/bookmarked link, or a back/forward
+  // navigation that swaps `?id=` while the page stays mounted, always drives
+  // the active lookup instead of stranding the view on the id read at mount.
+  const activeId = (searchParams.get('id') ?? '').trim();
+  const [idInput, setIdInput] = useState(activeId);
 
-  // Keep URL in sync when activeId changes so refresh + share works.
+  // Re-sync the editable draft whenever the URL id changes (deep link, history
+  // navigation) so the input field mirrors the artifact currently on screen.
   useEffect(() => {
-    if (activeId && searchParams.get('id') !== activeId) {
-      setSearchParams({ id: activeId }, { replace: true });
-    }
-  }, [activeId, searchParams, setSearchParams]);
+    setIdInput(activeId);
+  }, [activeId]);
 
   const query = useGDPRExport(activeId);
-  const subsystemMissing = isApiError(query.error) && query.error.status === 503;
-  const notFound = isApiError(query.error) && query.error.status === 404;
+  const artifactState = deriveDataState(query);
+  const subsystemMissing = isApiError(artifactState.fatalError) && artifactState.fatalError.status === 503;
+  const notFound = isApiError(artifactState.fatalError) && artifactState.fatalError.status === 404;
+  const otherError = artifactState.fatalError && !subsystemMissing && !notFound;
   const artifact = query.data;
-
-  const handleLookup = () => {
-    setActiveId(idInput.trim());
-  };
-
-  const downloadUrl = artifact && artifact.status === 'complete'
-    ? `/api/v1/admin/gdpr/exports/${encodeURIComponent(artifact.id)}/download`
+  const [now, setNow] = useState(Date.now);
+  const expiry = artifact?.expires_at;
+  const expiryParts = typeof expiry === 'string'
+    ? /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(expiry)
+    : null;
+  const parsedExpiryMs = typeof expiry === 'string' ? Date.parse(expiry) : NaN;
+  const expiryMs = expiryParts
+    && Number(expiryParts[2]) >= 1 && Number(expiryParts[2]) <= 12
+    && Number(expiryParts[3]) >= 1
+    && Number(expiryParts[3]) <= new Date(Date.UTC(Number(expiryParts[1]), Number(expiryParts[2]), 0)).getUTCDate()
+    && Number.isFinite(parsedExpiryMs)
+    ? parsedExpiryMs
     : null;
 
-  return (
-    <PageContainer
-      title={t('admin.gdprExport.pageTitle', 'GDPR Export')}
-      subtitle={t(
-        'admin.gdprExport.subtitle',
-        'Look up the status of a GDPR data export by artifact id and download the bundle when it completes. Bundles expire after the configured retention window.',
-      )}
-      query={activeId ? query : undefined}
+  useEffect(() => {
+    setNow(Date.now());
+    if (!artifact) return;
+    const tick = () => setNow(Date.now());
+    const interval = window.setInterval(tick, 1_000);
+    const remaining = expiryMs == null ? 0 : expiryMs - Date.now();
+    const boundary = remaining > 0 && remaining <= 2_147_483_647
+      ? window.setTimeout(tick, remaining)
+      : undefined;
+    return () => {
+      window.clearInterval(interval);
+      window.clearTimeout(boundary);
+    };
+  }, [artifact, expiryMs]);
+
+  const { refetch } = query;
+  const handleRefresh = useCallback(() => refetch(), [refetch]);
+
+  const handleLookup = useCallback(() => {
+    const next = idInput.trim();
+    setSearchParams(next ? { id: next } : {}, { replace: true });
+  }, [idInput, setSearchParams]);
+
+  const expired = expiryMs != null && now >= expiryMs;
+  const identityMatches = typeof artifact?.id === 'string' && artifact.id === activeId && activeId !== '';
+  const availability = !artifact ? undefined
+    : !identityMatches || expiryMs == null || !artifact.storage_kind
+      ? t('admin.gdprExport.availability.unknown', 'Download eligibility unknown')
+      : expired
+        ? t('admin.gdprExport.availability.expired', 'Expired')
+        : artifact.storage_kind !== 'local_fs'
+          ? t('admin.gdprExport.availability.unsupported', 'Storage download not supported')
+          : t('admin.gdprExport.availability.eligible', 'Eligible to request download');
+  // A manifest cannot prove that the stored file still exists or will stream.
+  const downloadUrl = artifact && identityMatches && artifact.storage_kind === 'local_fs'
+    && expiryMs != null && !expired
+    ? apiUrl(`/admin/gdpr/exports/${encodeURIComponent(artifact.id)}/download`)
+    : null;
+
+  // KPI band summary state. `kpiLoading` keeps the tiles visible with
+  // skeletons while the first fetch resolves, then shows real values.
+  const kpiLoading = artifactState.status === 'initial';
+  const summaryMetrics: StatMetric[] = [
+    { metricId: 'text', occurrenceId: 'availability', label: t('admin.gdprExport.availabilityLabel', 'Download eligibility'),
+      rawValue: availability },
+    { metricId: 'text', occurrenceId: 'export-job', label: t('admin.gdprExport.exportJobLabel', 'Export job ID'), rawValue: artifact?.export_job_id },
+    { metricId: 'bytes', occurrenceId: 'bytes', label: t('admin.gdprExport.bytesLabel', 'Size'), rawValue: artifact?.byte_count,
+      display: { formatter: raw => ({ value: formatBytes(raw), unit: '' }) } },
+    { metricId: 'text', occurrenceId: 'storage', label: t('admin.gdprExport.storageLabel', 'Storage'), rawValue: artifact?.storage_kind },
+    { metricId: 'text', occurrenceId: 'created', label: t('admin.gdprExport.createdLabel', 'Created'),
+      rawValue: artifact?.created_at ? formatRelative(artifact.created_at) : undefined, context: artifact?.created_at },
+    { metricId: 'text', occurrenceId: 'expires', label: t('admin.gdprExport.expiresLabel', 'Expires'),
+      rawValue: artifact?.expires_at ? formatRelative(artifact.expires_at) : undefined, context: artifact?.expires_at },
+  ];
+
+  const actions = (
+    <Button
+      variant="ghost"
+      onClick={handleRefresh}
+      disabled={!activeId}
+      aria-label={t('admin.gdprExport.manifestRefresh', 'Refresh artifact manifest')}
+      className="min-h-11 min-w-11 shrink-0"
     >
-      <FadeIn>
-        <div className="space-y-6">
-          {subsystemMissing && (
-            <AlertBanner variant="warning" title={t('admin.subsystem.unavailableTitle', 'Subsystem unavailable')}>
-              {t(
-                'admin.gdprExport.notConfigured',
-                'GDPR export subsystem is not configured on this deployment.',
-              )}
-            </AlertBanner>
-          )}
+      <Icon icon={RefreshCw} />
+    </Button>
+  );
 
-          <GlassPanel className="p-6">
-            <PanelTitle className="mb-4">{t('admin.gdprExport.lookupTitle', 'Lookup artifact')}</PanelTitle>
-            <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-end">
-              <div className="flex-1">
-                <Input
-                  label={t('admin.gdprExport.idLabel', 'Artifact ID')}
-                  placeholder={t('admin.gdprExport.idPlaceholder', 'e.g. 8f4c…')}
-                  value={idInput}
-                  onChange={(e) => setIdInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleLookup();
-                  }}
-                />
-              </div>
-              <Button variant="primary" size="md" onClick={handleLookup} disabled={!idInput.trim()}>
-                <Search className="mr-1 h-4 w-4" />
-                {t('admin.gdprExport.lookupButton', 'Look up')}
-              </Button>
-            </div>
-            <Caption className="mt-2">
-              {t(
-                'admin.gdprExport.lookupHint',
-                'IDs come from the GDPR export queue email or the request response. The artifact polls while queued/running.',
-              )}
-            </Caption>
-          </GlassPanel>
+  return (
+    <PageLayout
+      title={t('admin.gdprExport.pageTitle', 'GDPR export')}
+      subtitle={t(
+        'admin.gdprExport.manifestSubtitle',
+        'Look up a persisted GDPR export manifest by artifact ID. Refresh explicitly to check metadata; download requests require supported storage and a valid future expiry.',
+      )}
+      secondaryActions={actions}
+      query={activeId ? query : undefined}
+      dataSources={activeId && artifactState.hasData
+        ? [{ id: 'gdpr-artifact', label: t('admin.gdprExport.resourceName', 'Export artifact'), query }]
+        : undefined}
+    >
+      <div className="min-w-0 space-y-6">
+        <FadeIn>
+          <GDPRLookupPanel idInput={idInput} onIdChange={setIdInput} onLookup={handleLookup} />
+        </FadeIn>
 
-          {!activeId && (
-            <GlassPanel className="p-6">
-              {/* no-action: the artifact-ID lookup input is immediately above this panel; this empty state only renders before submission */}
+        {subsystemMissing && (
+          <DataStateNotice
+            state="unsupported"
+            title={t('admin.subsystem.unsupportedTitle', 'Feature not supported')}
+          >
+            {t(
+              'admin.gdprExport.notConfigured',
+              'GDPR export subsystem is not configured on this deployment.',
+            )}
+          </DataStateNotice>
+        )}
+
+        {!activeId ? (
+          <FadeIn delay={0.05}>
+            <GlassPanel className="p-4 sm:p-5">
+              {/* no-action: the artifact-ID lookup input is immediately above; this empty state only renders before submission */}
               <EmptyState
-                icon={<HardDriveDownload className="h-8 w-8" />}
+                icon={<Icon icon={HardDriveDownload} size="xl" />}
                 title={t('admin.gdprExport.emptyTitle', 'No artifact selected')}
                 message={t(
-                  'admin.gdprExport.emptyMessage',
-                  'Enter an artifact ID above to look up its status. The page will keep refreshing until the export completes.',
+                  'admin.gdprExport.manifestEmptyMessage',
+                  'Enter an artifact ID above to look up its manifest. Use Refresh to check for updated metadata.',
                 )}
               />
             </GlassPanel>
-          )}
-
-          {activeId && notFound && (
-            <AlertBanner variant="danger" title={t('admin.gdprExport.notFoundTitle', 'Artifact not found')}>
-              {t(
-                'admin.gdprExport.notFoundMessage',
-                'No artifact with that id exists, or it has been purged. Check the id and try again.',
+          </FadeIn>
+        ) : notFound ? (
+          <AlertBanner
+            variant="danger"
+            title={t('admin.gdprExport.notFoundTitle', 'Artifact not found')}
+          >
+            {t(
+              'admin.gdprExport.notFoundMessage',
+              'No artifact with that id exists, or it has been purged. Check the id and try again.',
+            )}
+          </AlertBanner>
+        ) : otherError ? (
+          <GlassPanel className="p-4 sm:p-5">
+            <QueryError
+              error={artifactState.fatalError}
+              onRetry={handleRefresh}
+              resourceName={t('admin.gdprExport.resourceName', 'Export artifact')}
+            />
+          </GlassPanel>
+        ) : subsystemMissing ? null : (
+          <SectionErrorBoundary name="gdpr-export-artifact">
+            <div className="min-w-0 space-y-6">
+              {artifactState.isRefreshBlocked && !artifactState.hasData && (
+                <DataStateNotice state="partial"
+                  title={t('admin.gdprExport.lookupPausedTitle', 'Artifact lookup paused')}>
+                  {t('admin.gdprExport.lookupPausedMessage', 'The lookup is paused. No artifact result has been received; this is not an export failure or an empty result. Retry when the request can resume.')}
+                  <Button variant="ghost" onClick={handleRefresh}>{t('common.retry', 'Retry')}</Button>
+                </DataStateNotice>
               )}
-            </AlertBanner>
-          )}
+              {/* KPI band — full-width responsive summary, more columns on wide screens */}
+              <FadeIn delay={0.05}>
+                <AdminSummary metrics={summaryMetrics} testId="gdpr-export-summary"
+                  eyebrow={t('admin.gdprExport.pageTitle', 'GDPR export')}
+                  title={t('admin.gdprExport.kpis', 'Artifact summary')}
+                  description={t('admin.gdprExport.summary.manifestSource', 'Persisted manifest metadata describes only the selected export artifact, not export-job progress or file availability.')}
+                  scope={t('admin.gdprExport.summary.manifestScope', 'Selected artifact snapshot; creation, download and expiry timestamps are manifest events, not a shared analysis range.')}
+                  sourceStatus={artifactState.status === 'stale' ? 'stale' : artifactState.isRefreshing ? 'refreshing' : artifactState.status}
+                  loading={kpiLoading} />
+              </FadeIn>
 
-          {artifact && (
-            <SectionErrorBoundary name="gdpr-export-artifact">
-              <div className="space-y-6">
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                  <GlassPanel className="p-4">
-                    <Caption>{t('admin.gdprExport.statusLabel', 'Status')}</Caption>
-                    <div className="mt-2">
-                      <Badge variant={STATUS_VARIANT[artifact.status] ?? 'neutral'} size="lg">
-                        {artifact.status}
-                      </Badge>
-                    </div>
-                  </GlassPanel>
-                  <StatCard
-                    label={t('admin.gdprExport.formatLabel', 'Format')}
-                    value={artifact.format || '—'}
-                  />
-                  <StatCard
-                    label={t('admin.gdprExport.bytesLabel', 'Size')}
-                    value={artifact.bytes != null ? formatBytes(artifact.bytes) : '—'}
-                  />
-                  <StatCard
-                    label={t('admin.gdprExport.storageLabel', 'Storage')}
-                    value={artifact.storage || '—'}
-                  />
-                </div>
+              {artifact && (
+                <AlertBanner variant={downloadUrl ? 'info' : 'warning'} title={availability}>
+                  {t('admin.gdprExport.availabilityHint', 'Only local filesystem downloads are supported. Expired artifacts or unknown identity, storage or expiry do not offer a download. An eligible request can still fail if the stored bundle is missing.')}
+                </AlertBanner>
+              )}
 
-                <GlassPanel className="p-6">
-                  <PanelTitle className="mb-4">{t('admin.gdprExport.metaTitle', 'Artifact details')}</PanelTitle>
-                  <dl className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    <MetaRow label={t('admin.gdprExport.metaId', 'ID')} value={
-                      <div className="flex items-center gap-2">
-                        <span className="break-all font-mono text-sm text-[var(--text-primary)]">{artifact.id}</span>
-                        <CopyButton text={artifact.id} iconOnly variant="ghost" size="sm" />
-                      </div>
-                    } />
-                    {artifact.user_id && (
-                      <MetaRow label={t('admin.gdprExport.metaUser', 'User')} value={artifact.user_id} />
-                    )}
-                    <MetaRow
-                      label={t('admin.gdprExport.metaCreated', 'Created')}
-                      value={
-                        <>
-                          <div>{formatDateTime(artifact.created_at)}</div>
-                          <Caption>{formatRelative(artifact.created_at)}</Caption>
-                        </>
-                      }
+              {/* Detail bento — hero details span two columns, supporting panels fill the third */}
+              <FadeIn delay={0.1}>
+                <section className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-3">
+                  <GDPRArtifactDetails
+                    artifact={artifact}
+                    loading={kpiLoading}
+                    className="min-w-0 xl:col-span-2"
+                  />
+                  <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-1">
+                    <GDPRDownloadPanel
+                      artifact={artifact}
+                      downloadUrl={downloadUrl}
+                      loading={kpiLoading}
+                      className="min-w-0"
                     />
-                    {artifact.completed_at && (
-                      <MetaRow
-                        label={t('admin.gdprExport.metaCompleted', 'Completed')}
-                        value={
-                          <>
-                            <div>{formatDateTime(artifact.completed_at)}</div>
-                            <Caption>{formatRelative(artifact.completed_at)}</Caption>
-                          </>
-                        }
-                      />
-                    )}
-                    {artifact.expires_at && (
-                      <MetaRow
-                        label={t('admin.gdprExport.metaExpires', 'Expires')}
-                        value={
-                          <>
-                            <div>{formatDateTime(artifact.expires_at)}</div>
-                            <Caption>{formatRelative(artifact.expires_at)}</Caption>
-                          </>
-                        }
-                      />
-                    )}
-                    {artifact.sha256 && (
-                      <MetaRow
-                        label={t('admin.gdprExport.metaSha256', 'SHA-256')}
-                        value={
-                          <div className="flex items-center gap-2">
-                            <span className="break-all font-mono text-xs text-[var(--text-secondary)]">{artifact.sha256}</span>
-                            <CopyButton text={artifact.sha256} iconOnly variant="ghost" size="sm" />
-                          </div>
-                        }
-                      />
-                    )}
-                  </dl>
-                </GlassPanel>
-
-                {artifact.error && (
-                  <AlertBanner variant="danger" title={t('admin.gdprExport.errorTitle', 'Export failed')}>
-                    {artifact.error}
-                  </AlertBanner>
-                )}
-
-                <GlassPanel className="p-6">
-                  <PanelTitle className="mb-4">{t('admin.gdprExport.downloadTitle', 'Download')}</PanelTitle>
-                  {downloadUrl ? (
-                    <div className="flex flex-col items-start gap-3">
-                      <Text variant="bodySm">
-                        {t(
-                          'admin.gdprExport.downloadHint',
-                          'The bundle streams from the backend through this browser. The download counter is logged to the audit ledger.',
-                        )}
-                      </Text>
-                      <a href={downloadUrl} download>
-                        <Button variant="primary" size="md">
-                          <HardDriveDownload className="mr-2 h-4 w-4" />
-                          {t('admin.gdprExport.downloadButton', 'Download bundle')}
-                        </Button>
-                      </a>
-                    </div>
-                  ) : (
-                    <Caption>
-                      {artifact.status === 'queued' || artifact.status === 'running'
-                        ? t('admin.gdprExport.downloadWait', 'Download becomes available once the export completes.')
-                        : artifact.status === 'expired'
-                          ? t('admin.gdprExport.downloadExpired', 'This artifact has expired and is no longer downloadable.')
-                          : t('admin.gdprExport.downloadFailed', 'No bundle available — see the error above.')}
-                    </Caption>
-                  )}
-                </GlassPanel>
-              </div>
-            </SectionErrorBoundary>
-          )}
-        </div>
-      </FadeIn>
-    </PageContainer>
-  );
-}
-
-function MetaRow({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div>
-      <Caption>{label}</Caption>
-      <div className="text-[var(--text-primary)]">{value}</div>
-    </div>
+                    <GDPRLifecyclePanel artifact={artifact} loading={kpiLoading} now={now} className="min-w-0" />
+                  </div>
+                </section>
+              </FadeIn>
+            </div>
+          </SectionErrorBoundary>
+        )}
+      </div>
+    </PageLayout>
   );
 }

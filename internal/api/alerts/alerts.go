@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	notificationmodel "github.com/ev-dev-labs/teslasync/internal/models/notification"
 
 	alertmodel "github.com/ev-dev-labs/teslasync/internal/models/alert"
+	"github.com/ev-dev-labs/teslasync/internal/platform/httputil"
+	"github.com/ev-dev-labs/teslasync/internal/platform/validation"
 
 	"github.com/rs/zerolog/log"
 )
@@ -58,13 +59,10 @@ type AlertEventResponse struct {
 }
 
 // AlertDetailResponse is the wire shape for GET /alerts/{id}: the standard
-// AlertResponse fields plus the post-ack columns and the audit timeline.
+// AlertResponse fields plus the audit timeline.
 type AlertDetailResponse struct {
 	AlertResponse
-	AcknowledgedAt      *time.Time           `json:"acknowledged_at,omitempty"`
-	AcknowledgedBy      *string              `json:"acknowledged_by,omitempty"`
-	AcknowledgementNote *string              `json:"acknowledgement_note,omitempty"`
-	Events              []AlertEventResponse `json:"events"`
+	Events []AlertEventResponse `json:"events"`
 }
 
 // GetAlert returns a single alert with its full audit timeline.
@@ -118,7 +116,7 @@ func (h *AlertHandler) AcknowledgeAlert(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	actor := actorFromRequest(r, h.forwardAuthHeader)
+	actor := httputil.ActorIdentity(r, h.forwardAuthHeader)
 
 	updated, _, err := h.notifRepo.AcknowledgeLog(r.Context(), id, actor, note)
 	if err != nil {
@@ -161,7 +159,7 @@ func (h *AlertHandler) CommentAlert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	actor := actorFromRequest(r, h.forwardAuthHeader)
+	actor := httputil.ActorIdentity(r, h.forwardAuthHeader)
 
 	event, err := h.notifRepo.CommentOnLog(r.Context(), id, actor, note)
 	if err != nil {
@@ -203,7 +201,7 @@ func (h *AlertHandler) ReopenAlert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid alert ID")
 		return
 	}
-	actor := actorFromRequest(r, h.forwardAuthHeader)
+	actor := httputil.ActorIdentity(r, h.forwardAuthHeader)
 	updated, _, err := h.notifRepo.ReopenLog(r.Context(), id, actor)
 	if err != nil {
 		log.Error().Err(err).Int64("alert_id", id).Msg("failed to reopen alert")
@@ -244,11 +242,8 @@ func (h *AlertHandler) buildAlertDetailResponse(ctx context.Context, logRow *not
 	}
 	wire := buildAlertEventTimeline(logRow, events)
 	return &AlertDetailResponse{
-		AlertResponse:       *adapted[0],
-		AcknowledgedAt:      logRow.AcknowledgedAt,
-		AcknowledgedBy:      logRow.AcknowledgedBy,
-		AcknowledgementNote: logRow.AcknowledgementNote,
-		Events:              wire,
+		AlertResponse: *adapted[0],
+		Events:        wire,
 	}, nil
 }
 
@@ -316,7 +311,7 @@ func normalizeNote(note *string, required bool) (string, error) {
 		}
 		return "", nil
 	}
-	trimmed := strings.TrimSpace(*note)
+	trimmed := validation.TrimSpace(*note)
 	if trimmed == "" {
 		if required {
 			return "", errors.New("note is required")

@@ -1,111 +1,112 @@
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity } from 'lucide-react';
 import {
-  ChartContainer,
+  ChartLegend,
   ChartTooltip,
   AREA_DEFAULTS,
-  LineChart, Line, Legend, ReferenceLine,
+  LineChart, Line, ReferenceLine,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   useSyncedCursor, useSyncedReferenceLineX,
 } from '@/components/charts';
+import { ChartCard, ChartSummary } from '@/components/layout';
 import { chartTokens } from '@/lib/tokens';
 import { FadeIn } from '@/components/motion';
 import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import { useHiddenSeries } from '@/hooks/useHiddenSeries';
+
 import { LEGEND_STYLE } from './helpers';
 import type { ChartDataPoint, DriveStats } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 interface TemperatureSectionProps {
   chartData: ChartDataPoint[];
   stats: DriveStats;
 }
 
+/** Arithmetic mean of a numeric series, or null when the series is empty.
+ *  Mirrors the averaging `useDriveDetailData` applies to the inside/outside
+ *  series so the driver/passenger tiles stay consistent with the rest. */
+function meanOrNull(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
 export function TemperatureSection({ chartData, stats }: TemperatureSectionProps) {
+  const { fmtNumber, fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
   const { unitPrefs } = useUnits();
   const tempUnit = unitPrefs.temperature;
   const syncProps = useSyncedCursor();
   const syncedX = useSyncedReferenceLineX();
+  const hidden = useHiddenSeries('drive-detail-temperature');
 
-  const driverAvg = stats.driverTemps.length > 0
-    ? stats.driverTemps.reduce((a, b) => a + b, 0) / stats.driverTemps.length
-    : null;
-  const passengerAvg = stats.passengerTemps.length > 0
-    ? stats.passengerTemps.reduce((a, b) => a + b, 0) / stats.passengerTemps.length
-    : null;
+  const points = chartData ?? [];
+  const outsideTemps = stats.outsideTemps ?? [];
+  const insideTemps = stats.insideTemps ?? [];
+  const driverTemps = stats.driverTemps ?? [];
+  const passengerTemps = stats.passengerTemps ?? [];
+
+  const driverAvg = useMemo(() => meanOrNull(driverTemps), [driverTemps]);
+  const passengerAvg = useMemo(() => meanOrNull(passengerTemps), [passengerTemps]);
+
+  const hasChart = points.length > 1 && stats.hasAnyTemp;
 
   return (
-    <FadeIn className="h-full">
-      {/* chart-a11y:no-table dense per-sample temperature trace; min/avg stats appear above the chart in the stat tiles */}
-      <ChartContainer
+    <FadeIn>
+      {/* chart-a11y:no-table dense per-sample temperature trace; averages and climate state appear in the card summary */}
+      <ChartCard
+        summary={(
+          <ChartSummary
+            label={t('driveDetail.temperatures', 'Temperatures')}
+            items={[
+              ...[
+                { id: 'outside', label: t('driveDetail.outsideTemp', 'Outside temperature'), value: stats.avgOutsideTemp },
+                { id: 'inside', label: t('driveDetail.insideTemp', 'Inside temperature'), value: stats.avgInsideTemp },
+                { id: 'driver', label: t('driveDetail.driverTemp', 'Driver temperature'), value: driverAvg },
+                { id: 'passenger', label: t('driveDetail.passengerTemp', 'Passenger temperature'), value: passengerAvg },
+              ].map(row => ({ id: row.id, label: row.label, unit: tempUnit, value: row.value != null ? fmtNumber(row.value) : '—' })),
+              { id: 'climate', label: t('driveDetail.climate', 'Climate'), value: stats.climateStatus == null ? '—' : stats.climateStatus === 'On' ? t('driveDetail.report.climateOn', 'On') : stats.climateStatus === 'Off' ? t('driveDetail.report.climateOff', 'Off') : t('driveDetail.report.climateMostlyOff', 'Mostly off') },
+              { id: 'fan', label: t('driveDetail.fanStatus', 'Fan status'), value: stats.maxFanSpeed != null ? `${t('driveDetail.avg', 'Avg')} ${fmtInt(stats.avgFanSpeed)} · ${t('driveDetail.max', 'Max')} ${fmtInt(stats.maxFanSpeed)}` : '—' },
+            ]}
+          />
+        )}
         title={t('driveDetail.temperatures', 'Temperatures')}
-        ariaLabel={t('driveDetail.temperatures.aria', 'Inside, outside, driver and passenger temperature lines over the drive timeline')}
+        ariaLabel={t('driveDetail.temperaturesAria', 'Inside, outside, driver and passenger temperature lines over the drive timeline')}
         height={310}
-        className="h-full"
+        size="standard"
+        toolbar
+        exportable
+        empty={!hasChart}
+        emptyIcon={<Activity className="h-8 w-8 opacity-20" aria-hidden="true" />}
+        emptyMessage={t('driveDetail.noTemperatureData', 'No temperature telemetry is available for this drive.')}
+        chartKey="drive-detail-temperature"
       >
-        {chartData.length > 1 && stats.hasAnyTemp ? (
+        {hasChart ? (
           <>
-            <div className="grid grid-cols-3 gap-3 mb-3">
-              {stats.avgOutsideTemp != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.outsideTemp', 'Outside Temperature')}</p>
-                  <p className="text-sm font-bold text-blue-400">{fmtNumber(stats.avgOutsideTemp)}{tempUnit}</p>
-                </div>
-              ) : null}
-              {stats.avgInsideTemp != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.insideTemp', 'Inside Temperature')}</p>
-                  <p className="text-sm font-bold text-orange-400">{fmtNumber(stats.avgInsideTemp)}{tempUnit}</p>
-                </div>
-              ) : null}
-              {driverAvg != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.driverTemp', 'Driver Temperature')}</p>
-                  <p className="text-sm font-bold text-rose-400">{fmtNumber(driverAvg)}{tempUnit}</p>
-                </div>
-              ) : null}
-              {passengerAvg != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.passengerTemp', 'Passenger Temperature')}</p>
-                  <p className="text-sm font-bold text-purple-400">{fmtNumber(passengerAvg)}{tempUnit}</p>
-                </div>
-              ) : null}
-              {stats.climateStatus != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.climate', 'Climate')}</p>
-                  <p className={`text-sm font-bold ${stats.climateStatus === 'On' ? 'text-green-400' : 'text-[var(--text-muted)]'}`}>{stats.climateStatus}</p>
-                </div>
-              ) : null}
-              {stats.maxFanSpeed != null ? (
-                <div className="rounded-lg bg-white/[0.03] border border-white/[0.06] p-2 text-center">
-                  <p className="text-[9px] text-[var(--text-muted)]">{t('driveDetail.fanStatus', 'Fan Status')}</p>
-                  <p className="text-sm font-bold text-cyan-400">{t('driveDetail.avg', 'Avg')} {fmtInt(stats.avgFanSpeed)} · Max {stats.maxFanSpeed}</p>
-                </div>
-              ) : null}
-            </div>
-            <ResponsiveContainer width="100%" height={220}>
+            <ResponsiveContainer width="100%" height="100%">
               <LineChart
-                data={chartData}
+                data={points}
                 syncId={syncProps.syncId}
                 syncMethod={syncProps.syncMethod}
                 onMouseMove={syncProps.onMouseMove}
               >
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" strokeOpacity={0.4} />
-                <XAxis dataKey="time" tick={{ fill: 'var(--text-muted)', fontSize: 10 }} interval="preserveStartEnd" />
-                <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} />
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTokens.gridStroke} strokeOpacity={0.4} />
+                <XAxis dataKey="time" tick={{ fill: chartTokens.axisStroke, fontSize: 10 }} interval="preserveStartEnd" />
+                <YAxis tick={{ fill: chartTokens.axisStroke, fontSize: 10 }} />
                 <Tooltip content={<ChartTooltip />} />
-                <Legend wrapperStyle={LEGEND_STYLE} />
-                {stats.outsideTemps.length > 0 ? (
-                  <Line {...AREA_DEFAULTS} dataKey="outsideTemp" stroke="#3b82f6" name={`${t('driveDetail.outside', 'Outside')} ${tempUnit}`} />
+                <ChartLegend state={hidden} wrapperStyle={LEGEND_STYLE} />
+                {outsideTemps.length > 0 ? (
+                  <Line {...AREA_DEFAULTS} dataKey="outsideTemp" stroke={chartTokens.series[0]} name={`${t('driveDetail.outside', 'Outside')} ${tempUnit}`} hide={hidden.isHidden('outsideTemp')} />
                 ) : null}
-                {stats.insideTemps.length > 0 ? (
-                  <Line {...AREA_DEFAULTS} dataKey="insideTemp" stroke="#f97316" name={`${t('driveDetail.inside', 'Inside')} ${tempUnit}`} />
+                {insideTemps.length > 0 ? (
+                  <Line {...AREA_DEFAULTS} dataKey="insideTemp" stroke={chartTokens.series[2]} name={`${t('driveDetail.inside', 'Inside')} ${tempUnit}`} hide={hidden.isHidden('insideTemp')} />
                 ) : null}
-                {stats.driverTemps.length > 0 ? (
-                  <Line {...AREA_DEFAULTS} dataKey="driverTemp" stroke="#fb7185" name={`${t('driveDetail.driver', 'Driver')} ${tempUnit}`} />
+                {driverTemps.length > 0 ? (
+                  <Line {...AREA_DEFAULTS} dataKey="driverTemp" stroke={chartTokens.series[6]} name={`${t('driveDetail.driver', 'Driver')} ${tempUnit}`} hide={hidden.isHidden('driverTemp')} />
                 ) : null}
-                {stats.passengerTemps.length > 0 ? (
-                  <Line {...AREA_DEFAULTS} dataKey="passengerTemp" stroke="#a855f7" name={`${t('driveDetail.passenger', 'Passenger')} ${tempUnit}`} />
+                {passengerTemps.length > 0 ? (
+                  <Line {...AREA_DEFAULTS} dataKey="passengerTemp" stroke={chartTokens.series[4]} name={`${t('driveDetail.passenger', 'Passenger')} ${tempUnit}`} hide={hidden.isHidden('passengerTemp')} />
                 ) : null}
                 {syncedX != null && (
                   <ReferenceLine
@@ -122,11 +123,11 @@ export function TemperatureSection({ chartData, stats }: TemperatureSectionProps
           </>
         ) : (
           <div className="h-full flex flex-col items-center justify-center gap-2 text-[var(--text-muted)]">
-            <Activity className="h-8 w-8 opacity-20" />
+            <Activity className="h-8 w-8 opacity-20" aria-hidden="true" />
             <p className="text-xs">{t('driveDetail.noTemperatureData', 'No temperature telemetry is available for this drive.')}</p>
           </div>
         )}
-      </ChartContainer>
+      </ChartCard>
     </FadeIn>
   );
 }

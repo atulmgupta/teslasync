@@ -1,20 +1,22 @@
 import { useState, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import {
-  Zap, DollarSign, RefreshCw,
-  MapPin, Receipt, TrendingUp, Gauge, Download,
+  Zap, RefreshCw, MapPin, Receipt, Download, Clock,
 } from 'lucide-react';
-import { PageContainer, Grid } from '@/components/layout';
-import { GlassPanel, Button, Select, DataTable, type Column } from '@/components/ui';
-import { StatCard } from '@/components/data-display';
-import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
+import { PageLayout, LayoutCard } from '@/components/layout';
+import { Button, BUTTON_BASE, Select, DataTable, Caption, Text, Icon, type Column, type MobileDataTablePresentation } from '@/components/ui';
+import { MetricBar, type StatMetric } from '@/components/data-display';
+import { ChargingSummaryBrief } from '../components/operationalbrief-all/ChargingSummaryBrief';
+import { FadeIn } from '@/components/motion';
 import {
-  ChartContainer, ChartTooltip, ChartGradient, chartGrid, axisTickSm,
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  ChartTooltip, chartGrid, axisTickSm,
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, EmbeddedChart,
 } from '@/components/charts';
-import { EmptyState } from '@/components/feedback';
-import { SearchInput, FilterBar, ActiveFilterChips, RangePicker, type FilterChipDescriptor } from '@/components/forms';
+import { DataStateNotice, Skeleton, EmptyState, QueryError, StaleRefreshWarning, SectionErrorBoundary, OperationalWriteNotice } from '@/components/feedback';
+import { SearchInput, FilterBar, ActiveFilterChips, type FilterChipDescriptor } from '@/components/forms';
 import { useFilteredList } from '@/hooks/useFilteredList';
+import { SitePriceRadar } from '../components/SitePriceRadar';
 import { useRangeState } from '@/hooks/useRangeState';
 import { useUrlEnum, useUrlString } from '@/hooks/useUrlState';
 import {
@@ -23,158 +25,308 @@ import {
   getTeslaChargingInvoiceURL,
   type TeslaChargingHistoryEntry,
 } from '@/api/hooks/useCharging';
-import { useVehicles } from '@/api/hooks/useVehicles';
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useOperationalMode } from '@/hooks/useOperationalMode';
+import {
+  ALL_VEHICLES_VIN,
+  useVehicleVinFilter,
+} from '@/hooks/useVehicleVinFilter';
 import { useUnits } from '@/hooks/useUnits';
-import { useSettings } from '@/hooks/useSettings';
-import { useFormatting } from '@/hooks/useFormatting';
-import { formatDateTime } from '@/lib/dateFormat';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { formatCurrencyValue, currencyCodeFromSymbol } from '@/lib/currencyFormat';
-import { cn } from '@/lib/cn';
+import { useDateFormat } from '@/hooks/useDateFormat';
+import { toIsoString } from '@/lib/dateConvert';
 
-/** Compute duration in minutes between two ISO timestamps */
-function durationMinutes(start: string, stop: string | null): number | null {
+import { formatCurrencyValue } from '@/lib/currencyFormat';
+import { chartTokens, neonColorMap, typography } from '@/lib/tokens';
+import { cn } from '@/lib/cn';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useDataState } from '@/hooks/useDataState';
+import { downloadJSON } from '@/lib/csvExport';
+import { fmtNumber as formatNumber } from '@/lib/numberFormat';
+
+// Export schema is independent of displayed/hidden table columns and display units.
+function chargingExportRow(row: TeslaChargingHistoryEntry) {
+  return {
+    date: row.charge_start_datetime,
+    location: row.site_location_name ?? '',
+    duration_minutes: durationMinutes(row.charge_start_datetime, row.charge_stop_datetime),
+    energy_wh: recordedNumber(row.usage_wh),
+    cost: recordedNumber(row.total_due),
+    currency: row.currency_code ?? '',
+    rate_base: recordedNumber(row.rate_base),
+    pricing_type: row.pricing_type ?? '',
+    invoice_id: row.invoice_content_id ?? '',
+  };
+}
+
+/** Compute duration in minutes between two ISO timestamps. */
+export function durationMinutes(start: string, stop: string | null): number | null {
   if (!stop) return null;
   const ms = new Date(stop).getTime() - new Date(start).getTime();
-  return ms > 0 ? Math.round(ms / 60_000) : null;
+  return Number.isFinite(ms) && ms >= 0 ? ms / 60_000 : null;
 }
 
-/** Format duration in minutes to "Xh Ym" */
-function formatDurationMinutes(minutes: number | null): string {
-  if (minutes == null) return '—';
+function recordedNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function sourceCurrency(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+interface RecordedAggregate {
+  total: number | null;
+  recordedTotal: number | null;
+  missingCount: number;
+}
+
+function aggregateRecorded(values: (number | null)[]): RecordedAggregate {
+  const known = values.filter((value): value is number => value !== null);
+  const sum = known.reduce((total, value) => total + value, 0);
+  const recordedTotal = known.length > 0 ? recordedNumber(sum) : null;
+  return {
+    total: known.length === values.length ? recordedTotal : null,
+    recordedTotal,
+    missingCount: values.length - known.length,
+  };
+}
+
+/** Format duration in minutes to "Xh Ym". */
+export function formatDurationMinutes(minutes: number | null, t?: TFunction, locale?: string): string {
+  if (minutes == null || !Number.isFinite(minutes) || minutes < 0) return '—';
   const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
+  const m = Number((minutes % 60).toFixed(2));
+  const hours = formatNumber(h, 0, locale);
+  const minuteDigits = String(m).split('.')[1]?.length ?? 0;
+  const mins = formatNumber(m, minuteDigits, locale);
+  if (h > 0) return t
+    ? t('tesla_charging.durationHoursMinutes', '{{hours}}h {{minutes}}m', { hours, minutes: mins })
+    : `${hours}h ${mins}m`;
+  return t
+    ? t('tesla_charging.durationMinutes', '{{minutes}}m', { minutes: mins })
+    : `${mins}m`;
 }
 
-/** Aggregate entries by month for the spending chart */
-function buildMonthlySpending(entries: TeslaChargingHistoryEntry[]): { month: string; total: number }[] {
-  const map = new Map<string, number>();
+/** Keep monthly evidence in its source denomination; unknown is never a preferred currency. */
+export function buildMonthlySpending(entries: TeslaChargingHistoryEntry[]): (RecordedAggregate & { month: string; currency: string | null; count: number })[] {
+  const map = new Map<string, { month: string; currency: string | null; values: (number | null)[] }>();
   for (const e of entries) {
     const d = new Date(e.charge_start_datetime);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    map.set(key, (map.get(key) ?? 0) + (e.total_due ?? 0));
+    // Skip unparseable timestamps so a malformed row can't leak a bogus
+    // "NaN-NaN" bucket onto the chart's X-axis.
+    if (Number.isNaN(d.getTime())) continue;
+    const month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const currency = sourceCurrency(e.currency_code);
+    const key = JSON.stringify([month, currency]);
+    const bucket = map.get(key) ?? { month, currency, values: [] };
+    bucket.values.push(recordedNumber(e.total_due));
+    map.set(key, bucket);
   }
   return Array.from(map.entries())
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([month, total]) => ({ month, total }));
+    .map(([, { month, currency, values }]) => ({ month, currency, count: values.length, ...aggregateRecorded(values) }));
 }
 
-const gridCols = { default: 1, sm: 2, lg: 4 } as const;
+export interface LocationRollup {
+  name: string;
+  currency: string | null;
+  total: number | null;
+  recordedTotal: number | null;
+  missingCount: number;
+  energyWh: number | null;
+  recordedEnergyWh: number | null;
+  missingEnergyCount: number;
+  count: number;
+}
+
+/** Rank source-denominated spending within each denomination, never across currencies. */
+export function buildTopLocations(entries: TeslaChargingHistoryEntry[]): LocationRollup[] {
+  const map = new Map<string, TeslaChargingHistoryEntry[]>();
+  for (const e of entries) {
+    const name = e.site_location_name || '—';
+    const key = JSON.stringify([name, sourceCurrency(e.currency_code)]);
+    const rows = map.get(key) ?? [];
+    rows.push(e);
+    map.set(key, rows);
+  }
+  return Array.from(map, ([, rows]) => {
+    const name = rows[0].site_location_name || '—';
+    const currency = sourceCurrency(rows[0].currency_code);
+    const spending = aggregateRecorded(rows.map(row => recordedNumber(row.total_due)));
+    const energy = aggregateRecorded(rows.map(row => recordedNumber(row.usage_wh)));
+    return { name, currency, ...spending, energyWh: energy.total, recordedEnergyWh: energy.recordedTotal,
+      missingEnergyCount: energy.missingCount, count: rows.length };
+  })
+    .sort((a, b) => (a.currency ?? '').localeCompare(b.currency ?? '')
+      || (a.recordedTotal === null ? (b.recordedTotal === null ? 0 : 1)
+        : b.recordedTotal === null ? -1 : b.recordedTotal - a.recordedTotal));
+}
 
 export default function TeslaChargingHistoryPage() {
+  const { formatDateTime } = useDateFormat();
+  const historyExportFilename = `tesla-charging-history-${(toIsoString(new Date()) ?? '').slice(0, 10)}`;
+  const { fmtNumber, fmtInt, precision, locale } = useNumberFormatting();
   const { t } = useTranslation();
+  const formatChargingDuration = useCallback(
+    (minutes: number | null) => formatDurationMinutes(minutes, t, locale),
+    [t, locale],
+  );
+  const { canWrite, writeBlockReason } = useOperationalMode();
   const { formatEnergy } = useUnits();
-  const { settings, locale } = useSettings();
-  const { formatCurrency } = useFormatting();
-  const userCurrency = currencyCodeFromSymbol(settings.currency_symbol);
-  usePageTitle(t('tesla_charging.title', 'Tesla Charging History'));
+  const formatSourceAmount = useCallback((amount: number | null, currency: string | null) => {
+    if (amount === null) return '—';
+    return currency === null
+      ? `${fmtNumber(amount)} · —`
+      : formatCurrencyValue(amount, currency, locale, precision, { useGrouping: true });
+  }, [fmtNumber, locale, precision]);
+  usePageTitle(t('tesla_charging.title', 'Tesla charging history'));
 
-  const { data: vehicles } = useVehicles();
-  // VIN filter, sort, and search persist in the URL.
-  const [selectedVin, setSelectedVin] = useUrlString('vin', '');
-  const { data: response, isLoading, error } = useTeslaChargingHistory(selectedVin || undefined);
+  const {
+    queryVin,
+    allVehicles,
+    scopeReady,
+    isResolving: vehiclesLoading,
+    vehiclesState,
+    selectedVin,
+    setSelectedVin,
+    vehicles,
+  } = useVehicleVinFilter();
+  const scopeEnabled = scopeReady && (allVehicles || !vehiclesState.isRefreshBlocked);
+  const historyQuery = useTeslaChargingHistory(queryVin, { enabled: scopeEnabled });
+  const {
+    isLoading: historyLoading,
+    refetch,
+  } = historyQuery;
+  const response = scopeReady ? historyQuery.data : undefined;
+  const historyState = useDataState(scopeReady ? historyQuery : {}, { provenance: 'historical' });
+  const error = historyState.fatalError;
+  const isLoading = (!scopeReady && vehiclesLoading) || (scopeEnabled && historyLoading);
   const refreshMutation = useRefreshTeslaChargingHistory();
 
-  const allEntries = response?.entries ?? [];
-  // Range filter (client-side) on charge_start_datetime.
-  const { start, end, setRange } = useRangeState({
+  const allEntries = useMemo(() => response?.entries ?? [], [response?.entries]);
+  // The read hook still lacks server bounds; retain its lifetime summary
+  // while using the workspace's precise window for the loaded-record view.
+  const { startInstant, endInstantExclusive, setPreset } = useRangeState({
     persistKey: 'tesla-charging-history.range',
     defaultPresetId: 'all',
   });
   const entries = useMemo(() => {
     if (!allEntries.length) return allEntries;
-    const startMs = new Date(`${start}T00:00:00`).getTime();
-    const endMs = new Date(`${end}T23:59:59.999`).getTime();
+    const startMs = new Date(startInstant).getTime();
+    const endMs = new Date(endInstantExclusive).getTime();
     return allEntries.filter((e) => {
       if (!e.charge_start_datetime) return false;
-      const t = new Date(e.charge_start_datetime).getTime();
-      return t >= startMs && t <= endMs;
+      const ts = new Date(e.charge_start_datetime).getTime();
+      return ts >= startMs && ts < endMs;
     });
-  }, [allEntries, start, end]);
+  }, [allEntries, startInstant, endInstantExclusive]);
   const summary = response?.summary ?? { total_sessions: 0, total_wh: null, total_spend: null, avg_cost_per_kwh: null };
 
+  // Derived all-time KPIs (match the server summary's all-time scope).
+  const durationAggregate = useMemo(
+    () => aggregateRecorded(allEntries.map(e => durationMinutes(e.charge_start_datetime, e.charge_stop_datetime))),
+    [allEntries],
+  );
+  const sitesVisited = useMemo(
+    () => new Set(allEntries.map((e) => e.site_location_name).filter(Boolean)).size,
+    [allEntries],
+  );
+
   const vehicleOptions = useMemo(() => {
-    const opts = [{ value: '', label: t('tesla_charging.allVehicles', 'All Vehicles') }];
-    for (const v of vehicles ?? []) {
+    const opts = [{
+      value: ALL_VEHICLES_VIN,
+      label: t('tesla_charging.allVehicles', 'All vehicles'),
+    }];
+    for (const v of vehicles) {
       opts.push({ value: v.vin, label: `${v.display_name} (${v.vin.slice(-6)})` });
     }
     return opts;
   }, [vehicles, t]);
 
-  const monthlyData = useMemo(() => buildMonthlySpending(entries), [entries]);
+  const monthlyData = useMemo(() => buildMonthlySpending(entries).map(bucket => ({
+    ...bucket, label: `${bucket.month} · ${bucket.currency ?? '—'}`,
+  })), [entries]);
+  const spendingEvidence = useMemo(() => buildTopLocations(allEntries), [allEntries]);
+  const topLocations = useMemo(() => buildTopLocations(entries), [entries]);
 
   const handleRefresh = () => {
-    refreshMutation.mutate(selectedVin ? { vin: selectedVin } : undefined);
+    if (!canWrite || !scopeEnabled || historyState.isRefreshBlocked || refreshMutation.isPending) return;
+    refreshMutation.mutate(queryVin ? { vin: queryVin } : undefined);
   };
 
   const columns: Column<TeslaChargingHistoryEntry>[] = useMemo(() => [
     {
       key: 'date',
+      filterValue: (row) => row.charge_start_datetime ?? null,
+      filterValueLabel: (_, row) => formatDateTime(row.charge_start_datetime),
       header: t('tesla_charging.col.date', 'Date'),
       render: (row) => (
-        <span className="text-sm text-[var(--text-primary)]">{formatDateTime(row.charge_start_datetime)}</span>
+        <Text variant="body">{formatDateTime(row.charge_start_datetime)}</Text>
       ),
       sortable: true,
       visibleOnMobile: true,
     },
     {
       key: 'location',
+      filterValue: (row) => row.site_location_name || null,
       header: t('tesla_charging.col.location', 'Location'),
       render: (row) => (
         <div className="flex items-center gap-1.5">
-          <MapPin className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-          <span className="text-sm text-[var(--text-primary)] truncate max-w-[200px]">
+          <Icon icon={MapPin} size="sm" className={typography.color.muted} />
+          <Text variant="body" className="min-w-0 break-words">
             {row.site_location_name || '—'}
-          </span>
+          </Text>
         </div>
       ),
       visibleOnMobile: true,
     },
     {
       key: 'duration',
+      align: 'right',
       header: t('tesla_charging.col.duration', 'Duration'),
       render: (row) => (
-        <span className="text-sm text-[var(--text-primary)]">
-          {formatDurationMinutes(durationMinutes(row.charge_start_datetime, row.charge_stop_datetime))}
-        </span>
+        <Text variant="body">
+          {formatChargingDuration(durationMinutes(row.charge_start_datetime, row.charge_stop_datetime))}
+        </Text>
       ),
     },
     {
       key: 'energy',
+      align: 'right',
+      filterValue: (row) => recordedNumber(row.usage_wh),
+      filterValueLabel: (_, row) => recordedNumber(row.usage_wh) != null ? formatEnergy(row.usage_wh!) : '—',
       header: t('tesla_charging.col.energy', 'Energy'),
       render: (row) => (
-        <span className="text-sm font-medium text-cyan-400">
-          {row.usage_wh != null ? formatEnergy(row.usage_wh, { precision: 1 }) : '—'}
-        </span>
+        <Text variant="body" className="tabular-nums">
+          {recordedNumber(row.usage_wh) != null ? formatEnergy(row.usage_wh!) : '—'}
+        </Text>
       ),
       sortable: true,
       visibleOnMobile: true,
     },
     {
       key: 'cost',
+      align: 'right',
+      filterValue: (row) => recordedNumber(row.total_due) == null ? null : JSON.stringify([sourceCurrency(row.currency_code), row.total_due]),
+      filterValueLabel: (_, row) => formatSourceAmount(recordedNumber(row.total_due), sourceCurrency(row.currency_code)),
       header: t('tesla_charging.col.cost_decimal', 'Cost'),
       render: (row) => (
-        <span className="text-sm font-medium text-emerald-400">
-          {row.total_due != null
-            ? formatCurrencyValue(row.total_due, row.currency_code ?? userCurrency, locale, 2, { useGrouping: true })
-            : '—'}
-        </span>
+        <Text variant="body" className="tabular-nums">
+          {formatSourceAmount(recordedNumber(row.total_due), sourceCurrency(row.currency_code))}
+        </Text>
       ),
       sortable: true,
       visibleOnMobile: true,
     },
     {
       key: 'rate',
+      align: 'right',
       header: t('tesla_charging.col.rate', 'Rate'),
       render: (row) => (
-        <span className="text-sm text-[var(--text-secondary)]">
-          {row.rate_base != null
-            ? `${fmtNumber(row.rate_base, 3)}/${row.pricing_type ?? 'kWh'}`
+        <Text size="sm" color="secondary">
+          {recordedNumber(row.rate_base) != null
+            ? `${fmtNumber(row.rate_base!)}/${row.pricing_type ?? 'kWh'}`
             : '—'}
-        </span>
+        </Text>
       ),
       defaultVisible: false,
     },
@@ -182,25 +334,40 @@ export default function TeslaChargingHistoryPage() {
       key: 'invoice',
       header: t('tesla_charging.col.invoice', 'Invoice'),
       render: (row) => (
-        <span className="text-sm">
+        <Text size="sm">
           {row.has_invoice && row.invoice_content_id ? (
             <a
               href={getTeslaChargingInvoiceURL(row.invoice_content_id)}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-300 transition-colors"
-              title={t('tesla_charging.downloadInvoice', 'Download invoice')}
+              className={cn(BUTTON_BASE, 'min-h-11 min-w-11 px-2 hover:underline', neonColorMap.cyan.text)}
+              aria-label={t('tesla_charging.downloadInvoice', 'Download invoice')}
             >
-              <Download className="h-3.5 w-3.5" />
-              <span className="text-xs">{t('charging.invoice', 'Invoice')}</span>
+              <Icon icon={Download} size="sm" />
+              <Text as="span" variant="bodySm" className="text-inherit">{t('charging.invoice', 'Invoice')}</Text>
             </a>
           ) : (
-            <span className="text-[var(--text-muted)]">—</span>
+            <Text color="muted">—</Text>
           )}
-        </span>
+        </Text>
       ),
     },
-  ], [formatEnergy, t]);
+  ], [formatDateTime, formatEnergy, t, formatSourceAmount, fmtNumber, formatChargingDuration]);
+
+  const mobilePresentation = useMemo<MobileDataTablePresentation<TeslaChargingHistoryEntry>>(() => ({
+    roles: { location: 'title', cost: 'primary', date: 'meta', energy: 'meta', duration: 'meta' },
+    displayValue: (row, key) => {
+      switch (key) {
+        case 'location': return row.site_location_name || '—';
+        case 'date': return formatDateTime(row.charge_start_datetime);
+        case 'duration': return formatChargingDuration(durationMinutes(row.charge_start_datetime, row.charge_stop_datetime));
+        case 'energy': return recordedNumber(row.usage_wh) == null ? null : formatEnergy(row.usage_wh!);
+        case 'cost': return recordedNumber(row.total_due) == null ? null : formatSourceAmount(recordedNumber(row.total_due), sourceCurrency(row.currency_code));
+        case 'rate': return recordedNumber(row.rate_base) == null ? null : `${fmtNumber(row.rate_base!)}/${row.pricing_type ?? 'kWh'}`;
+        default: return null;
+      }
+    },
+  }), [formatDateTime, formatEnergy, formatSourceAmount, fmtNumber, formatChargingDuration]);
 
   const [sortKey, setSortKey] = useUrlEnum<'date' | 'energy' | 'cost'>(
     'sort',
@@ -220,16 +387,21 @@ export default function TeslaChargingHistoryPage() {
   const sortedEntries = useMemo(() => {
     const sorted = [...filteredEntries];
     sorted.sort((a, b) => {
+      if (sortKey !== 'date') {
+        if (sortKey === 'cost') {
+          const currencyOrder = (sourceCurrency(a.currency_code) ?? '').localeCompare(sourceCurrency(b.currency_code) ?? '');
+          if (currencyOrder !== 0) return currencyOrder;
+        }
+        const left = recordedNumber(sortKey === 'energy' ? a.usage_wh : a.total_due);
+        const right = recordedNumber(sortKey === 'energy' ? b.usage_wh : b.total_due);
+        if (left === null) return right === null ? 0 : 1;
+        if (right === null) return -1;
+        return sortDir === 'desc' ? right - left : left - right;
+      }
       let cmp = 0;
       switch (sortKey) {
         case 'date':
           cmp = a.charge_start_datetime.localeCompare(b.charge_start_datetime);
-          break;
-        case 'energy':
-          cmp = (a.usage_wh ?? 0) - (b.usage_wh ?? 0);
-          break;
-        case 'cost':
-          cmp = (a.total_due ?? 0) - (b.total_due ?? 0);
           break;
         default:
           cmp = a.charge_start_datetime.localeCompare(b.charge_start_datetime);
@@ -240,176 +412,318 @@ export default function TeslaChargingHistoryPage() {
   }, [filteredEntries, sortKey, sortDir]);
 
   const handleSort = (key: string) => {
+    if (key !== 'date' && key !== 'energy' && key !== 'cost') return;
     if (sortKey === key) {
       setSortDir(d => d === 'asc' ? 'desc' : 'asc');
     } else {
-      // Cast safely — DataTable column keys map 1:1 to our allowed sort keys.
-      setSortKey(key as 'date' | 'energy' | 'cost');
+      setSortKey(key);
       setSortDir('desc');
     }
   };
 
-  // CSV export of selected charging sessions. We pick the same fields the
-  // DataTable shows so users get a self-explanatory file.
   const exportSelectedCsv = useCallback(
-    (rows: TeslaChargingHistoryEntry[]) => {
+    (rows: readonly TeslaChargingHistoryEntry[], filename = `tesla-charging-${new Date().toISOString().slice(0, 10)}.csv`) => {
       if (rows.length === 0) return;
-      const header = [
-        'date', 'location', 'duration_minutes', 'energy_wh',
-        'cost', 'currency', 'rate_base', 'pricing_type', 'invoice_id',
-      ];
+      const mappedRows = rows.map(chargingExportRow);
+      const header = Object.keys(mappedRows[0]);
       const csvLines = [header.join(',')];
-      for (const r of rows) {
-        const dur = durationMinutes(r.charge_start_datetime, r.charge_stop_datetime);
-        const fields = [
-          r.charge_start_datetime,
-          (r.site_location_name ?? '').replace(/[",\n]/g, ' '),
-          dur != null ? String(dur) : '',
-          r.usage_wh != null ? String(r.usage_wh) : '',
-          r.total_due != null ? String(r.total_due) : '',
-          r.currency_code ?? '',
-          r.rate_base != null ? String(r.rate_base) : '',
-          r.pricing_type ?? '',
-          r.invoice_content_id ?? '',
-        ];
-        csvLines.push(fields.map(f => `"${String(f).replace(/"/g, '""')}"`).join(','));
+      for (const row of mappedRows) {
+        csvLines.push(Object.values(row).map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(','));
       }
       const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `tesla-charging-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
     },
     [],
   );
 
+  const lastSyncedAt = entries[0]?.fetched_at ?? null;
+  const firstLoading = isLoading && !historyState.hasData;
+  const unavailableMessage = t('tesla_charging.sourceUnavailable', 'Tesla charging history has not loaded. Retry this source or reconnect to continue.');
+  const prerequisiteMessage = vehiclesState.isRefreshBlocked
+    ? t('dataSources.status.paused', 'Refresh paused')
+    : t('tesla_charging.selectVehicle', 'Select vehicle');
+  const lifetimeEmpty = scopeEnabled && historyState.status === 'ok'
+    && Array.isArray(response?.entries)
+    && allEntries.length === 0 && response?.summary?.total_sessions === 0;
+  const rangeEmpty = allEntries.length > 0 && entries.length === 0;
+  const emptyMessage = !scopeEnabled
+    ? prerequisiteMessage
+    : lifetimeEmpty
+    ? t('charging.list.empty', 'No charging sessions yet')
+    : rangeEmpty
+      ? t('charging.curve.modernization.noSessionsTitle', 'No sessions in this range')
+      : unavailableMessage;
+  const scopeRecovery = !scopeEnabled
+    ? vehiclesState.retry && !vehiclesState.isRefreshBlocked
+      ? { label: t('common.retry', 'Retry'), onClick: vehiclesState.retry }
+      : undefined
+    : rangeEmpty
+    ? { label: t('common.allTime', 'All time'), onClick: () => setPreset('all') }
+    : lifetimeEmpty && queryVin
+      ? { label: t('tesla_charging.allVehicles', 'All vehicles'), onClick: () => setSelectedVin(ALL_VEHICLES_VIN) }
+      : !lifetimeEmpty
+        ? { label: t('common.retry', 'Retry'), onClick: () => { void refetch(); } }
+        : undefined;
+  const summaryMetrics: StatMetric[] = [
+    { metricId: 'count', occurrenceId: 'sessions', label: t('tesla_charging.stats.sessions', 'Total sessions'),
+      rawValue: response?.summary?.total_sessions ?? null,
+      display: { formatter: raw => ({ value: fmtInt(raw), unit: '' }) } },
+    { metricId: 'energy', occurrenceId: 'energy', label: t('tesla_charging.stats.energy', 'Total energy'),
+      rawValue: summary.total_wh,
+      display: { formatter: raw => ({ value: formatEnergy(raw), unit: '' }) } },
+    { metricId: 'currency', occurrenceId: 'spend', label: t('tesla_charging.stats.spend', 'Total spend'),
+      rawValue: summary.total_spend,
+      context: spendingEvidence.map(loc => `${loc.name} · ${loc.currency ?? '—'}: ${t('tesla_charging.partialSubtotal',
+        'Recorded subtotal: {{subtotal}} · {{missing}} missing · {{sessions}}×', {
+          subtotal: formatSourceAmount(loc.recordedTotal, loc.currency), missing: loc.missingCount, count: loc.count,
+        })}`).join('; '),
+      display: { formatter: raw => ({ value: formatSourceAmount(raw, null), unit: '' }) } },
+    { metricId: 'currency', occurrenceId: 'average-cost', label: t('tesla_charging.stats.avgCost', 'Avg cost/kWh'),
+      rawValue: summary.avg_cost_per_kwh,
+      display: { formatter: raw => ({ value: formatSourceAmount(raw, null), unit: '' }) } },
+    { metricId: 'duration', occurrenceId: 'duration', label: t('tesla_charging.stats.duration', 'Total duration'),
+      rawValue: durationAggregate.total == null ? null : durationAggregate.total * 60,
+      context: durationAggregate.missingCount > 0 ? t('tesla_charging.recordedDuration',
+        'Recorded subtotal: {{subtotal}} · {{missing}} missing', {
+          subtotal: formatChargingDuration(durationAggregate.recordedTotal), missing: durationAggregate.missingCount,
+        }) : undefined,
+      display: { formatter: raw => ({ value: formatChargingDuration(raw / 60), unit: '' }) } },
+    { metricId: 'count', occurrenceId: 'sites', label: t('tesla_charging.stats.sites', 'Sites visited'),
+      rawValue: historyState.hasData ? sitesVisited : null,
+      display: { formatter: raw => ({ value: fmtInt(raw), unit: '' }) } },
+  ];
+
   return (
-    <PageContainer
-      title={t('tesla_charging.title', 'Tesla Charging History')}
+    <PageLayout
+      title={t('tesla_charging.title', 'Tesla charging history')}
       subtitle={t('tesla_charging.subtitle', 'Supercharger & DC fast charging billing records from Tesla')}
-      loading={isLoading}
-      error={error as Error | null}
+      query={scopeReady ? historyQuery : undefined}
       copyLink
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <Select
-            options={vehicleOptions}
-            value={selectedVin}
-            onChange={(e) => setSelectedVin(e.target.value)}
-            aria-label={t('tesla_charging.selectVehicle', 'Select vehicle')}
-            className="w-44"
-          />
-          <RangePicker
-            value={{ start, end }}
-            onChange={setRange}
-            align="end"
-            triggerTestId="tesla-charging-history-range"
-          />
-          <Button
-            onClick={handleRefresh}
-            disabled={refreshMutation.isPending}
-            variant="primary"
-            icon={<RefreshCw className={cn('h-4 w-4', refreshMutation.isPending && 'animate-spin')} />}
-          >
-            {refreshMutation.isPending
-              ? t('tesla_charging.refreshing', 'Syncing...')
-              : t('tesla_charging.refresh', 'Refresh from Tesla')}
-          </Button>
-        </div>
+      contextActions={
+        <Select
+          options={vehicleOptions}
+          value={selectedVin}
+          onChange={(e) => setSelectedVin(e.target.value)}
+          aria-label={t('tesla_charging.selectVehicle', 'Select vehicle')}
+          className="w-full min-w-0 sm:w-44"
+        />
+      }
+      primaryAction={
+        <Button
+          wrapLabel
+          onClick={handleRefresh}
+          disabled={!canWrite || !scopeEnabled || refreshMutation.isPending || historyState.isRefreshBlocked}
+          title={writeBlockReason ?? undefined}
+          aria-busy={refreshMutation.isPending || undefined}
+          className="min-h-11 md:min-h-10"
+          variant="primary"
+          icon={<Icon icon={RefreshCw} className={refreshMutation.isPending ? 'animate-spin motion-reduce:animate-none' : undefined} />}
+        >
+          {refreshMutation.isPending
+            ? t('tesla_charging.refreshing', 'Syncing...')
+            : t('tesla_charging.refresh', 'Refresh from Tesla')}
+        </Button>
       }
     >
-      {/* Last-sync line — shows when data is present so users know freshness */}
-      {response && entries.length > 0 && entries[0]?.fetched_at && (
+      <OperationalWriteNotice />
+      <StaleRefreshWarning state={vehiclesState} label={t('tesla_charging.selectVehicle', 'Select vehicle')} />
+      {vehiclesState.fatalError ? (
+        <QueryError error={vehiclesState.fatalError} onRetry={vehiclesState.retry ?? undefined} />
+      ) : !scopeReady ? (
+        vehiclesLoading ? (
+          <Text role="status">{t('dataSources.status.loading', 'Loading')}</Text>
+        ) : (
+          <DataStateNotice state="unavailable" title={t('tesla_charging.selectVehicle', 'Select vehicle')} role="status">
+            {prerequisiteMessage}
+          </DataStateNotice>
+        )
+      ) : null}
+      <StaleRefreshWarning state={historyState} label={t('tesla_charging.title', 'Tesla charging history')} />
+      {!historyState.hasData && historyState.isRefreshBlocked ? (
+        <DataStateNotice state="unavailable" title={t('tesla_charging.title', 'Tesla charging history')} role="status">
+          {unavailableMessage}
+        </DataStateNotice>
+      ) : null}
+      {/* Last-sync line — shows when data is present so users know freshness. */}
+      {lastSyncedAt && (
         <FadeIn>
-          <p className="text-xs text-[var(--text-muted)]">
-            {t('tesla_charging.lastSync', 'Last synced')}: {formatDateTime(entries[0].fetched_at)}
-          </p>
+          <Caption className="flex items-center gap-1.5">
+            <Icon icon={Clock} size="sm" />
+            {t('tesla_charging.lastSync', 'Last synced')}: {formatDateTime(lastSyncedAt)}
+          </Caption>
         </FadeIn>
       )}
 
-      {/* Summary stats */}
-      <FadeIn delay={0.05}>
-        <StaggerContainer>
-          <Grid cols={gridCols} gap={4}>
-            <StaggerItem>
-              <StatCard
-                label={t('tesla_charging.stats.sessions', 'Total Sessions')}
-                value={fmtInt(summary.total_sessions)}
-                icon={<Zap className="h-5 w-5 text-cyan-400" />}
-                loading={isLoading}
-              />
-            </StaggerItem>
-            <StaggerItem>
-              <StatCard
-                label={t('tesla_charging.stats.energy', 'Total Energy')}
-                value={summary.total_wh != null ? formatEnergy(summary.total_wh, { precision: 1 }) : '—'}
-                icon={<Gauge className="h-5 w-5 text-yellow-400" />}
-                loading={isLoading}
-              />
-            </StaggerItem>
-            <StaggerItem>
-              <StatCard
-                label={t('tesla_charging.stats.spend', 'Total Spend')}
-                value={summary.total_spend != null ? formatCurrency(summary.total_spend, 2) : '—'}
-                icon={<DollarSign className="h-5 w-5 text-emerald-400" />}
-                loading={isLoading}
-              />
-            </StaggerItem>
-            <StaggerItem>
-              <StatCard
-                label={t('tesla_charging.stats.avgCost', 'Avg Cost/kWh')}
-                value={summary.avg_cost_per_kwh != null ? formatCurrency(summary.avg_cost_per_kwh, 3) : '—'}
-                icon={<TrendingUp className="h-5 w-5 text-purple-400" />}
-                loading={isLoading}
-              />
-            </StaggerItem>
-          </Grid>
-        </StaggerContainer>
+      {/* 1 — KPI band: full-width responsive metric grid. */}
+      <FadeIn>
+        <section aria-label={t('tesla_charging.kpis', 'Charging summary metrics')}>
+          <SectionErrorBoundary name="tesla-charging-history-summary">
+          <ChargingSummaryBrief id="tesla-charging-history-summary" metrics={summaryMetrics}
+            loading={firstLoading} retained={historyState.hasData && (historyState.refreshError != null || historyState.isRefreshBlocked)}
+            period={{
+              kind: 'unknown', label: t('tesla_charging.kpis', 'Charging summary metrics'),
+              reason: t('tesla_charging.summaryScope', 'Tesla lifetime summary; duration and sites use all loaded records. The analysis window filters charts and the session table separately.'),
+            }}
+            footer={error ? <QueryError error={error} onRetry={() => refetch()} /> : undefined}
+          />
+          </SectionErrorBoundary>
+        </section>
       </FadeIn>
 
-      {/* Monthly spending chart */}
-      <FadeIn delay={0.1}>
-        <ChartContainer
-          title={t('tesla_charging.monthlySpending', 'Monthly Spending')}
-          ariaLabel={t('tesla_charging.monthlySpending.aria', 'Monthly Tesla charging spending bar chart')}
-          data={monthlyData.map((m) => ({ month: m.month, total: m.total }))}
-          dataColumns={[
-            { key: 'month', label: t('tesla_charging.col.month', 'Month') },
-            { key: 'total', label: t('tesla_charging.col.total', 'Total ($)') },
-          ]}
-          height={280}
-        >
-          {monthlyData.length > 0 ? (
-            <ResponsiveContainer width="100%" height={280}>
-              <BarChart data={monthlyData}>
-                <defs>
-                  <ChartGradient id="spendGrad" color="#22d3ee" opacity={0.6} />
-                </defs>
-                {chartGrid}
-                <XAxis dataKey="month" tick={axisTickSm} />
-                <YAxis tick={axisTickSm} tickFormatter={(v: number) => formatCurrency(v, 0)} />
-                <Tooltip content={<ChartTooltip />} />
-                <Bar dataKey="total" fill="url(#spendGrad)" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+      {/* Keep the sessions beside Price Radar on wide screens so its height
+          does not leave an empty two-column row beneath the spending chart. */}
+      <section className="grid min-w-0 grid-cols-1 gap-3 sm:gap-4 2xl:grid-cols-3 2xl:items-start">
+        <FadeIn delay={0.1} className="min-w-0 2xl:col-span-2">
+          <SectionErrorBoundary name="tesla-charging-history-spending">
+          <LayoutCard title={t('tesla_charging.monthlySpending', 'Monthly spending')}
+            actions={<Icon icon={Receipt} className={typography.color.muted} />}>
+            {firstLoading ? (
+              <Skeleton height={288} />
+            ) : error ? (
+              <QueryError error={error} onRetry={() => refetch()} />
+            ) : monthlyData.length === 0 ? (
+              <EmptyState
+                icon={<Icon icon={Receipt} size="xl" />}
+                message={emptyMessage}
+                action={scopeRecovery}
+                variant={!scopeRecovery ? 'informational' : undefined}
+                description={!scopeRecovery ? t('tesla_charging.sessionsAppear', 'Sessions appear after Tesla charging history syncs; a selected date range can also exclude older sessions.') : undefined}
+              />
+            ) : (
+              <>
+              {monthlyData.map(month => (
+                <Caption key={month.label}>
+                  {month.label}: {t('tesla_charging.partialSubtotal', 'Recorded subtotal: {{subtotal}} · {{missing}} missing · {{sessions}}×', {
+                    subtotal: formatSourceAmount(month.recordedTotal, month.currency),
+                    missing: month.missingCount,
+                    count: month.count,
+                  })}
+                </Caption>
+              ))}
+              <EmbeddedChart
+                title={t('tesla_charging.monthlySpending', 'Monthly spending')}
+                ariaLabel={t('tesla_charging.monthlySpendingAria', 'Monthly Tesla charging spending bar chart')}
+                data={monthlyData}
+                exportData={monthlyData}
+                exportable
+                fullscreen
+                dataColumns={[
+                  { key: 'month', label: t('tesla_charging.month', 'Month') },
+                  { key: 'currency', label: t('charging.detail.currency', 'Currency') },
+                  { key: 'total', label: t('tesla_charging.spending', 'Spending') },
+                  { key: 'recordedTotal', label: t('tesla_charging.recordedSubtotal', 'Recorded subtotal') },
+                  { key: 'missingCount', label: t('tesla_charging.missingCount', 'Missing count') },
+                ]}
+                fluid={false}
+                mobileHeight={224}
+                height={288}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={monthlyData}>
+                    {chartGrid}
+                    <XAxis dataKey="label" tick={axisTickSm} />
+                    <YAxis tick={axisTickSm} tickFormatter={(v: number) => fmtNumber(v)} />
+                    <Tooltip content={<ChartTooltip />} />
+                    <Bar name={t('tesla_charging.recordedSubtotal', 'Recorded subtotal')} dataKey="recordedTotal" fill={chartTokens.series[0]} radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </EmbeddedChart>
+              </>
+            )}
+          </LayoutCard>
+          </SectionErrorBoundary>
+        </FadeIn>
+        <FadeIn delay={0.1} className="min-w-0 2xl:col-start-3 2xl:row-start-1">
+          <SectionErrorBoundary name="tesla-charging-history-locations">
+          <LayoutCard title={t('tesla_charging.topLocations', 'Top locations')}
+            actions={<Icon icon={MapPin} className={typography.color.muted} />}>
+            {firstLoading ? (
+              <Skeleton height={220} />
+            ) : error ? (
+              <QueryError error={error} onRetry={() => refetch()} />
+            ) : topLocations.length === 0 ? (
+              <EmptyState
+                icon={<Icon icon={MapPin} size="xl" />}
+                message={emptyMessage}
+                action={scopeRecovery}
+                variant={!scopeRecovery ? 'informational' : undefined}
+                description={!scopeRecovery ? t('tesla_charging.locationsAppear', 'Charging locations appear when synced sessions include location evidence.') : undefined}
+              />
+            ) : (
+              <div className="space-y-3">
+                {topLocations.map((loc) => (
+                  <div key={JSON.stringify([loc.name, loc.currency])}>
+                  {loc.recordedTotal != null && loc.recordedTotal < 0 ? (
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <Text size="sm" color="secondary">{loc.name}</Text>
+                      <Text mono size="sm">
+                        {formatSourceAmount(loc.recordedTotal, loc.currency)} · {fmtInt(loc.count)}×
+                      </Text>
+                    </div>
+                  ) : (
+                  <MetricBar
+                    label={loc.name}
+                    value={loc.recordedTotal}
+                    max={Math.max(0, ...topLocations.filter(other => other.currency === loc.currency).map(other => other.recordedTotal ?? 0))}
+                    color={chartTokens.series[0]}
+                    fill="solid"
+                    sublabel={loc.missingCount > 0
+                      ? t('tesla_charging.partialSubtotal', 'Recorded subtotal: {{subtotal}} · {{missing}} missing · {{sessions}}×', {
+                        subtotal: formatSourceAmount(loc.recordedTotal, loc.currency),
+                        missing: loc.missingCount, sessions: fmtInt(loc.count),
+                      })
+                      : `${formatSourceAmount(loc.total, loc.currency)} · ${fmtInt(loc.count)}×`}
+                  />
+                  )}
+                  {loc.recordedTotal != null && loc.recordedTotal < 0 && loc.missingCount > 0 && (
+                    <Caption>{t('tesla_charging.partialSubtotal', 'Recorded subtotal: {{subtotal}} · {{missing}} missing · {{sessions}}×', {
+                      subtotal: formatSourceAmount(loc.recordedTotal, loc.currency), missing: loc.missingCount, sessions: fmtInt(loc.count),
+                    })}</Caption>
+                  )}
+                  {loc.missingEnergyCount > 0 && (
+                    <Caption>
+                      {t('tesla_charging.col.energy', 'Energy')}: {t('tesla_charging.partialSubtotal', 'Recorded subtotal: {{subtotal}} · {{missing}} missing · {{sessions}}×', {
+                        subtotal: loc.recordedEnergyWh == null ? '—' : formatEnergy(loc.recordedEnergyWh),
+                        missing: loc.missingEnergyCount, sessions: fmtInt(loc.count),
+                      })}
+                    </Caption>
+                  )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </LayoutCard>
+          </SectionErrorBoundary>
+        </FadeIn>
+
+        <FadeIn delay={0.12} className="min-w-0 2xl:col-start-3 2xl:row-start-2">
+          <SectionErrorBoundary name="tesla-charging-history-price-radar">
+          {scopeReady ? (
+            <SitePriceRadar vin={queryVin} enabled={scopeEnabled} />
           ) : (
-            <EmptyState
-              icon={<Receipt className="h-10 w-10" />}
-              message={t('tesla_charging.noChartData', 'No spending data yet. Click "Refresh from Tesla" to sync.')}
-            />
+            <LayoutCard title={t('tesla_charging.priceRadar', 'Price Radar')}>
+              {firstLoading ? <Skeleton height={220} /> : <EmptyState message={prerequisiteMessage} action={scopeRecovery}
+                variant={!scopeRecovery ? 'informational' : undefined}
+                description={!scopeRecovery ? t('tesla_charging.selectVehicleHelp', 'Choose a vehicle or wait for fleet sync to finish before the price radar can load.') : undefined} />}
+            </LayoutCard>
           )}
-        </ChartContainer>
-      </FadeIn>
+          </SectionErrorBoundary>
+        </FadeIn>
 
-      {/* Data table */}
-      <FadeIn delay={0.15}>
-        <GlassPanel className="p-4">
-          <h3 className="text-lg font-semibold text-[var(--text-primary)] mb-4">
-            {t('tesla_charging.sessions', 'Charging Sessions')}
-          </h3>
-          {entries.length > 0 ? (
+      {/* Sessions use the space below the chart at wide widths. */}
+      <FadeIn delay={0.15} className="min-w-0 2xl:col-span-2 2xl:row-start-2">
+        <SectionErrorBoundary name="tesla-charging-history-sessions">
+        <LayoutCard title={t('tesla_charging.sessions', 'Charging sessions')}>
+          {firstLoading ? (
+            <Skeleton height={400} />
+          ) : error ? (
+            <QueryError error={error} onRetry={() => refetch()} />
+          ) : (
             <>
               <FilterBar className="mb-3">
                 <SearchInput
@@ -432,13 +746,16 @@ export default function TeslaChargingHistoryPage() {
                           onRemove: () => setSearch(''),
                         } satisfies FilterChipDescriptor,
                       ]
-                    : []) as readonly FilterChipDescriptor[]
+                    : [])
                 }
                 onClearAll={() => setSearch('')}
               />
               {sortedEntries.length > 0 ? (
                 <DataTable
+                  enableValueFilters
                   columns={columns}
+                  name={t('tesla_charging.sessions', 'Charging sessions')}
+                  mobilePresentation={mobilePresentation}
                   data={sortedEntries}
                   keyExtractor={(row) => row.session_id}
                   sortKey={sortKey}
@@ -453,26 +770,33 @@ export default function TeslaChargingHistoryPage() {
                   virtualized
                   rowHeight={56}
                   exportable
-                  exportFilename={`tesla-charging-history-${new Date().toISOString().slice(0, 10)}`}
-                  exportRow={(row) => ({
-                    date: row.charge_start_datetime,
-                    location: row.site_location_name ?? '',
-                    duration: durationMinutes(row.charge_start_datetime, row.charge_stop_datetime) ?? null,
-                    energy: row.usage_wh ?? null,
-                    cost: row.total_due ?? null,
-                    currency: row.currency_code ?? '',
-                    rate: row.rate_base ?? null,
-                    pricing_type: row.pricing_type ?? '',
-                    invoice: row.invoice_content_id ?? '',
-                  })}
+                  exportFilename={historyExportFilename}
+                  onExport={(format, rows) => {
+                    const filename = historyExportFilename;
+                    if (format === 'csv') exportSelectedCsv(rows, `${filename}.csv`);
+                    else downloadJSON(filename, rows.map(chargingExportRow));
+                  }}
                   selectable="multi"
+                  // A11Y: the first column is a bare date, which many
+                  // rows share. Pair it with the site so each checkbox
+                  // names the session it toggles.
+                  rowLabel={(row) =>
+                    t('tesla_charging.rowLabel', '{{site}}, {{date}}', {
+                      site:
+                        row.site_location_name ||
+                        t('tesla_charging.unknownSite', 'Unknown site'),
+                      date: formatDateTime(row.charge_start_datetime),
+                    })
+                  }
                   selectedKeys={selectedKeys}
                   onSelectionChange={setSelectedKeys}
                   bulkActions={(rows) => (
                     <Button
                       size="sm"
-                      variant="primary"
-                      icon={<Download className="h-3.5 w-3.5" />}
+                      wrapLabel
+                      className="min-h-11 md:min-h-9"
+                      variant="secondary"
+                      icon={<Icon icon={Download} size="sm" />}
                       onClick={() => exportSelectedCsv(rows)}
                     >
                       {t('table.bulkActions.exportCsv', 'Export CSV')}
@@ -481,19 +805,21 @@ export default function TeslaChargingHistoryPage() {
                 />
               ) : (
                 <EmptyState
-                  icon={<Zap className="h-10 w-10" />}
-                  message={t('tesla_charging.noMatches', 'No sessions match your search.')}
+                  icon={<Icon icon={Zap} size="xl" />}
+                  message={entries.length > 0
+                    ? t('tesla_charging.noMatches', 'No sessions match your search.')
+                    : emptyMessage}
+                  action={entries.length > 0
+                    ? { label: t('common.clearSearch', 'Clear search'), onClick: () => setSearch('') }
+                    : scopeRecovery}
                 />
               )}
             </>
-          ) : (
-            <EmptyState
-              icon={<Zap className="h-10 w-10" />}
-              message={t('tesla_charging.noData', 'No Tesla charging history yet. Click "Refresh from Tesla" to import your Supercharger sessions.')}
-            />
           )}
-        </GlassPanel>
+        </LayoutCard>
+        </SectionErrorBoundary>
       </FadeIn>
-    </PageContainer>
+      </section>
+    </PageLayout>
   );
 }

@@ -10,10 +10,11 @@
  * pages can also drive their server-side filter strings.
  */
 
-import { useCallback } from 'react';
+import { useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { GlassPanel, Button, Input, HelpTooltip } from '@/components/ui';
+import { GlassPanel, Button, Input, HelpTooltip, Label, Caption } from '@/components/ui';
+import { PillFilterBar } from '@/components/forms';
 import { FadeIn } from '@/components/motion';
 import { cn } from '@/lib/cn';
 
@@ -45,12 +46,15 @@ interface DiffPreset {
 export const DIFF_PRESETS: DiffPreset[] = [
   { id: 'now-vs-1h',           labelKey: 'signalDiff.preset.nowVs1h',           defaultLabel: 'Now vs 1h ago',                  compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 3600 * 1000), atB: n }; } },
   { id: 'now-vs-1d',           labelKey: 'signalDiff.preset.nowVs1d',           defaultLabel: 'Now vs 1 day ago',               compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 86400 * 1000), atB: n }; } },
-  { id: 'before-after-charge', labelKey: 'signalDiff.preset.beforeAfterCharge', defaultLabel: 'Before vs after last charge',   compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 4 * 3600 * 1000), atB: n }; } },
-  { id: 'last-drive',          labelKey: 'signalDiff.preset.lastDrive',         defaultLabel: 'Last drive start vs end',       compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 90 * 60 * 1000), atB: new Date(n.getTime() - 5 * 60 * 1000) }; } },
+  { id: 'before-after-charge', labelKey: 'signalDiff.preset.beforeAfterCharge', defaultLabel: 'Now vs 4h ago',                 compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 4 * 3600 * 1000), atB: n }; } },
+  { id: 'last-drive',          labelKey: 'signalDiff.preset.lastDrive',         defaultLabel: '90 min ago vs 5 min ago',       compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 90 * 60 * 1000), atB: new Date(n.getTime() - 5 * 60 * 1000) }; } },
   { id: 'today-vs-yesterday',  labelKey: 'signalDiff.preset.todayVsYesterday',  defaultLabel: 'Today vs yesterday (same time)', compute: () => { const n = new Date(); return { atA: new Date(n.getTime() - 86400 * 1000), atB: n }; } },
 ];
 
 export function toLocalDatetimeInput(date: Date): string {
+  // Guard invalid / absent dates so a bad preset or upstream computation
+  // renders as an empty window rather than the literal "NaN-NaN-NaNTNaN:NaN".
+  if (!date || Number.isNaN(date.getTime())) return '';
   const pad = (n: number) => n.toString().padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
@@ -88,6 +92,7 @@ export function SignalCompareControls({
   className,
 }: SignalCompareControlsProps) {
   const { t } = useTranslation();
+  const presetsLabelId = useId();
 
   const applyPreset = useCallback(
     (id: DiffPresetId) => {
@@ -107,35 +112,49 @@ export function SignalCompareControls({
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
-            <span className="mb-1.5 flex items-center gap-1 text-xs text-cyan-300">
+            <Label className="mb-1.5 flex flex-wrap items-center gap-1 text-cyan-300">
               {t('signalDiff.windowA', 'Window A')}
               <HelpTooltip
                 i18nKey="help.signal.snapshot"
                 defaultValue="A snapshot is a point-in-time view of every signal value at a single timestamp. Falls back to signal_log within the last 30 days when the live layer doesn't have it."
-                ariaLabel={t('help.signal.snapshot.aria', { defaultValue: 'More info about signal snapshots' })}
+                ariaLabel={t('help.signal.snapshotAria', { defaultValue: 'More info about signal snapshots' })}
               />
-            </span>
-            <Input type="datetime-local" value={atA} onChange={(e) => onChangeA(e.target.value)} />
+            </Label>
+            <Input
+              type="datetime-local"
+              value={atA}
+              onChange={(e) => onChangeA(e.target.value)}
+              aria-label={t('signalDiff.windowA', 'Window A')}
+            />
           </div>
           <div>
-            <span className="mb-1.5 flex items-center gap-1 text-xs text-amber-300">
+            <Label className="mb-1.5 flex flex-wrap items-center gap-1 text-amber-300">
               {t('signalDiff.windowB', 'Window B')}
               <HelpTooltip
                 i18nKey="help.signal.diff"
                 defaultValue="Server-side comparison between two snapshots. Unchanged signals are omitted from the result to reduce noise."
-                ariaLabel={t('help.signal.diff.aria', { defaultValue: 'More info about signal diffs' })}
+                ariaLabel={t('help.signal.diffAria', { defaultValue: 'More info about signal diffs' })}
               />
-            </span>
-            <Input type="datetime-local" value={atB} onChange={(e) => onChangeB(e.target.value)} />
+            </Label>
+            <Input
+              type="datetime-local"
+              value={atB}
+              onChange={(e) => onChangeB(e.target.value)}
+              aria-label={t('signalDiff.windowB', 'Window B')}
+            />
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-[var(--text-muted)]">
+        <div
+          className="flex flex-wrap items-center gap-2"
+          role="group"
+          aria-labelledby={presetsLabelId}
+        >
+          <Caption id={presetsLabelId}>
             {t('signalDiff.presetsLabel', 'Quick presets:')}
-          </span>
+          </Caption>
           {DIFF_PRESETS.map((p) => (
-            <Button key={p.id} variant="secondary" size="sm" onClick={() => applyPreset(p.id)}>
+            <Button key={p.id} variant="secondary" size="sm" wrapLabel onClick={() => applyPreset(p.id)}>
               {t(p.labelKey, p.defaultLabel)}
             </Button>
           ))}
@@ -145,26 +164,23 @@ export function SignalCompareControls({
           <Input
             type="search"
             placeholder={t('signalDiff.filterPlaceholder', 'Filter signals…')}
+            aria-label={t('signalDiff.filterLabel', 'Filter signals')}
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             className="max-w-sm"
           />
-          <div className="flex flex-wrap items-center gap-1.5">
-            {CATEGORY_PREFIXES.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => onCategoryChange(category === c.id ? null : c.id)}
-                className={cn(
-                  'rounded-full border px-2.5 py-1 text-[11px] uppercase tracking-wide transition-colors',
-                  category === c.id
-                    ? 'border-blue-400/40 bg-blue-500/15 text-blue-200'
-                    : 'border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:bg-[var(--surface-2)]',
-                )}
-              >
-                {t(c.labelKey, c.defaultLabel)}
-              </button>
-            ))}
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            <PillFilterBar
+              semanticMode="filters"
+              scrollable={false}
+              className="flex-wrap"
+              ariaLabel={t('signalDiff.categoryFilterLabel', 'Filter by category')}
+              activeKey={category ?? ''}
+              onChange={(key) => onCategoryChange(category === key ? null : key)}
+              items={CATEGORY_PREFIXES.map((c) => ({ key: c.id, label: t(c.labelKey, c.defaultLabel) }))}
+            />
             {category ? (
               <Button variant="ghost" size="sm" onClick={() => onCategoryChange(null)}>
                 {t('signalDiff.clearCategory', 'Clear')}

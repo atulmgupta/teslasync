@@ -1,153 +1,190 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useFormatting } from '@/hooks/useFormatting';
-import { DollarSign } from 'lucide-react';
-import { GlassPanel } from '@/components/ui';
-import { MetricCard } from '@/components/data-display';
+import { Building2, Plug, DollarSign, TrendingUp } from 'lucide-react';
+import type { StatMetric } from '@/components/data-display';
+import { Text } from '@/components/ui';
 import {
   ChartTooltip,
+  ChartLegend,
   chartGrid, axisTick, axisTickSm, chartMarginLabeled, chartAnimation, safe, CHART_COLORS,
   ComposedChart, Line, Area, Bar,
-  XAxis, YAxis, Tooltip, ResponsiveContainer, Legend,
+  XAxis, YAxis, Tooltip, ResponsiveContainer,
   AREA_DEFAULTS, areaGradient,
 } from '@/components/charts';
-import { EmptyState } from '@/components/feedback';
-import { fmtInt } from '@/lib/numberFormat';
-import type { FleetAnalytics } from '@/api/types';
-import { SectionTitle } from './helpers';
 
-export function ChargingDetailSection({ data }: { data: FleetAnalytics | undefined }) {
+import { AnalyticsPanel } from './AnalyticsPanel';
+import { AnalyticsChartPanel } from './AnalyticsChartPanel';
+import type { FleetAnalyticsQuery } from './constants';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { FleetSectionBrief } from '../operationalbrief-a-m/FleetSectionBrief';
+
+/** Stable bar corner-radius — hoisted so the hot chart JSX never allocates a fresh array per render. */
+const BAR_RADIUS: [number, number, number, number] = [3, 3, 0, 0];
+
+/**
+ * Charging deep-dive panels (Charger Brands, Session Share by Type, Cost Analysis,
+ * Monthly Trend). Rendered as bare grid items so they flow into the Charging
+ * tab's bento; the Monthly Trend spans a full-width hero band.
+ */
+export function ChargingDetailSection({ query }: { query: FleetAnalyticsQuery }) {
+  const { fmtInt } = useNumberFormatting();
   const { t } = useTranslation();
   const { formatCurrency } = useFormatting();
+
+  const { data, isLoading, isError, error, refetch } = query;
+  const err = isError ? error : undefined;
 
   const ca = data?.charging_analytics;
   const brands = ca?.charger_brands ?? [];
   const chargerTypes = ca?.charger_types ?? [];
   const monthlyTrend = ca?.monthly_trend ?? [];
   const costStats = ca?.cost_stats;
+  const hasCostSamples = Number.isSafeInteger(costStats?.count) && (costStats?.count ?? 0) > 0;
+  const metrics: StatMetric[] = [
+    { metricId: 'currency', occurrenceId: 'charging-min-cost', rawValue: hasCostSamples ? costStats?.min : null, label: t('analytics.charging.minCost', 'Min cost') },
+    { metricId: 'currency', occurrenceId: 'charging-average-cost', rawValue: hasCostSamples ? costStats?.avg : null, label: t('analytics.charging.avgCost', 'Avg cost') },
+    { metricId: 'currency', occurrenceId: 'charging-median-cost', rawValue: hasCostSamples ? costStats?.median : null, label: t('analytics.charging.medianCost', 'Median cost') },
+    { metricId: 'currency', occurrenceId: 'charging-max-cost', rawValue: hasCostSamples ? costStats?.max : null, label: t('analytics.charging.maxCost', 'Max cost') },
+  ];
+  const costMetrics: StatMetric[] = metrics.map(metric => ({
+    ...metric,
+    display: { formatter: raw => ({ value: formatCurrency(raw), unit: '' }) },
+  }));
 
   const brandLeaderboard = useMemo(() => {
     const maxCount = brands.reduce((m, b) => Math.max(m, safe(b.count)), 0) || 1;
     return brands.map((b) => ({ ...b, pct: (safe(b.count) / maxCount) * 100 }));
   }, [brands]);
 
+  const typeTotal = chargerTypes.reduce((s, x) => s + safe(x.count), 0);
+
   return (
     <>
       {/* Charger Brands */}
-      <GlassPanel className="p-4">
-        <SectionTitle>{t('analytics.charging.chargerBrands', 'Charger Brands')}</SectionTitle>
-        {brandLeaderboard.length > 0 ? (
-          <div className="mt-3 space-y-3">
-            {brandLeaderboard.map((b, idx) => (
-              <div key={b.brand}>
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="text-[var(--text-primary)] font-medium">
-                    #{idx + 1} {b.brand}
-                  </span>
-                  <span className="text-[var(--text-muted)]">
-                    {fmtInt(b.count)} {t('analytics.charging.sessions', 'sessions')}
-                  </span>
-                </div>
-                <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden">
+      <AnalyticsPanel
+        title={t('analytics.charging.chargerBrands', 'Charger brands')}
+        icon={<Building2 className="h-4 w-4" />}
+        loading={isLoading}
+        error={err}
+        onRetry={refetch}
+        isEmpty={brandLeaderboard.length === 0}
+        emptyMessage={t('analytics.charging.noBrands', 'No charger brand data')}
+      >
+        <div className="space-y-3">
+          {brandLeaderboard.map((b, idx) => (
+            <div key={`${idx}-${b.brand ?? 'unknown'}`}>
+              <div className="mb-1 flex items-center justify-between">
+                <Text size="xs" weight="medium" color="primary">
+                  #{idx + 1} {b.brand ?? '—'}
+                </Text>
+                <Text size="xs" color="muted">
+                  {fmtInt(b.count)} {t('analytics.charging.sessions', 'sessions')}
+                </Text>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
+                <div
+                  data-testid="charger-brand-fill"
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-slow"
+                  style={{ width: `${b.pct}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </AnalyticsPanel>
+
+      {/* Session Share by Charger Type */}
+      <AnalyticsPanel
+        title={t('analytics.charging.chargerTypesAria', 'Charging sessions by charger type')}
+        icon={<Plug className="h-4 w-4" />}
+        loading={isLoading}
+        error={err}
+        onRetry={refetch}
+        isEmpty={chargerTypes.length === 0}
+        emptyMessage={t('analytics.charging.noTypes', 'No charger type data')}
+      >
+        <div className="space-y-3">
+          {chargerTypes.map((ct, i) => {
+            const pct = typeTotal > 0 ? (safe(ct.count) / typeTotal) * 100 : 0;
+            return (
+              <div key={i} className="flex items-center gap-3">
+                <Text size="xs" weight="medium" color="secondary" className="w-28 truncate text-right">
+                  {ct.type ?? '—'}
+                </Text>
+                <div className="h-3 flex-1 overflow-hidden rounded-full bg-[var(--surface-2)]">
                   <div
-                    className="h-full rounded-full bg-neon-green transition-all duration-slow"
-                    style={{ width: `${b.pct}%` }}
+                    className="h-full rounded-full transition-all duration-slow"
+                    style={{ width: `${pct}%`, backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
                   />
                 </div>
+                <Text size="xs" color="primary" mono className="w-20 text-right">
+                  {fmtInt(ct.count)} ({fmtInt(pct)}%)
+                </Text>
               </div>
-            ))}
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('analytics.charging.noBrands', 'No charger brand data')} />
-        )}
-      </GlassPanel>
+            );
+          })}
+        </div>
+      </AnalyticsPanel>
 
-      {/* Monthly Charging Trend */}
-      <GlassPanel className="p-4">
-        <SectionTitle>{t('analytics.charging.monthlyTrend', 'Monthly Charging Trend')}</SectionTitle>
-        {monthlyTrend.length > 0 ? (
-          <ResponsiveContainer width="100%" height={300}>
+      {/* Cost Analysis Cards */}
+      <AnalyticsPanel
+        title={t('analytics.brief.costTitle', 'Returned charging cost distribution')}
+        icon={<DollarSign className="h-4 w-4" />}
+        loading={isLoading}
+        error={err}
+        onRetry={refetch}
+        isEmpty={!hasCostSamples}
+        emptyMessage={t('analytics.charging.noCostStats', 'No cost statistics')}
+        skeletonHeight={140}
+      >
+        <FleetSectionBrief query={query} metrics={costMetrics}
+          title={t('analytics.charging.costAnalysis', 'Cost analysis')}
+          description={t('analytics.brief.costDescription', 'Minimum, average, median and maximum returned charging costs; missing prices are not free charging.')} />
+      </AnalyticsPanel>
+
+      {/* Monthly Charging Trend — hero band */}
+      <AnalyticsChartPanel
+        className="md:col-span-2 2xl:col-span-3"
+        title={t('analytics.charging.monthlyTrend', 'Monthly charging trend')}
+        icon={<TrendingUp className="h-4 w-4" />}
+        loading={isLoading}
+        error={err}
+        onRetry={refetch}
+        isEmpty={monthlyTrend.length === 0}
+        emptyMessage={t('analytics.charging.noMonthly', 'No monthly data')}
+        ariaLabel={t(
+          'analytics.charging.monthlyTrendAria',
+          'Monthly charging energy, average power, and session count',
+        )}
+        size="detail"
+        data={monthlyTrend}
+        dataColumns={[
+          { key: 'month', label: t('analytics.charging.month', 'Month') },
+          { key: 'energy', label: t('analytics.charging.energykWh', 'Energy (kWh)') },
+          { key: 'avg_power', label: t('analytics.charging.avgPowerkW', 'Avg power (kW)') },
+          { key: 'sessions', label: t('analytics.charging.sessions', 'Sessions') },
+        ]}
+        exportFilename="fleet-monthly-charging"
+        chartKey="analytics-monthly-charging"
+      >
+        {({ hiddenSeries }) => (
+          <ResponsiveContainer width="100%" height="100%">
             <ComposedChart data={monthlyTrend} margin={chartMarginLabeled} {...chartAnimation}>
               {chartGrid}
               <XAxis dataKey="month" tick={axisTickSm} />
               <YAxis yAxisId="left" tick={axisTick} />
               <YAxis yAxisId="right" orientation="right" tick={axisTick} />
               <Tooltip content={<ChartTooltip />} />
-              <Legend />
+              <ChartLegend />
               {areaGradient('monthlyEnergyGrad', CHART_COLORS[1])}
-              <Area {...AREA_DEFAULTS} yAxisId="left" dataKey="energy" name={t('analytics.charging.energykWh', 'Energy (kWh)')} stroke={CHART_COLORS[1]} fill="url(#monthlyEnergyGrad)" />
-              <Line {...AREA_DEFAULTS} yAxisId="right" dataKey="avg_power" name={t('analytics.charging.avgPowerkW', 'Avg Power (kW)')} stroke={CHART_COLORS[3]} />
-              <Bar yAxisId="left" dataKey="sessions" name={t('analytics.charging.sessions', 'Sessions')} fill={CHART_COLORS[2]} radius={[3, 3, 0, 0]} opacity={0.6} />
+              <Area {...AREA_DEFAULTS} yAxisId="left" dataKey="energy" name={t('analytics.charging.energykWh', 'Energy (kWh)')} stroke={CHART_COLORS[1]} fill="url(#monthlyEnergyGrad)" hide={hiddenSeries?.isHidden('energy')} />
+              <Line {...AREA_DEFAULTS} yAxisId="right" dataKey="avg_power" name={t('analytics.charging.avgPowerkW', 'Avg power (kW)')} stroke={CHART_COLORS[3]} hide={hiddenSeries?.isHidden('avg_power')} />
+              <Bar yAxisId="left" dataKey="sessions" name={t('analytics.charging.sessions', 'Sessions')} fill={CHART_COLORS[2]} radius={BAR_RADIUS} opacity={0.6} hide={hiddenSeries?.isHidden('sessions')} />
             </ComposedChart>
           </ResponsiveContainer>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('analytics.charging.noMonthly', 'No monthly data')} />
         )}
-      </GlassPanel>
-
-      {/* Cost Analysis Cards */}
-      <GlassPanel className="p-4">
-        <SectionTitle>{t('analytics.charging.costAnalysis', 'Cost Analysis')}</SectionTitle>
-        {costStats ? (
-          <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
-            <MetricCard
-              label={t('analytics.charging.minCost', 'Min Cost')}
-              value={formatCurrency(safe(costStats.min), 2)}
-              icon={<DollarSign className="h-4 w-4" />}
-              color="green"
-            />
-            <MetricCard
-              label={t('analytics.charging.avgCost', 'Avg Cost')}
-              value={formatCurrency(safe(costStats.avg), 2)}
-              icon={<DollarSign className="h-4 w-4" />}
-              color="cyan"
-            />
-            <MetricCard
-              label={t('analytics.charging.medianCost', 'Median Cost')}
-              value={formatCurrency(safe(costStats.median), 2)}
-              icon={<DollarSign className="h-4 w-4" />}
-              color="purple"
-            />
-            <MetricCard
-              label={t('analytics.charging.maxCost', 'Max Cost')}
-              value={formatCurrency(safe(costStats.max), 2)}
-              icon={<DollarSign className="h-4 w-4" />}
-              color="amber"
-            />
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('analytics.charging.noCostStats', 'No cost statistics')} />
-        )}
-      </GlassPanel>
-
-      {/* Cost by Charger Type */}
-      <GlassPanel className="p-4">
-        <SectionTitle>{t('analytics.charging.costByType', 'Cost by Charger Type')}</SectionTitle>
-        {chargerTypes.length > 0 ? (
-          <div className="mt-3 space-y-3">
-            {chargerTypes.map((ct, i) => {
-              const totalSessions = chargerTypes.reduce((s, x) => s + safe(x.count), 0);
-              const pct = totalSessions > 0 ? (safe(ct.count) / totalSessions) * 100 : 0;
-              return (
-                <div key={i} className="flex items-center gap-3">
-                  <span className="w-28 text-xs text-right font-medium text-[var(--text-secondary)]">{ct.type}</span>
-                  <div className="flex-1 h-3 rounded-full bg-white/[0.06] overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-slow"
-                      style={{ width: `${pct}%`, backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
-                    />
-                  </div>
-                  <span className="w-20 text-xs font-mono text-right text-[var(--text-primary)]">
-                    {safe(ct.count)} ({fmtInt(pct)}%)
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('analytics.charging.noCostByType', 'No charger type data')} />
-        )}
-      </GlassPanel>
+      </AnalyticsChartPanel>
     </>
   );
 }

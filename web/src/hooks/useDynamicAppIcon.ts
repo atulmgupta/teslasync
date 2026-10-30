@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { useTheme } from '@/components/ui/ThemeProvider'
 import {
   buildAppIconSvg,
@@ -17,17 +17,16 @@ const DYNAMIC_MARK = 'data-dynamic-app-icon'
  * Default fallback colour used when the manifest theme-color meta is missing.
  * Matches the build-time `background_color` in `vite.config.ts`.
  */
-const FALLBACK_BG = '#0a0a0f'
+const FALLBACK_BG = '#0b0d12'
 
 /**
  * Re-tints the browser tab favicon, the iOS apple-touch-icon, the
- * `<meta name="theme-color">` tag, AND the PWA manifest icons in real time
- * whenever the user switches themes (or tweaks the custom primary/accent
- * pickers in Appearance settings).
+ * `<meta name="theme-color">` tag in real time. The bolt follows the chosen
+ * theme primary while browser chrome follows the active surface mode.
  *
  * Layer 1 — favicon (instant, every browser):
  *   Mutates every `<link rel="icon">` to a base64-encoded SVG data URL with
- *   the active primary→accent gradient. Inlines a `data-dynamic-app-icon`
+ *   the active bolt mark. Inlines a `data-dynamic-app-icon`
  *   marker so `useFaviconBadge` knows it can re-snapshot the live href
  *   instead of restoring to the build-time default.
  *
@@ -36,11 +35,9 @@ const FALLBACK_BG = '#0a0a0f'
  *   into `<link rel="apple-touch-icon">`. Only takes effect when the user
  *   does "Add to Home Screen" — existing iOS installs are baked.
  *
- * Layer 3 — manifest (best-effort, Android install-time):
- *   Builds a synthetic Web App Manifest with rasterised maskable PNGs as
- *   data URLs and swaps `<link rel="manifest">` to a Blob URL. Chrome reads
- *   this for the install prompt, so the next "Install app" picks up the
- *   chosen theme. Existing Android installs keep their baked launcher icon.
+ * Android uses the build-time HTTP(S) manifest and icon URLs. Replacing the
+ * manifest with a blob URL or data-URL icons breaks Chromium's install flow
+ * on some devices, even after it already offered `beforeinstallprompt`.
  *
  * Coordinates with `useFaviconBadge` via the shared `data-base-href`
  * attribute on each `<link rel="icon">`: the badge code prefers that
@@ -49,19 +46,15 @@ const FALLBACK_BG = '#0a0a0f'
  * back to the build-time SVG.
  */
 export function useDynamicAppIcon(): void {
-  const { theme } = useTheme()
-  const lastBlobUrlRef = useRef<string | null>(null)
-  const lastSignatureRef = useRef<string>('')
+  const { theme, mode } = useTheme()
 
   useEffect(() => {
     if (typeof document === 'undefined') return
+    let cancelled = false
 
     const primary = theme.primary
     const accent = theme.accent
-    const signature = `${primary}|${accent}`
-    if (signature === lastSignatureRef.current) return
-    lastSignatureRef.current = signature
-
+    const chromeColor = mode.bg || FALLBACK_BG
     // ── Layer 1: favicon ─────────────────────────────────────────────────
     const faviconSvg = buildAppIconSvg({ primary, accent, mode: 'standard' })
     const faviconHref = svgToDataUrl(faviconSvg)
@@ -78,24 +71,31 @@ export function useDynamicAppIcon(): void {
       link.dataset.baseHref = faviconHref
     }
 
-    // ── Theme-color meta (drives Chrome URL bar tint on Android) ─────────
-    let themeColorMeta = document.querySelector<HTMLMetaElement>(
-      'meta[name="theme-color"]',
+    // ── Theme-color metas (drive the browser toolbar tint) ─────────────
+    // index.html ships one meta per OS color scheme so first paint is
+    // correct before React hydrates. From here on the APP theme owns the
+    // chrome, so every meta is re-tinted to the active surface — the OS
+    // scheme no longer matters once the app is running.
+    const themeColorMetas = Array.from(
+      document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
     )
-    if (!themeColorMeta) {
-      themeColorMeta = document.createElement('meta')
-      themeColorMeta.setAttribute('name', 'theme-color')
-      document.head.appendChild(themeColorMeta)
+    if (themeColorMetas.length === 0) {
+      const created = document.createElement('meta')
+      created.setAttribute('name', 'theme-color')
+      document.head.appendChild(created)
+      themeColorMetas.push(created)
     }
-    themeColorMeta.setAttribute('content', primary)
-    themeColorMeta.setAttribute(DYNAMIC_MARK, 'true')
+    for (const meta of themeColorMetas) {
+      meta.setAttribute('content', chromeColor)
+      meta.setAttribute(DYNAMIC_MARK, 'true')
+    }
 
     // ── Layer 2: apple-touch-icon ────────────────────────────────────────
     // Fire-and-forget — iOS only reads this on "Add to Home Screen" so a
     // small render delay is harmless.
     const appleSvg = buildAppIconSvg({ primary, accent, mode: 'apple' })
     void renderSvgToPngDataUrl(appleSvg, 180).then((dataUrl) => {
-      if (!dataUrl) return
+      if (!dataUrl || cancelled) return
       const appleLinks = Array.from(
         document.querySelectorAll<HTMLLinkElement>('link[rel="apple-touch-icon"]'),
       )
@@ -105,76 +105,8 @@ export function useDynamicAppIcon(): void {
       }
     })
 
-    // ── Layer 3: manifest icons ──────────────────────────────────────────
-    // Generate maskable + standard rasters in parallel, assemble a Web App
-    // Manifest blob, and replace the existing `<link rel="manifest">` href.
-    // Chrome's install prompt re-reads the manifest each time it opens, so
-    // this affects the next install. Existing installs keep their baked
-    // launcher icon.
-    const standardSvg = buildAppIconSvg({ primary, accent, mode: 'standard' })
-    const maskableSvg = buildAppIconSvg({ primary, accent, mode: 'maskable' })
-
-    Promise.all([
-      renderSvgToPngDataUrl(standardSvg, 192),
-      renderSvgToPngDataUrl(standardSvg, 512),
-      renderSvgToPngDataUrl(maskableSvg, 192),
-      renderSvgToPngDataUrl(maskableSvg, 512),
-    ]).then(([std192, std512, msk192, msk512]) => {
-      // If canvas isn't available (jsdom, sandboxed iframe) silently skip
-      // — layers 1 + theme-color above have already done the visible work.
-      if (!std192 || !std512 || !msk192 || !msk512) return
-
-      const manifestLink = document.querySelector<HTMLLinkElement>(
-        'link[rel="manifest"]',
-      )
-      if (!manifestLink) return
-
-      // Build a minimal manifest mirroring the static one in vite.config.ts
-      // but with our data-URL icons. Anything not relevant to the install
-      // prompt (shortcuts, screenshots) is omitted to keep the blob small.
-      const manifest = {
-        name: 'TeslaSync',
-        short_name: 'TeslaSync',
-        start_url: '/',
-        display: 'standalone',
-        background_color: FALLBACK_BG,
-        theme_color: primary,
-        orientation: 'any',
-        categories: ['auto', 'utilities'],
-        icons: [
-          { src: std192, sizes: '192x192', type: 'image/png', purpose: 'any' },
-          { src: std512, sizes: '512x512', type: 'image/png', purpose: 'any' },
-          { src: msk192, sizes: '192x192', type: 'image/png', purpose: 'maskable' },
-          { src: msk512, sizes: '512x512', type: 'image/png', purpose: 'maskable' },
-        ],
-      }
-
-      const blob = new Blob([JSON.stringify(manifest)], {
-        type: 'application/manifest+json',
-      })
-      const url = URL.createObjectURL(blob)
-
-      // Free the previous blob to avoid leaking when the user repeatedly
-      // changes themes. The browser holds a strong reference to the
-      // currently-linked manifest until the link href is overwritten, so
-      // we revoke AFTER the swap.
-      const previous = lastBlobUrlRef.current
-      manifestLink.setAttribute('href', url)
-      manifestLink.setAttribute(DYNAMIC_MARK, 'true')
-      lastBlobUrlRef.current = url
-      if (previous) URL.revokeObjectURL(previous)
-    })
-  }, [theme.primary, theme.accent])
-
-  // Revoke the final manifest blob URL when the host component unmounts so
-  // we don't leak across HMR cycles in dev or test re-mounts.
-  useEffect(() => {
     return () => {
-      const url = lastBlobUrlRef.current
-      if (url) {
-        URL.revokeObjectURL(url)
-        lastBlobUrlRef.current = null
-      }
+      cancelled = true
     }
-  }, [])
+  }, [theme.primary, theme.accent, mode.bg])
 }

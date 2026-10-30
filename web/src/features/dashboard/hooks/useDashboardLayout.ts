@@ -8,6 +8,7 @@ import type {
   LegacyDashboardLayout,
   RGLLayout,
   RGLLayouts,
+  DropPlacement,
 } from '../widgets/types';
 import { WIDGET_REGISTRY, getWidgetDef } from '../widgets/registry';
 import { useUndoRedo } from './useUndoRedo';
@@ -17,9 +18,16 @@ import {
 } from '@/api/hooks/useSettings';
 import type { DashboardLayoutsPayload } from '@/api/hooks/useSettings';
 import { broadcast, subscribe } from '@/lib/broadcast';
+import {
+  presetWidgetIds,
+  reconcileAppliedPresetRole,
+  setAppliedDashboardPresetRole,
+  type DashboardPresetRole,
+} from '@/lib/dashboardPresets';
 
 const DASHBOARDS_KEY = 'teslasync-dashboards';
 const ACTIVE_KEY = 'teslasync-active-dashboard';
+const PENDING_SAVE_KEY = 'teslasync-dashboard-pending-save';
 const LEGACY_KEY = 'teslasync-dashboard-layout';
 const WIDGET_REGISTRY_IDS = new Set(WIDGET_REGISTRY.map((w) => w.id));
 
@@ -28,6 +36,29 @@ export const GRID_BREAKPOINTS = { lg: 1200, md: 996, sm: 768, xs: 480 } as const
 export const GRID_COLS = { lg: 4, md: 3, sm: 2, xs: 1 } as const;
 export const ROW_HEIGHT = 80;
 export const GRID_MARGIN: [number, number] = [16, 16];
+
+export type GridBreakpoint = keyof typeof GRID_COLS;
+
+/**
+ * Mirror of react-grid-layout's `getBreakpointFromWidth` — the grid reads
+ * the active breakpoint from RGL's own `onBreakpointChange`, but this pure
+ * copy seeds the initial value (RGL only reports *changes*) and backs the
+ * mobile-stack switch. The comparison MUST stay a strict `>` over ascending
+ * thresholds: at an exact threshold width (768px iPad portrait, snapped
+ * 1200px windows) `>=` picks the larger breakpoint while RGL renders the
+ * smaller one, and every size/arrange/persist decision lands on the wrong
+ * layout. Covered by `resolveBreakpointFromWidth` unit tests.
+ */
+export function resolveBreakpointFromWidth(width: number): GridBreakpoint {
+  const sorted = (Object.entries(GRID_BREAKPOINTS) as Array<[GridBreakpoint, number]>)
+    .sort((a, b) => a[1] - b[1]);
+  let matching: GridBreakpoint = sorted[0]?.[0] ?? 'xs';
+  for (let i = 1; i < sorted.length; i++) {
+    const [name, threshold] = sorted[i];
+    if (width > threshold) matching = name;
+  }
+  return matching;
+}
 
 /* ─── Undo/Redo snapshot ─── */
 interface DashboardSnapshot {
@@ -104,13 +135,15 @@ function buildDefaultLayouts(widgets: WidgetInstance[]): RGLLayouts {
 function sanitizeLayouts(layouts: RGLLayouts): RGLLayouts {
   const result: RGLLayouts = {};
   for (const [bp, items] of Object.entries(layouts)) {
-    result[bp] = (items as RGLLayout[]).map((item) => ({
+    result[bp] = (Array.isArray(items) ? items : [])
+      .filter((item): item is RGLLayout => item != null && typeof item.i === 'string')
+      .map((item) => ({
       ...item,
       w: Math.max(Number.isFinite(item.w) ? item.w : 1, 1),
       h: Math.max(Number.isFinite(item.h) ? item.h : 1, 1),
       x: Math.max(Number.isFinite(item.x) ? item.x : 0, 0),
       y: Math.max(Number.isFinite(item.y) ? item.y : 0, 0),
-    }));
+      }));
   }
   return result;
 }
@@ -128,7 +161,7 @@ function sanitizeLayouts(layouts: RGLLayouts): RGLLayouts {
  * across reloads forever and the dashboard accumulates blank vertical
  * space over the life of the user's saved layout.
  */
-function compactLayouts(layouts: RGLLayouts): RGLLayouts {
+export function compactLayouts(layouts: RGLLayouts): RGLLayouts {
   const result: RGLLayouts = {};
   for (const [bp, items] of Object.entries(layouts)) {
     const cols = GRID_COLS[bp as keyof typeof GRID_COLS];
@@ -139,9 +172,46 @@ function compactLayouts(layouts: RGLLayouts): RGLLayouts {
     // verticalCompactor.compact returns a fresh array with each item's `y`
     // squashed up against the floor + previously placed items in its column
     // range. It also sets `moved: false` on each item it processed.
-    result[bp] = verticalCompactor.compact(items as RGLLayout[], cols) as RGLLayout[];
+    const manualSizes = new Map(items.map((item) => [item.i, item.userSized]));
+    result[bp] = (verticalCompactor.compact(items as RGLLayout[], cols) as RGLLayout[])
+      .map((item) => ({ ...item, userSized: manualSizes.get(item.i) }));
   }
   return result;
+}
+
+export function arrangeLayouts(source: RGLLayouts, widgets: WidgetInstance[]): RGLLayouts {
+  const layouts = reconcileLayouts(source, widgets);
+  for (const [bp, cols] of Object.entries(GRID_COLS)) {
+    const byId = new Map(layouts[bp].map((item) => [item.i, item]));
+    const ordered = [...widgets].sort((a, b) => {
+      const pa = byId.get(a.id);
+      const pb = byId.get(b.id);
+      if (!pa || !pb) return 0;
+      return pa.y - pb.y || pa.x - pb.x;
+    });
+    const placed: RGLLayout[] = [];
+    for (const widget of ordered) {
+      const item = byId.get(widget.id)!;
+      let bestX = 0;
+      let bestY = Infinity;
+      for (let x = 0; x <= cols - item.w; x++) {
+        let y = 0;
+        for (const neighbor of [...placed].sort((a, b) => a.y - b.y)) {
+          if (x < neighbor.x + neighbor.w && x + item.w > neighbor.x
+            && y < neighbor.y + neighbor.h && y + item.h > neighbor.y) {
+            y = neighbor.y + neighbor.h;
+          }
+        }
+        if (y < bestY || (y === bestY && Math.abs(x - item.x) < Math.abs(bestX - item.x))) {
+          bestX = x;
+          bestY = y;
+        }
+      }
+      placed.push({ ...item, x: bestX, y: bestY });
+    }
+    layouts[bp] = placed;
+  }
+  return compactLayouts(layouts);
 }
 
 /** Ensure layout has valid items for all widgets and respects current constraints */
@@ -151,9 +221,10 @@ export function reconcileLayouts(
 ): RGLLayouts {
   const widgetIds = new Set(widgets.map((w) => w.id));
   const result: RGLLayouts = {};
+  const safeLayouts = sanitizeLayouts(layouts ?? {});
 
   for (const [bp, cols] of Object.entries(GRID_COLS)) {
-    const existing: RGLLayout[] = layouts[bp] ?? [];
+    const existing: RGLLayout[] = safeLayouts[bp] ?? [];
     const existingMap = new Map<string, RGLLayout>(existing.map((item) => [item.i, item]));
 
     const items: RGLLayout[] = [];
@@ -166,10 +237,11 @@ export function reconcileLayouts(
 
       const prev = existingMap.get(widget.id);
       if (prev) {
-        // Preserve user-saved sizes — only enforce min/max from registry
+        const w = clampMinMax(prev.w, minW, maxW);
         items.push({
           ...prev,
-          w: clampMinMax(prev.w, minW, maxW),
+          x: Math.min(prev.x, cols - w),
+          w,
           h: clampMinMax(prev.h, minH, maxH),
           minW,
           minH,
@@ -206,7 +278,10 @@ function makePreset(
     id,
     name,
     widgets,
-    layouts: buildDefaultLayouts(widgets),
+    // Compact the row-flow: pure flow leaves floaters (e.g. an item at y2
+    // with empty rows above it) that read as random blank holes. Compaction
+    // top-aligns every column; row-flow order is preserved.
+    layouts: compactLayouts(buildDefaultLayouts(widgets)),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     isDefault,
@@ -230,6 +305,7 @@ const DEFAULT_DASHBOARD = makePreset(
     { widgetId: 'charge-status' },
     { widgetId: 'security-status' },
     { widgetId: 'quick-nav' },
+    { widgetId: 'fleet-posture' },
   ],
   true,
 );
@@ -309,11 +385,35 @@ export const DASHBOARD_PRESETS: SavedDashboard[] = [
     { widgetId: 'climate-status' },
     { widgetId: 'quick-nav' },
   ]),
+  makePreset('battery_care', 'Battery Care', [
+    { widgetId: 'battery-gauge' },
+    { widgetId: 'range-estimate' },
+    { widgetId: 'battery-degradation-trend' },
+    { widgetId: 'charge-status-live' },
+    { widgetId: 'charge-history' },
+    { widgetId: 'energy-flow' },
+  ]),
+  makePreset('operations', 'Operations Desk', [
+    { widgetId: 'fleet-posture' },
+    { widgetId: 'alert-feed' },
+    { widgetId: 'recent-drives' },
+    { widgetId: 'charge-status-live' },
+    { widgetId: 'fleet-stats' },
+    { widgetId: 'uptime-monitor' },
+  ]),
+  makePreset('winter_ready', 'Winter Ready', [
+    { widgetId: 'weather-at-car' },
+    { widgetId: 'climate-status' },
+    { widgetId: 'tire-pressure-visual' },
+    { widgetId: 'battery-gauge' },
+    { widgetId: 'range-estimate' },
+    { widgetId: 'quick-nav' },
+  ]),
 ];
 
 /* ─── Migration from legacy format ─── */
 function migrateLegacy(legacy: LegacyDashboardLayout): SavedDashboard {
-  const widgets: WidgetInstance[] = legacy.widgets
+  const widgets: WidgetInstance[] = (legacy.widgets ?? [])
     .filter((w) => WIDGET_REGISTRY.some((def) => def.id === w.widgetId))
     .map((w) => ({
       id: w.id,
@@ -335,6 +435,16 @@ function migrateLegacy(legacy: LegacyDashboardLayout): SavedDashboard {
 /* ─── Row height migration ─── */
 const ROW_HEIGHT_VERSION_KEY = 'teslasync-row-height-version';
 const CURRENT_ROW_VERSION = 2; // v1=180px, v2=80px
+
+/** Persist the row-height stamp. Private-mode quota failures are swallowed —
+ *  worst case the migration re-checks next load (idempotent when stamped). */
+function stampRowHeightVersion(): void {
+  try {
+    localStorage.setItem(ROW_HEIGHT_VERSION_KEY, String(CURRENT_ROW_VERSION));
+  } catch {
+    /* ephemeral storage — migration simply re-runs next load */
+  }
+}
 
 function migrateRowHeight(dashboards: SavedDashboard[]): SavedDashboard[] {
   const savedVersion = parseInt(localStorage.getItem(ROW_HEIGHT_VERSION_KEY) ?? '1', 10);
@@ -358,7 +468,7 @@ function migrateRowHeight(dashboards: SavedDashboard[]): SavedDashboard[] {
     ) as RGLLayouts,
   }));
 
-  localStorage.setItem(ROW_HEIGHT_VERSION_KEY, String(CURRENT_ROW_VERSION));
+  stampRowHeightVersion();
   localStorage.setItem(DASHBOARDS_KEY, JSON.stringify(migrated));
   return migrated;
 }
@@ -371,21 +481,19 @@ function loadDashboards(): SavedDashboard[] {
       let parsed = JSON.parse(stored) as SavedDashboard[];
       // Migrate row heights from old ROW_HEIGHT=180 to new ROW_HEIGHT=80
       parsed = migrateRowHeight(parsed);
-      // Reconcile widgets against current registry
-      return parsed.map((d) => ({
-        ...d,
-        widgets: d.widgets.filter((w) =>
+      // Reconcile widgets against current registry. Compute the valid-widget
+      // set once (DRY) and guard against a corrupt entry whose `widgets` is
+      // missing — one bad dashboard must not nuke the entire saved list.
+      return parsed.map((d) => {
+        const validWidgets = (d.widgets ?? []).filter((w) =>
           WIDGET_REGISTRY.some((def) => def.id === w.widgetId),
-        ),
-        layouts: sanitizeLayouts(
-          reconcileLayouts(
-            d.layouts ?? {},
-            d.widgets.filter((w) =>
-              WIDGET_REGISTRY.some((def) => def.id === w.widgetId),
-            ),
-          ),
-        ),
-      }));
+        );
+        return {
+          ...d,
+          widgets: validWidgets,
+          layouts: reconcileLayouts(d.layouts ?? {}, validWidgets),
+        };
+      });
     }
     // Try legacy migration
     const legacy = localStorage.getItem(LEGACY_KEY);
@@ -395,11 +503,18 @@ function loadDashboards(): SavedDashboard[] {
       const dashboards = [migrated];
       localStorage.setItem(DASHBOARDS_KEY, JSON.stringify(dashboards));
       localStorage.removeItem(LEGACY_KEY);
+      stampRowHeightVersion();
       return dashboards;
     }
   } catch {
     // Fall through to default
   }
+  // Fresh (or corrupt) state builds v2-native layouts below — stamp the
+  // row-height version NOW. Without this, the first reload finds v2-native
+  // dashboards in storage with no stamp and "migrates" them ×2.25,
+  // irreversibly stretching every widget on every visit until stamped.
+  // (This was the reload-stretching bug: h2→h5, h4→h9, y scattered.)
+  stampRowHeightVersion();
   return [{ ...DEFAULT_DASHBOARD }];
 }
 
@@ -436,10 +551,14 @@ export function useDashboardLayout() {
 
   /* ─── Debounced backend write ─── */
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirty] = useState(() => localStorage.getItem(PENDING_SAVE_KEY) === '1');
+  useEffect(() => () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+  }, []);
   const syncToBackend = useCallback(
     (dbs: SavedDashboard[], active: string) => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      localStorage.setItem(PENDING_SAVE_KEY, '1');
       setDirty(true);
       debounceTimerRef.current = setTimeout(() => {
         const payload: DashboardLayoutsPayload = {
@@ -447,7 +566,13 @@ export function useDashboardLayout() {
           active_id: active,
         };
         saveMutation.mutate(payload, {
-          onSuccess: () => setDirty(false),
+          onSuccess: () => {
+            if (localStorage.getItem(DASHBOARDS_KEY) === JSON.stringify(dbs)
+              && (localStorage.getItem(ACTIVE_KEY) ?? 'default') === active) {
+              localStorage.removeItem(PENDING_SAVE_KEY);
+              setDirty(false);
+            }
+          },
         });
       }, 2000);
     },
@@ -459,12 +584,26 @@ export function useDashboardLayout() {
     if (hydratedFromBackend || !backendLayouts) return;
     setHydratedFromBackend(true);
 
+    // A reload during the debounce must not replace locally edited defaults
+    // with an older server copy. Retry the pending snapshot instead.
+    if (localStorage.getItem(PENDING_SAVE_KEY) === '1') {
+      localStorage.setItem(DASHBOARDS_KEY, JSON.stringify(dashboards));
+      syncToBackend(dashboards, activeId);
+      return;
+    }
+
     const hasBackendData =
       Array.isArray(backendLayouts.dashboards) && backendLayouts.dashboards.length > 0;
     if (!hasBackendData) return;
 
-    // Only hydrate if localStorage has no custom data (default-only or empty)
-    if (!isLocalStorageDefaultOnly()) return;
+    // A newer server edit from another machine wins over an older local
+    // snapshot; unsynced local edits were handled above.
+    const latestUpdate = (items: SavedDashboard[]) => Math.max(
+      0,
+      ...items.map((item) => Date.parse(item.updatedAt) || 0),
+    );
+    if (!isLocalStorageDefaultOnly()
+      && latestUpdate(backendLayouts.dashboards as SavedDashboard[]) <= latestUpdate(dashboards)) return;
 
     // Use backend data — user switched browser or cleared cookies
     const restored = backendLayouts.dashboards as SavedDashboard[];
@@ -478,9 +617,7 @@ export function useDashboardLayout() {
       return {
         ...d,
         widgets: validWidgets,
-        layouts: sanitizeLayouts(
-          reconcileLayouts(d.layouts ?? {}, validWidgets),
-        ),
+        layouts: reconcileLayouts(d.layouts ?? {}, validWidgets),
       };
     });
 
@@ -493,7 +630,7 @@ export function useDashboardLayout() {
       : reconciled[0].id;
     setActiveId(finalActiveId);
     localStorage.setItem(ACTIVE_KEY, finalActiveId);
-  }, [backendLayouts, hydratedFromBackend]);
+  }, [backendLayouts, hydratedFromBackend, dashboards, activeId, syncToBackend]);
 
   /* ─── Cross-tab sync ─── */
   // When another tab mutates the dashboard layout, re-read from
@@ -566,9 +703,34 @@ export function useDashboardLayout() {
 
   /* ─── Layout actions ─── */
   const updateLayouts = useCallback(
-    (layouts: RGLLayouts) => {
-      pushSnapshot({ widgets: activeDashRef.current.widgets, layouts });
-      updateActive((d) => ({ ...d, layouts }));
+    (layouts: RGLLayouts, sourceBreakpoint?: keyof typeof GRID_COLS) => {
+      const current = activeDashRef.current;
+      const next = reconcileLayouts(layouts, current.widgets);
+      if (sourceBreakpoint) {
+        const previous = new Map(
+          (current.layouts[sourceBreakpoint] ?? []).map((item) => [item.i, item]),
+        );
+        for (const item of next[sourceBreakpoint]) {
+          const before = previous.get(item.i);
+          if (!before || (before.w === item.w && before.h === item.h)) continue;
+          for (const [bp, cols] of Object.entries(GRID_COLS)) {
+            if (bp === sourceBreakpoint) continue;
+            next[bp] = next[bp].map((other) => other.i === item.i
+              ? {
+                  ...other,
+                  w: before.w === item.w
+                    ? other.w
+                    : Math.max(1, Math.round(item.w * cols / GRID_COLS[sourceBreakpoint])),
+                  h: item.h,
+                  userSized: item.userSized,
+                }
+              : other);
+          }
+        }
+      }
+      const canonical = sourceBreakpoint ? reconcileLayouts(next, current.widgets) : next;
+      pushSnapshot({ widgets: activeDashRef.current.widgets, layouts: canonical });
+      updateActive((d) => ({ ...d, layouts: canonical }));
     },
     [updateActive, pushSnapshot],
   );
@@ -603,6 +765,68 @@ export function useDashboardLayout() {
     [addWidgets],
   );
 
+  const addWidgetAndArrange = useCallback(
+    (widgetId: string) => {
+      const current = activeDashRef.current;
+      if (current.widgets.some((widget) => widget.widgetId === widgetId) || !WIDGET_REGISTRY_IDS.has(widgetId)) return;
+      const widgets = [...current.widgets, { id: generateId(), widgetId }];
+      const layouts = arrangeLayouts(current.layouts, widgets);
+      pushSnapshot({ widgets, layouts });
+      updateActive((dashboard) => ({ ...dashboard, widgets, layouts }));
+    },
+    [pushSnapshot, updateActive],
+  );
+
+  /**
+   * Placement-aware add for toolbox drops. The widget lands at the drop cell
+   * on the source breakpoint (clamped to grid bounds + registry min/max);
+   * other breakpoints auto-place at the bottom as usual. The target column
+   * is reserved during compaction so existing items move out of the way
+   * instead of pushing the dropped widget to the bottom.
+   */
+  const addWidgetAt = useCallback(
+    (widgetId: string, placement: DropPlacement, sourceBreakpoint: keyof typeof GRID_COLS) => {
+      const current = activeDashRef.current;
+      if (
+        current.widgets.some((w) => w.widgetId === widgetId)
+        || !WIDGET_REGISTRY_IDS.has(widgetId)
+      ) {
+        return;
+      }
+      const def = getWidgetDef(widgetId);
+      const newWidget: WidgetInstance = { id: generateId(), widgetId };
+      const widgets = [...current.widgets, newWidget];
+      const layouts = reconcileLayouts(current.layouts, widgets);
+      const cols = GRID_COLS[sourceBreakpoint];
+      const minW = Math.min(def?.minSize.cols ?? 1, cols);
+      const minH = def?.minSize.rows ?? 1;
+      const maxW = Math.min(def?.maxSize.cols ?? cols, cols);
+      const maxH = def?.maxSize.rows ?? 20;
+      const w = clampMinMax(Math.round(placement.w) || 1, minW, maxW);
+      const h = clampMinMax(Math.round(placement.h) || 1, minH, maxH);
+      const positioned = verticalCompactor.compact(
+        layouts[sourceBreakpoint].map((item) => item.i === newWidget.id
+          ? {
+              ...item,
+              x: clampMinMax(Math.round(placement.x) || 0, 0, Math.max(0, cols - w)),
+              y: Math.max(Math.round(placement.y) || 0, 0),
+              w,
+              h,
+              static: true,
+            }
+          : item),
+        cols,
+      ) as RGLLayout[];
+      const manualSizes = new Map(layouts[sourceBreakpoint].map((item) => [item.i, item.userSized]));
+      layouts[sourceBreakpoint] = positioned.map((item) => item.i === newWidget.id
+        ? { ...item, static: false }
+        : { ...item, userSized: manualSizes.get(item.i) });
+      pushSnapshot({ widgets, layouts });
+      updateActive((d) => ({ ...d, widgets, layouts }));
+    },
+    [updateActive, pushSnapshot],
+  );
+
   const removeWidget = useCallback(
     (instanceId: string) => {
       const current = activeDashRef.current;
@@ -630,17 +854,22 @@ export function useDashboardLayout() {
   const switchDashboard = useCallback(
     (id: string) => {
       setActiveId(id);
+      localStorage.setItem(DASHBOARDS_KEY, JSON.stringify(dashboardsRef.current));
       localStorage.setItem(ACTIVE_KEY, id);
+      if (hydratedFromBackend || localStorage.getItem(PENDING_SAVE_KEY) === '1') {
+        syncToBackend(dashboardsRef.current, id);
+      }
+      broadcast({ type: 'dashboard.layout' });
       const dash = dashboardsRef.current.find((d) => d.id === id);
       if (dash) resetSnapshot({ widgets: dash.widgets, layouts: dash.layouts });
     },
-    [resetSnapshot],
+    [hydratedFromBackend, resetSnapshot, syncToBackend],
   );
 
   const createDashboard = useCallback(
     (name: string, fromPreset?: SavedDashboard) => {
-      const id = `custom-${Date.now()}`;
-      const base = fromPreset ?? DEFAULT_DASHBOARD;
+      const id = `custom-${generateId()}`;
+      const base = fromPreset ?? { ...DEFAULT_DASHBOARD, widgets: [], layouts: buildDefaultLayouts([]) };
       const newDash: SavedDashboard = {
         ...base,
         id,
@@ -654,6 +883,20 @@ export function useDashboardLayout() {
       return id;
     },
     [dashboards, persist, resetSnapshot],
+  );
+
+  const createDashboardFromWidgets = useCallback(
+    (name: string, widgetIds: string[]) => {
+      const ids = [...new Set(widgetIds)].filter((id) => WIDGET_REGISTRY_IDS.has(id));
+      if (ids.length === 0) return;
+      const widgets = ids.map((widgetId) => ({ id: generateId(), widgetId }));
+      return createDashboard(name, {
+        ...DEFAULT_DASHBOARD,
+        widgets,
+        layouts: arrangeLayouts({}, widgets),
+      });
+    },
+    [createDashboard],
   );
 
   const renameDashboard = useCallback(
@@ -690,9 +933,16 @@ export function useDashboardLayout() {
       setDashboards((prev) => {
         const result = [...prev];
         const [moved] = result.splice(fromIndex, 1);
+        // Guard against out-of-range indices: `Array.prototype.splice` on a
+        // bad `fromIndex` yields `undefined`, which would otherwise be
+        // re-inserted and corrupt the dashboard list. Treat it as a no-op.
+        if (moved === undefined) return prev;
         result.splice(toIndex, 0, moved);
         localStorage.setItem(DASHBOARDS_KEY, JSON.stringify(result));
         syncToBackend(result, activeId);
+        // Match every other list mutation so peer tabs re-read the reordered
+        // snapshot from localStorage instead of drifting out of sync.
+        broadcast({ type: 'dashboard.layout' });
         return result;
       });
     },
@@ -700,7 +950,7 @@ export function useDashboardLayout() {
   );
 
   const duplicateDashboard = useCallback(
-    (id: string) => {
+    (id: string, name?: string) => {
       const source = dashboards.find((d) => d.id === id);
       if (!source) return;
 
@@ -729,7 +979,7 @@ export function useDashboardLayout() {
       const duplicate: SavedDashboard = {
         ...source,
         id: newId,
-        name: `${source.name} (Copy)`,
+        name: name?.trim() || `${source.name} (Copy)`,
         icon: source.icon,
         isDefault: false,
         widgets,
@@ -776,6 +1026,74 @@ export function useDashboardLayout() {
     },
     [createDashboard],
   );
+
+  /**
+   * Apply a curated ROLE preset (HELP-11) to the active dashboard, in place.
+   *
+   * Deliberately NOT `applyPreset` above: that one calls `createDashboard`,
+   * which clones a whole new `SavedDashboard`. Role presets are a curation of
+   * the dashboard the user already has — cloning would leave an orphaned copy
+   * behind on every switch and make "which one am I looking at?" a question.
+   *
+   * The composition is rebuilt from `presetWidgetIds` on every application
+   * rather than from a stored snapshot, so improving a preset improves it for
+   * everyone who selected it. Ids are validated against WIDGET_REGISTRY first:
+   * a renamed or removed widget must drop out silently rather than render a
+   * permanently-empty card.
+   *
+   * Existing layout geometry is preserved through `reconcileLayouts` — widgets
+   * the user already had keep their saved size and position, and only the
+   * newcomers get auto-placed.
+   */
+  const applyRolePreset = useCallback(
+    (role: DashboardPresetRole): boolean => {
+      const ids = presetWidgetIds(role).filter((widgetId) =>
+        WIDGET_REGISTRY_IDS.has(widgetId),
+      );
+      if (ids.length === 0) return false;
+
+      const current = activeDashRef.current;
+      // Reuse the existing instance id for a widget that is already on the
+      // dashboard so `reconcileLayouts` recognises it and keeps its geometry.
+      const existingByWidgetId = new Map(
+        current.widgets.map((w) => [w.widgetId, w] as const),
+      );
+      const widgets: WidgetInstance[] = ids.map((widgetId) => {
+        const existing = existingByWidgetId.get(widgetId);
+        return existing ?? { id: generateId(), widgetId };
+      });
+
+      const layouts = reconcileLayouts(current.layouts, widgets);
+      pushSnapshot({ widgets, layouts });
+      updateActive((d) => ({ ...d, widgets, layouts }));
+      // The marker is reconciled from the live widget set by the effect below,
+      // so this is only a fast path for the same-tick read. Undo, switch and
+      // hydration all correct it without going through here.
+      setAppliedDashboardPresetRole(role);
+      return true;
+    },
+    [updateActive, pushSnapshot],
+  );
+
+  /**
+   * Keep the "applied preset" marker honest (HELP-11).
+   *
+   * The marker used to be written once, at apply time, and never revisited —
+   * so it survived undo, a dashboard switch, backend hydration and any manual
+   * add/remove, and the Help panel went on claiming "Selected" for a layout
+   * that no longer existed.
+   *
+   * Deriving it from the ACTIVE dashboard's widget-id set on every change
+   * makes the claim structurally true: it can only say "owner" while the
+   * layout on screen actually is the owner composition. `reconcile…` writes
+   * only when the value changes, so this is cheap to run on every edit.
+   */
+  const activeWidgetIdKey = activeDashboard.widgets.map((w) => w.widgetId).join('|');
+  useEffect(() => {
+    reconcileAppliedPresetRole(activeWidgetIdKey === '' ? [] : activeWidgetIdKey.split('|'));
+    // Keyed on the widget-id string rather than the array so a re-render that
+    // produces an equal-but-new array does not re-run the reconciliation.
+  }, [activeWidgetIdKey]);
 
   const resetToDefault = useCallback(() => {
     persist([{ ...DEFAULT_DASHBOARD }], 'default');
@@ -844,9 +1162,9 @@ export function useDashboardLayout() {
   /* ─── Auto arrange ─── */
   const autoArrange = useCallback(() => {
     const current = activeDashRef.current;
-    const layouts = buildDefaultLayouts(current.widgets);
-    pushSnapshot({ widgets: current.widgets, layouts });
-    updateActive((d) => ({ ...d, layouts }));
+    const compacted = arrangeLayouts(current.layouts, current.widgets);
+    pushSnapshot({ widgets: current.widgets, layouts: compacted });
+    updateActive((d) => ({ ...d, layouts: compacted }));
   }, [updateActive, pushSnapshot]);
 
   /** Get the current widget size from the lg layout (for passing to widgets) */
@@ -927,6 +1245,7 @@ export function useDashboardLayout() {
     pinToVehicle,
     switchDashboard,
     createDashboard,
+    createDashboardFromWidgets,
     renameDashboard,
     deleteDashboard,
     reorderDashboards,
@@ -934,6 +1253,7 @@ export function useDashboardLayout() {
     updateDashboardSettings,
     updateDashboardIcon,
     applyPreset,
+    applyRolePreset,
     resetToDefault,
     // Edit mode
     editMode,
@@ -943,6 +1263,8 @@ export function useDashboardLayout() {
     // Widget CRUD
     addWidget,
     addWidgets,
+    addWidgetAndArrange,
+    addWidgetAt,
     removeWidget,
     updateWidgetConfig,
     // Layout

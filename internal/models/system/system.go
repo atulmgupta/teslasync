@@ -84,6 +84,18 @@ const (
 	GeofenceCategoryCustom     GeofenceCategory = "custom"
 )
 
+// GeofenceOrigin enumerates how a geofence came to exist.
+type GeofenceOrigin string
+
+const (
+	// GeofenceOriginManual is the default: a user created the place directly
+	// (Add Geofence modal, import, API).
+	GeofenceOriginManual GeofenceOrigin = "manual"
+	// GeofenceOriginChargingDiscovery marks a place that was auto-created from
+	// a confirmed charging session's coordinates (see AUTO-DISCOVERY rules).
+	GeofenceOriginChargingDiscovery GeofenceOrigin = "charging_discovery"
+)
+
 // Geofence mirrors the post-migration `geofences` schema. PolygonWKT is a
 // Well-Known Text POLYGON((lon lat, ...)) parsed at runtime — not server-side.
 //
@@ -92,23 +104,44 @@ const (
 // `enabled=false`; alert consumers (FSM transitions, notification dispatcher)
 // MUST filter on Enabled themselves — FindByCoordinates intentionally returns
 // disabled fences too because the reverse-geocoder uses it for friendly naming.
+//
+// Origin / NeedsReview / ArchivedAt were added by migration
+// 000228_geofence_charging_place_pricing (charging-place pricing feature):
+//   - Origin distinguishes a user-created place from one auto-discovered off
+//     a confirmed charging session (see internal/database/geofence's
+//     discovery repo). Existing manual geofences default to "manual".
+//   - NeedsReview flags a provisional/auto-discovered place awaiting a
+//     human to confirm name/type/location — surfaced as the "Needs Setup"
+//     queue in the Charging Places UI.
+//   - ArchivedAt marks a place as retired without hard-deleting it: places
+//     with sessions/rates keep their history resolvable, but are excluded
+//     from default active listings (GetAll).
 type Geofence struct {
-	ID           int64             `db:"id" json:"id"`
-	Name         string            `db:"name" json:"name"`
-	PolygonWKT   string            `db:"polygon_wkt" json:"polygon_wkt"`
-	Category     *GeofenceCategory `db:"category" json:"category,omitempty"`
-	Enabled      bool              `db:"enabled" json:"enabled"`
-	AlertOnEntry bool              `db:"alert_on_entry" json:"alert_on_entry"`
-	AlertOnExit  bool              `db:"alert_on_exit" json:"alert_on_exit"`
-	CreatedAt    time.Time         `db:"created_at" json:"created_at"`
-	UpdatedAt    time.Time         `db:"updated_at" json:"updated_at"`
+	ID                 int64             `db:"id" json:"id"`
+	Name               string            `db:"name" json:"name"`
+	PolygonWKT         string            `db:"polygon_wkt" json:"polygon_wkt"`
+	Category           *GeofenceCategory `db:"category" json:"category,omitempty"`
+	Enabled            bool              `db:"enabled" json:"enabled"`
+	AlertOnEntry       bool              `db:"alert_on_entry" json:"alert_on_entry"`
+	AlertOnExit        bool              `db:"alert_on_exit" json:"alert_on_exit"`
+	Origin             GeofenceOrigin    `db:"origin" json:"origin"`
+	NeedsReview        bool              `db:"needs_review" json:"needs_review"`
+	IsChargingLocation bool              `db:"is_charging_location" json:"is_charging_location"`
+	ArchivedAt         *time.Time        `db:"archived_at" json:"archived_at,omitempty"`
+	CreatedAt          time.Time         `db:"created_at" json:"created_at"`
+	UpdatedAt          time.Time         `db:"updated_at" json:"updated_at"`
 }
 
+// IsArchived reports whether this geofence has been archived (soft-deleted).
+// Archived places are excluded from default active listings but remain
+// resolvable by ID for historical display.
+func (g *Geofence) IsArchived() bool { return g != nil && g.ArchivedAt != nil }
+
 // Centroid computes the arithmetic mean of the polygon vertices.
-// Returns (0, 0) if PolygonWKT is empty or unparseable.
+// Returns (0, 0) for a nil receiver or if PolygonWKT is empty or unparseable.
 // WKT convention: coordinates are (longitude latitude).
 func (g *Geofence) Centroid() (lat, lon float64) {
-	if g.PolygonWKT == "" {
+	if g == nil || g.PolygonWKT == "" {
 		return 0, 0
 	}
 	start := strings.Index(g.PolygonWKT, "((")
@@ -360,25 +393,33 @@ type FSMTransition struct {
 // above) and is accessed via its own repo methods. This eliminates the
 // pre-refactor JSONB carve-out (ADR-001, ADR-005).
 type Settings struct {
-	UnitOfLength      string  `json:"unit_of_length"`
-	UnitOfTemp        string  `json:"unit_of_temp"`
-	UnitOfPressure    string  `json:"unit_of_pressure"`
-	PreferredRange    string  `json:"preferred_range"`
-	Language          string  `json:"language"`
-	BaseCostPerKWh    float64 `json:"base_cost_per_kwh"`
-	APISuspended      bool    `json:"api_suspended"`
-	Theme             string  `json:"theme"`
-	Mode              string  `json:"mode"`
-	CustomPrimary     string  `json:"custom_primary"`
-	CustomAccent      string  `json:"custom_accent"`
-	GasPricePerUnit   float64 `json:"gas_price_per_unit"`
-	GasUnit           string  `json:"gas_unit"`
-	GasEfficiencyMPG  float64 `json:"gas_efficiency_mpg"`
-	DecimalPrecision  int     `json:"decimal_precision"`
-	QuietHoursEnabled bool    `json:"quiet_hours_enabled"`
-	QuietHoursStart   string  `json:"quiet_hours_start"`
-	QuietHoursEnd     string  `json:"quiet_hours_end"`
-	AlertDigestMode   string  `json:"alert_digest_mode"`
+	UnitOfLength   string  `json:"unit_of_length"`
+	UnitOfTemp     string  `json:"unit_of_temp"`
+	UnitOfPressure string  `json:"unit_of_pressure"`
+	PreferredRange string  `json:"preferred_range"`
+	Language       string  `json:"language"`
+	BaseCostPerKWh float64 `json:"base_cost_per_kwh"`
+	APISuspended   bool    `json:"api_suspended"`
+	Theme          string  `json:"theme"`
+	Mode           string  `json:"mode"`
+	CustomPrimary  string  `json:"custom_primary"`
+	CustomAccent   string  `json:"custom_accent"`
+	// CompletedTours records which onboarding tours the user has finished or
+	// skipped so that a client whose localStorage/cookies were cleared does
+	// not re-trigger a tour the user has already seen. Each entry is a
+	// "{tourId}:{version}" marker (e.g. "main:1"); bumping a tour's version
+	// re-arms it for everyone. Persisted as a JSONB array in the typed
+	// settings key/value table (ADR-011), mirroring ai_features. Always
+	// serialised as a JSON array — "[]" when empty, never null.
+	CompletedTours    []string `json:"completed_tours"`
+	GasPricePerUnit   float64  `json:"gas_price_per_unit"`
+	GasUnit           string   `json:"gas_unit"`
+	GasEfficiencyMPG  float64  `json:"gas_efficiency_mpg"`
+	DecimalPrecision  int      `json:"decimal_precision"`
+	QuietHoursEnabled bool     `json:"quiet_hours_enabled"`
+	QuietHoursStart   string   `json:"quiet_hours_start"`
+	QuietHoursEnd     string   `json:"quiet_hours_end"`
+	AlertDigestMode   string   `json:"alert_digest_mode"`
 	// CurrencySymbol is the Unicode glyph rendered alongside currency
 	// values (e.g. "$", "€", "£"). The frontend uses this verbatim;
 	// no ISO 4217 lookup is performed on the wire. Defaults to "$".
@@ -431,6 +472,19 @@ type Settings struct {
 	// consumers re-render with the new colours when the user toggles.
 	// (Phase 45 / 23.)
 	ChartPalette string `json:"chart_palette"`
+
+	// ── Typography preferences (Typography Unit 0) ──
+	// Written by the frontend FontProvider; drive the --font-* CSS variables
+	// at the display boundary only. Defaults mirror DEFAULT_FONT_PREFS in
+	// web/src/components/ui/FontProvider.tsx.
+	FontFamily        string  `json:"font_family"`         // sans preset id (inter/system/roboto/…) or "custom"
+	FontMono          string  `json:"font_mono"`           // mono preset id (jetbrains/fira/…) or "custom"
+	FontCustomSans    string  `json:"font_custom_sans"`    // custom sans CSS font stack
+	FontCustomMono    string  `json:"font_custom_mono"`    // custom mono CSS font stack
+	FontScale         float64 `json:"font_scale"`          // text size multiplier written to --font-scale
+	FontLeading       float64 `json:"font_leading"`        // base line-height written to --leading
+	FontTracking      string  `json:"font_tracking"`       // base letter-spacing (em) written to --tracking
+	FontHeadingWeight int     `json:"font_heading_weight"` // heading weight written to --font-weight-bold
 
 	// AIMode is the top-level AI feature gate (ADR-015). One of:
 	//   - "off"   (default) — every AI surface is hidden, every

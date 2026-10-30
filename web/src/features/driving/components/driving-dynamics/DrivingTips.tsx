@@ -1,70 +1,122 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Lightbulb, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Lightbulb, ShieldCheck, type LucideIcon } from 'lucide-react';
 
-import { GlassPanel } from '@/components/ui';
-import { FadeIn } from '@/components/motion';
+import { GlassPanel, PanelTitle, Text } from '@/components/ui';
+import { EmptyState, QueryError, Skeleton } from '@/components/feedback';
 import { cn } from '@/lib/cn';
-import type { MotorStats, ThrottleStyle } from './helpers';
+import type { MotorHistoryQuery } from '@/api/hooks/useVehicles';
+import { useMotorStats } from './useMotorStats';
 
-interface DrivingTipsProps {
-  motorStats: MotorStats | null;
-  throttleStyle: ThrottleStyle | null;
+/**
+ * Tone drives the per-tip icon. It is derived from the tip itself so the
+ * glyph always matches the message: a caution tip never shows a reassuring
+ * shield and the "no data yet" prompt never shows a warning triangle.
+ */
+type TipTone = 'info' | 'positive' | 'caution';
+
+interface Tip {
+  id: string;
+  text: string;
+  tone: TipTone;
 }
 
-export default function DrivingTips({ motorStats, throttleStyle }: DrivingTipsProps) {
-  const { t } = useTranslation();
+interface DrivingTipsProps {
+  vehicleId: number | null | undefined;
+  historyQuery?: MotorHistoryQuery;
+}
 
-  const tips = useMemo(() => {
-    const list: string[] = [];
+const TONE_ICON: Record<TipTone, LucideIcon> = {
+  info: Lightbulb,
+  positive: ShieldCheck,
+  caution: AlertTriangle,
+};
+
+const TONE_ICON_CLASS: Record<TipTone, string> = {
+  info: 'text-sky-300',
+  positive: 'text-emerald-300',
+  caution: 'text-amber-300',
+};
+
+export default function DrivingTips({ vehicleId, historyQuery }: DrivingTipsProps) {
+  const { t } = useTranslation();
+  const query = useMotorStats(vehicleId, historyQuery);
+  const { motorStats } = query;
+
+  const tips = useMemo<Tip[]>(() => {
+    const list: Tip[] = [];
+
     if (!motorStats) {
-      list.push(t('dynamics.tipNoData', 'Drive your vehicle to start collecting dynamics data.'));
       return list;
     }
-    if (motorStats.avgPower > 80) {
-      list.push(t('dynamics.tipEaseAccel', 'Ease into the accelerator — gradual inputs save energy and tire wear.'));
-      list.push(t('dynamics.tipBrakeEarly', 'Brake earlier and lighter to improve regen capture.'));
-    } else if (motorStats.avgPower > 20) {
-      list.push(t('dynamics.tipSmoothThrottle', 'Smooth throttle transitions can improve efficiency by 10–15%.'));
-      list.push(t('dynamics.tipCoast', 'Lift off the pedal earlier to let regen do the work.'));
-    } else {
-      list.push(t('dynamics.tipGreat', 'Excellent driving style! Maintaining this maximizes range and comfort.'));
-      list.push(t('dynamics.tipKeep', 'Keep monitoring your scores — consistency is key.'));
+
+    if (motorStats.avgPower != null) {
+      list.push({
+        id: 'power-context',
+        tone: 'info',
+        text: t('dynamics.guidance.power', 'Compare power peaks with the trip’s speed and road conditions. Average motor power alone cannot tell whether acceleration was smooth or efficient.'),
+      });
     }
-    if (motorStats.maxMotorTemp > 120) {
-      list.push(t('dynamics.tipThermal', 'Motor temps are running high — consider easing off sustained high power.'));
+    if (motorStats.peakRegen != null) {
+      list.push({
+        id: 'regen-context',
+        tone: 'info',
+        text: t('dynamics.guidance.regen', 'Review energy recovered alongside energy used. A peak regen reading is not a measure of braking quality, and friction-brake use cannot be reconstructed from motor power.'),
+      });
     }
+    if (motorStats.maxTorque != null) {
+      list.push({
+        id: 'torque-context',
+        tone: 'info',
+        text: t('dynamics.guidance.torque', 'Use the front and rear torque traces to see which axle reported load. Gaps are missing telemetry, not evidence that an axle was inactive.'),
+      });
+    }
+    if (motorStats.maxMotorTemp != null) {
+      list.push({
+        id: 'thermal-context',
+        tone: 'info',
+        text: t('dynamics.guidance.thermal', 'Temperature adds context to sustained motor load. Without the vehicle’s limiting signals, these samples do not prove overheating or reduced power.'),
+      });
+    }
+
     return list;
   }, [motorStats, t]);
 
   return (
-    <FadeIn delay={0.6}>
-      <GlassPanel className="p-6">
-        <div className="mb-4 flex items-center gap-3">
-          <Lightbulb className="h-5 w-5 text-yellow-400" />
-          <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-            {t('dynamics.recommendations', 'Driving Style Recommendations')}
-          </h2>
-        </div>
-        <div className="space-y-3">
-          {tips.map((tip, i) => (
-            <div
-              key={i}
+    <GlassPanel className="h-full p-4 sm:p-5">
+      <PanelTitle className="mb-4 flex items-center gap-2">
+        <Lightbulb className="h-4 w-4 text-amber-300" aria-hidden="true" />
+        {t('dynamics.guidance.title', 'How to read this ride')}
+      </PanelTitle>
+      {query.isLoading ? <Skeleton className="h-20" /> : query.isError ? (
+        <QueryError error={query.error} onRetry={query.refetch} />
+      ) : tips.length === 0 ? (
+        <EmptyState /* no-action: historical evidence is unavailable for this selection */
+          message={t('dynamics.guidance.empty', 'No measured motor evidence available for trip-specific guidance.')}
+        />
+      ) : (
+      <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {tips.map((tip) => {
+          const Icon = TONE_ICON[tip.tone];
+          return (
+            <li
+              key={tip.id}
+              data-tone={tip.tone}
               className={cn(
                 'flex items-start gap-3 rounded-lg p-3',
-                'bg-white/[0.03] border border-white/[0.06]',
+                'bg-[var(--surface-2)] border border-[var(--border-default)]',
               )}
             >
-              {throttleStyle === 'conservative' ? (
-                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-green-400" />
-              ) : (
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-yellow-400" />
-              )}
-              <span className="text-sm text-[var(--text-secondary)]">{tip}</span>
-            </div>
-          ))}
-        </div>
-      </GlassPanel>
-    </FadeIn>
+              <Icon
+                className={cn('mt-0.5 h-4 w-4 shrink-0', TONE_ICON_CLASS[tip.tone])}
+                aria-hidden="true"
+              />
+              <Text as="span" size="sm" color="secondary">{tip.text}</Text>
+            </li>
+          );
+        })}
+      </ul>
+      )}
+    </GlassPanel>
   );
 }

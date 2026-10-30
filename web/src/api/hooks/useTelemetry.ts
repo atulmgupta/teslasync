@@ -1,16 +1,30 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueries, useMutation, useQueryClient } from '@tanstack/react-query';
 import { request } from '../client';
 import { safeArray } from '@/lib/safeArray';
 import { INTERVALS, STALE_TIMES } from '@/lib/constants';
+import { queryPolicy } from '../queryPolicy';
+import { deriveDataState, type DataState } from '../dataState';
 import { useToast } from '@/components/feedback/Toast';
-import type { SignalHistoryResponse, SignalStats, TelemetryStatus, VehicleTelemetry } from '@/types/telemetry';
-import type { SignalCatalogEntry, SignalObservation } from '@/types/signals';
+import type { SignalHistoryResponse, SignalStats, TelemetryStatus } from '@/types/telemetry';
+import { telemetryUptimeSeconds, telemetryVehicleList } from '@/types/telemetry';
+import type { SignalsCatalogResponse, SignalObservation } from '@/types/signals';
 
 export const telemetryKeys = {
   signals: (vehicleId: number) => ['signals', vehicleId] as const,
   liveSignals: (vehicleId?: number) => ['live-signals', vehicleId] as const,
   signalStats: (vehicleId: number) => ['signal-stats', vehicleId] as const,
-  signalHistory: (vehicleId: number, signal: string, hours: number) => ['signal-history', vehicleId, signal, hours] as const,
+  signalHistory: (vehicleId: number, signal: string, hours: number, from?: string, to?: string) =>
+    from === undefined && to === undefined
+      ? ['signal-history', vehicleId, signal, hours] as const
+      : ['signal-history', vehicleId, signal, hours, from, to] as const,
+  signalAnalysisHistory: (vehicleId: number, signal: string, hours: number, limit: number, from?: string, to?: string) =>
+    from === undefined && to === undefined
+      ? ['signal-analysis-history', vehicleId, signal, hours, limit] as const
+      : ['signal-analysis-history', vehicleId, signal, hours, limit, from, to] as const,
+  signalEvidenceHistory: (vehicleId: number, signal: string, hours: number, limit: number, from?: string, to?: string) =>
+    from === undefined && to === undefined
+      ? ['signal-evidence-history', vehicleId, signal, hours, limit] as const
+      : ['signal-evidence-history', vehicleId, signal, hours, limit, from, to] as const,
   signalLog: (vehicleId: number, signal: string, hours: number, page: number) => ['signal-log', vehicleId, signal, hours, page] as const,
   signalDiff: (vehicleId: number, signal: string, from: string, to: string) => ['signal-diff', vehicleId, signal, from, to] as const,
   signalDiffServer: (vehicleId: number, atA: string, atB: string, signalsCsv: string) =>
@@ -24,10 +38,56 @@ export const telemetryKeys = {
 export interface VehicleLiveSignal {
   value: unknown;
   timestamp?: string;
+  /**
+   * Canonical `protomodel.ValueKind` name for the field, e.g.
+   * `"ValueKindFloat"` / `"ValueKindBool"` (Phase-42 typed live envelope).
+   */
+  kind?: string;
+  /**
+   * Layered live-state source classification emitted by the backend
+   * `signalinspect` handler: `'l1'` (fresh in-process), `'l2'` (legacy Redis),
+   * `'stale'` (older than the freshness window), or `'unknown'`.
+   */
+  source?: string;
+  /** Age of the value in milliseconds at read time. */
+  age_ms?: number;
+  /** Typed timestamp mirror of `timestamp`. */
+  ts?: string;
+}
+
+export interface SignalEvidenceBundleSeries {
+  signal: string;
+  response: SignalHistoryResponse;
+}
+
+export interface SignalEvidenceWindow {
+  startInstant: string;
+  endInstantExclusive: string;
+}
+
+export interface SignalEvidenceBundleSource {
+  signal: string;
+  state: DataState<SignalHistoryResponse>;
+}
+
+export interface SignalEvidenceBundleResult {
+  data: SignalEvidenceBundleSeries[];
+  sources: SignalEvidenceBundleSource[];
+  isLoading: boolean;
+  isPending?: boolean;
+  fetchStatus?: 'fetching' | 'paused' | 'idle';
+  isFetching: boolean;
+  isError: boolean;
+  error: Error | null;
+  refetch: () => Promise<void>;
 }
 
 export interface VehicleLiveSignalsResponse {
   vehicle_id?: number;
+  /** Number of live signals in the snapshot (backend-computed). */
+  count?: number;
+  /** Server timestamp when the snapshot was assembled. */
+  at?: string;
   signals?: Record<string, VehicleLiveSignal | unknown>;
 }
 
@@ -103,14 +163,19 @@ export function useVehicleLiveSignals(
   opts?: UseVehicleLiveSignalsOptions,
 ) {
   const enabled = opts?.enabled ?? true;
+  const interval = opts?.refetchInterval;
   return useQuery({
     queryKey: telemetryKeys.liveSignals(vehicleId),
     queryFn: ({ signal }) => getVehicleLiveSignals(vehicleId ?? 0, { signal }),
     enabled: !!vehicleId && enabled,
-    staleTime: STALE_TIMES.REALTIME,
-    refetchInterval: opts?.refetchInterval ?? false,
-    refetchIntervalInBackground: false,
-    retry: 1,
+    // Volatility tier instead of hand-tuned constants. A caller that asks
+    // for a faster cadence than the tier's 5 s cache window also narrows the
+    // window to match, so the poll can never fire against fresh cache
+    // (`queryPolicy` clamps the interval up to `staleTime` otherwise).
+    ...queryPolicy('live', {
+      refetchInterval: interval ?? false,
+      ...(interval != null ? { staleTime: interval } : {}),
+    }),
   });
 }
 
@@ -122,21 +187,161 @@ export function useSignalStats(vehicleId: number) {
   });
 }
 
-export function useSignalHistory(vehicleId: number, signal: string, hours: number) {
+export function useSignalHistory(
+  vehicleId: number,
+  signal: string,
+  hours: number,
+  window?: SignalEvidenceWindow,
+) {
   return useQuery({
-    queryKey: telemetryKeys.signalHistory(vehicleId, signal, hours),
-    queryFn: ({ signal }) => request<SignalHistoryResponse>(`/signals/${vehicleId}/${signal}/history?hours=${hours}`, { signal }),
+    queryKey: telemetryKeys.signalHistory(
+      vehicleId, signal, hours, window?.startInstant, window?.endInstantExclusive,
+    ),
+    // Rename the query context's AbortSignal so it does NOT shadow the outer
+    // `signal` (the signal NAME). Destructuring `{ signal }` here would
+    // stringify the AbortSignal into the URL path segment
+    // (`/signals/1/[object AbortSignal]/history`) and drop the name entirely.
+    queryFn: ({ signal: abortSignal }) => {
+      // Workspace instants have millisecond precision; BETWEEN includes its
+      // end, so retain the final PostgreSQL microsecond before the boundary.
+      let range = `hours=${hours}`;
+      if (window) {
+        const inclusiveEnd = new Date(Date.parse(window.endInstantExclusive) - 1)
+          .toISOString().replace('Z', '999Z');
+        range = `from=${encodeURIComponent(window.startInstant)}&to=${encodeURIComponent(inclusiveEnd)}`;
+      }
+      return request<SignalHistoryResponse>(
+        `/signals/${vehicleId}/${encodeURIComponent(signal)}/history?${range}`,
+        { signal: abortSignal },
+      );
+    },
     enabled: vehicleId > 0 && !!signal,
     refetchInterval: INTERVALS.STANDARD,
+  });
+}
+
+/**
+ * Fetches the backend's largest supported signal window for statistical
+ * analysis without expanding ordinary sparkline/history queries.
+ * An explicit workspace window takes precedence over the relative hours.
+ */
+export function useSignalAnalysisHistory(
+  vehicleId: number,
+  signalName: string,
+  hours: number,
+  limit = 10_000,
+  window?: SignalEvidenceWindow,
+) {
+  const boundedHours = Number.isFinite(hours)
+    ? Math.max(1, Math.min(24 * 365, Math.floor(hours)))
+    : 24;
+  const boundedLimit = Number.isFinite(limit)
+    ? Math.max(1, Math.min(10_000, Math.floor(limit)))
+    : 10_000;
+  return useQuery({
+    queryKey: telemetryKeys.signalAnalysisHistory(
+      vehicleId,
+      signalName,
+      boundedHours,
+      boundedLimit,
+      window?.startInstant,
+      window?.endInstantExclusive,
+    ),
+    queryFn: ({ signal }) =>
+      request<SignalHistoryResponse>(
+        `/signals/${vehicleId}/${encodeURIComponent(signalName)}/history?${window
+          ? `from=${encodeURIComponent(window.startInstant)}&to=${encodeURIComponent(window.endInstantExclusive)}`
+          : `hours=${boundedHours}`}&limit=${boundedLimit}`,
+        { signal },
+      ),
+    enabled: vehicleId > 0 && signalName.length > 0,
+    staleTime: STALE_TIMES.MODERATE,
+    refetchInterval: INTERVALS.STANDARD,
+    refetchIntervalInBackground: false,
+  });
+}
+
+/**
+ * Loads a bounded set of signal histories for local evidence analysis.
+ * Each signal keeps an independent cache entry and cancellation signal so
+ * changing the focal signal does not strand obsolete multi-request work.
+ * Sources include pending and failed identities; retained responses remain
+ * in data after refresh failure, with historical trust and retry metadata.
+ */
+export function useSignalEvidenceBundle(
+  vehicleId: number,
+  signalNames: readonly string[],
+  hours: number,
+  limit = 10_000,
+  window?: SignalEvidenceWindow,
+): SignalEvidenceBundleResult {
+  const boundedHours = Number.isFinite(hours)
+    ? Math.max(1, Math.min(24 * 365, Math.floor(hours)))
+    : 72;
+  const boundedLimit = Number.isFinite(limit)
+    ? Math.max(1, Math.min(10_000, Math.floor(limit)))
+    : 10_000;
+  const normalizedSignals = Array.from(
+    new Set(signalNames.map((name) => name.trim()).filter((name) => name.length > 0)),
+  ).slice(0, 8);
+
+  return useQueries({
+    queries: normalizedSignals.map((signalName) => ({
+      queryKey: telemetryKeys.signalEvidenceHistory(
+        vehicleId,
+        signalName,
+        boundedHours,
+        boundedLimit,
+        window?.startInstant,
+        window?.endInstantExclusive,
+      ),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        request<SignalHistoryResponse>(
+          `/signals/${vehicleId}/${encodeURIComponent(signalName)}/history?${window
+            ? `from=${encodeURIComponent(window.startInstant)}&to=${encodeURIComponent(window.endInstantExclusive)}`
+            : `hours=${boundedHours}`}&limit=${boundedLimit}`,
+          { signal },
+        ),
+      enabled: vehicleId > 0,
+      staleTime: STALE_TIMES.MODERATE,
+      refetchInterval: false,
+    })),
+    combine: (results): SignalEvidenceBundleResult => ({
+      sources: results.map((result, index) => ({
+        signal: normalizedSignals[index]!,
+        state: deriveDataState(result, {
+          provenance: 'historical',
+          unavailable: result.isSuccess
+            && Array.isArray(result.data?.data)
+            && result.data.data.length === 0,
+        }),
+      })),
+      data: results.flatMap((result, index) =>
+        result.data == null
+          ? []
+          : [{ signal: normalizedSignals[index]!, response: result.data }],
+      ),
+      isLoading: results.some((result) => result.isLoading),
+      isPending: results.some((result) => result.isPending),
+      fetchStatus: results.some((result) => result.fetchStatus === 'fetching')
+        ? 'fetching'
+        : results.some((result) => result.fetchStatus === 'paused') ? 'paused' : 'idle',
+      isFetching: results.some((result) => result.isFetching),
+      isError: results.some((result) => result.isError),
+      error: results.find((result) => result.error != null)?.error ?? null,
+      refetch: async () => {
+        await Promise.all(results.map((result) => result.refetch()));
+      },
+    }),
   });
 }
 
 export function useSignalLog(vehicleId: number, signal: string, hours: number, page: number, pageSize: number) {
   return useQuery({
     queryKey: telemetryKeys.signalLog(vehicleId, signal, hours, page),
-    queryFn: ({ signal }) =>
+    queryFn: ({ signal: abortSignal }) =>
       request<SignalHistoryResponse>(
-        `/signals/${vehicleId}/${signal}/history?hours=${hours}&page=${page}&page_size=${pageSize}`, { signal }
+        `/signals/${vehicleId}/${signal}/history?hours=${hours}&page=${page}&page_size=${pageSize}`, { signal: abortSignal }
       ),
     enabled: vehicleId > 0 && !!signal,
   });
@@ -145,8 +350,8 @@ export function useSignalLog(vehicleId: number, signal: string, hours: number, p
 export function useSignalDiff(vehicleId: number, signal: string, from: string, to: string) {
   return useQuery({
     queryKey: telemetryKeys.signalDiff(vehicleId, signal, from, to),
-    queryFn: ({ signal }) =>
-      request<SignalHistoryResponse>(`/signals/${vehicleId}/${signal}/history?from=${from}&to=${to}`, { signal }),
+    queryFn: ({ signal: abortSignal }) =>
+      request<SignalHistoryResponse>(`/signals/${vehicleId}/${signal}/history?from=${from}&to=${to}`, { signal: abortSignal }),
     enabled: vehicleId > 0 && !!signal && !!from && !!to,
   });
 }
@@ -260,27 +465,15 @@ export function useMQTTStatus() {
     queryKey: telemetryKeys.mqttStatus,
     queryFn: async ({ signal }) => {
       const raw = await request<TelemetryStatus>('/telemetry', { signal });
-      // Backend returns vehicles as Record<vin, VehicleStreamState>.
-      // Normalize to array for the page.
-      const vehiclesRaw = raw.vehicles ?? raw.streaming_vehicles;
-      let vehiclesArr: VehicleTelemetry[] = [];
-      if (Array.isArray(vehiclesRaw)) {
-        vehiclesArr = vehiclesRaw;
-      } else if (vehiclesRaw && typeof vehiclesRaw === 'object') {
-        vehiclesArr = Object.entries(vehiclesRaw).map(([vin, v]) => ({
-          ...v,
-          vin,
-          signalCount: v.signalCount ?? v.signal_count ?? 0,
-          batchCount: v.batchCount ?? v.batch_count ?? 0,
-          signalsPerSecond: v.signalsPerSecond ?? v.signals_per_second,
-          lastReceived: v.lastReceived ?? v.last_received,
-        }));
-      }
+      // The backend has shipped vehicles as an array or a Record<vin, …> map,
+      // under `vehicles` or the older `streaming_vehicles`, in either casing.
+      // telemetryVehicleList() preserves unknown versus observed empty lists
+      // (and telemetryUptimeSeconds() resolves the dual-shape uptime field).
       return {
         ...raw,
-        uptimeSeconds: raw.uptimeSeconds ?? raw.uptime_seconds,
-        vehicles: vehiclesArr,
-      } as TelemetryStatus & { vehicles: VehicleTelemetry[] };
+        uptimeSeconds: telemetryUptimeSeconds(raw),
+        vehicles: telemetryVehicleList(raw),
+      };
     },
     refetchInterval: INTERVALS.REALTIME,
   });
@@ -288,22 +481,40 @@ export function useMQTTStatus() {
 
 // ─── Typed Signal Hooks ──────────────────────────────────────────────────────
 
-/**
- * DEPRECATED. The backend `/signals/catalog` route was deleted alongside
- * `signal_catalog_handler.go`; the typed
- * `signal_log` pipeline (migrations 000167+) plus
- * `internal/api/signal_handler.go`'s `/signals/{vehicleID}/available`
- * endpoint are now the authoritative catalog surface. This hook will
- * reliably 404 in production. Kept (not removed) because the
- * `features/dashboard` SignalCatalogWidget still imports it; its UI
- * surfaces the resulting query error gracefully. A future replacement
- * should source the catalog from `useSignals()` (via `/available`) or
- * from `protomodel.Signals` exposed through a new endpoint.
- */
+function validateSignalCatalog(payload: unknown): SignalsCatalogResponse {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value != null && typeof value === 'object' && !Array.isArray(value);
+  const isIdentity = (value: unknown) =>
+    typeof value === 'string' && value.trim().length > 0;
+  const isTimestamp = (value: unknown) =>
+    typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+    && Number.isFinite(Date.parse(value));
+  const isCount = (value: unknown) =>
+    value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+
+  if (!isRecord(payload) || !Array.isArray(payload.signals) || !isTimestamp(payload.generated_at)) {
+    throw new Error('Invalid signal catalog envelope');
+  }
+  for (const [index, row] of payload.signals.entries()) {
+    if (!isRecord(row)
+      || !isIdentity(row.field)
+      || !isIdentity(row.destination)
+      || !isIdentity(row.value_kind)
+      || !(row.last_seen_at === null || isTimestamp(row.last_seen_at))
+      || !isCount(row.sample_count_total)
+      || !isCount(row.vehicle_count)) {
+      throw new Error(`Invalid signal catalog row at index ${index}`);
+    }
+  }
+  return payload as unknown as SignalsCatalogResponse;
+}
+
 export function useSignalCatalog() {
   return useQuery({
     queryKey: ['signal-catalog'],
-    queryFn: ({ signal }) => request<SignalCatalogEntry[]>('/signals/catalog', { signal }),
+    queryFn: async ({ signal }) =>
+      validateSignalCatalog(await request<unknown>('/signals/catalog', { signal })),
     staleTime: STALE_TIMES.SLOW,
   });
 }
@@ -335,7 +546,7 @@ export function useSignalCatalog() {
  */
 export function useSignalObservations(
   vehicleId: number | string | undefined,
-  opts?: { signal_name?: string; since?: string; until?: string; limit?: number },
+  opts?: { signal_name?: string; since?: string; until?: string; limit?: number; refetchInterval?: number },
 ) {
   const params = new URLSearchParams();
   if (vehicleId != null) params.set('vehicle_id', String(vehicleId));
@@ -358,6 +569,7 @@ export function useSignalObservations(
     },
     enabled: !!vehicleId,
     staleTime: STALE_TIMES.REALTIME,
+    refetchInterval: opts?.refetchInterval,
   });
 }
 
@@ -492,7 +704,8 @@ export function useRefreshFleetTelemetryErrorVINs() {
   const qc = useQueryClient();
   const toast = useToast();
   return useMutation({
-    mutationFn: () => request('/tesla/fleet-telemetry/error-vins/refresh', { method: 'POST' }),
+    networkMode: 'always',
+    mutationFn: () => request('/tesla/fleet-telemetry/error-vins/refresh', { method: 'POST', requiresLiveMode: true }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['fleet-telemetry-error-vins'] });
       toast.success('Telemetry error VINs refreshed');
@@ -507,7 +720,8 @@ export function useRefreshFleetTelemetryErrors() {
   const qc = useQueryClient();
   const toast = useToast();
   return useMutation({
-    mutationFn: () => request('/tesla/fleet-telemetry/errors/refresh', { method: 'POST' }),
+    networkMode: 'always',
+    mutationFn: () => request('/tesla/fleet-telemetry/errors/refresh', { method: 'POST', requiresLiveMode: true }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['fleet-telemetry-errors'] });
       toast.success('Telemetry errors refreshed');

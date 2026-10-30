@@ -13,13 +13,17 @@
  * this yet, and "personal" means truly personal.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useState, type KeyboardEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useTranslation } from 'react-i18next'
 import { Target, Info } from 'lucide-react'
-import { GlassPanel, Button, Input } from '@/components/ui'
+import { GlassPanel, Button, Input, PanelTitle, Text, Caption, Tabs } from '@/components/ui'
+import { QueryError, StaleRefreshWarning } from '@/components/feedback'
+import { useDataState } from '@/hooks/useDataState'
 import { request } from '@/api/client'
-import { cn } from '@/lib/cn'
-import { fmtPercent } from '@/lib/numberFormat'
+import { SystemSummaryBrief } from '../operationalbrief-all/SystemSummaryBrief'
+import { isFiniteNumber } from '@/lib/numberFormat'
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 type Window = '24h' | '7d' | '30d' | '90d' | '1y'
 
@@ -51,16 +55,32 @@ function loadTarget(): number {
 }
 
 export function SLOTrackingCard() {
+  const { fmtPercent } = useNumberFormatting();
+  const { t } = useTranslation()
   const [win, setWin] = useState<Window>('30d')
   const [target, setTargetState] = useState<number>(() => loadTarget())
   const [editing, setEditing] = useState(false)
   const [draftTarget, setDraftTarget] = useState<string>(String(target))
+  const tabsId = useId()
+  const windowLabels: Record<Window, string> = {
+    '24h': t('systemStatus.slo.windows.day', 'Last 24 hours'),
+    '7d': t('systemStatus.slo.windows.week', 'Last 7 days'),
+    '30d': t('systemStatus.slo.windows.month', 'Last 30 days'),
+    '90d': t('systemStatus.slo.windows.quarter', 'Last 90 days'),
+    '1y': t('systemStatus.slo.windows.year', 'Last year'),
+  }
+  const windowTabs = (Object.keys(WINDOW_LABEL) as Window[]).map((key) => ({
+    key,
+    label: t('systemStatus.slo.windowLabel', '{{window}} · {{label}}', { window: key, label: windowLabels[key] }),
+  }))
 
-  const { data, isLoading, error } = useQuery({
+  const query = useQuery({
     queryKey: ['status-uptime', win],
     queryFn: () => request<UptimeWindow>(`/status/uptime?window=${win}`),
     refetchInterval: 60_000,
   })
+  const { data, isLoading } = query
+  const state = useDataState(query, { provenance: 'historical' })
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -68,15 +88,20 @@ export function SLOTrackingCard() {
     }
   }, [target])
 
-  const pct = data?.uptime_percent ?? null
-  const tone = useMemo(() => {
-    if (pct == null) return 'text-[var(--text-muted)]'
-    if (pct >= target) return 'text-green-300'
-    if (pct >= target - 1) return 'text-amber-300'
-    return 'text-red-300'
-  }, [pct, target])
+  // Uptime is only meaningful when the API returns a finite percentage. A
+  // missing / null / NaN value must read as "unknown" (—), never a misleading
+  // 0.00% painted in the failure tone (which is what an unguarded `?? null`
+  // that lets NaN through would produce, since `NaN == null` is false).
+  const rawPct = data?.uptime_percent
+  const hasHistory = data?.historical_source === 'series'
+  const showControls = !data || hasHistory
+  const pct = hasHistory && isFiniteNumber(rawPct) ? rawPct : null
+  const rawHealthy = data?.healthy_count
+  const healthy = isFiniteNumber(rawHealthy) ? rawHealthy : null
+  const rawTotal = data?.total_count
+  const totalComponents = isFiniteNumber(rawTotal) ? rawTotal : null
 
-  const handleSaveTarget = () => {
+  const handleSaveTarget = useCallback(() => {
     const n = Number(draftTarget)
     if (!Number.isFinite(n) || n <= 0 || n > 100) {
       setDraftTarget(String(target))
@@ -85,82 +110,125 @@ export function SLOTrackingCard() {
     }
     setTargetState(n)
     setEditing(false)
-  }
+  }, [draftTarget, target])
+
+  const handleCancelEdit = useCallback(() => {
+    setEditing(false)
+    setDraftTarget(String(target))
+  }, [target])
+
+  // Always seed the draft from the current target so the input never opens on
+  // a stale value, regardless of how `target` last changed.
+  const handleStartEdit = useCallback(() => {
+    setDraftTarget(String(target))
+    setEditing(true)
+  }, [target])
+
+  const handleTargetKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        handleSaveTarget()
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        handleCancelEdit()
+      }
+    },
+    [handleSaveTarget, handleCancelEdit],
+  )
 
   return (
     <GlassPanel className="p-4">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Target className="h-4 w-4 text-[var(--text-secondary)]" aria-hidden />
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">Uptime &amp; SLO</h3>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <Target className="h-4 w-4 text-[var(--text-secondary)]" aria-hidden="true" />
+          <PanelTitle as="h3">{t('systemStatus.slo.title', 'Uptime & SLO')}</PanelTitle>
         </div>
-        <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+        {showControls && <div className="flex flex-wrap items-center gap-1.5">
           {editing ? (
             <>
-              <span>Target</span>
+              <Caption>{t('systemStatus.slo.target', 'Target')}</Caption>
               <Input
                 value={draftTarget}
                 onChange={(e) => setDraftTarget(e.target.value)}
+                onKeyDown={handleTargetKeyDown}
                 type="number"
                 min={1}
                 max={100}
                 step={0.1}
                 className="w-20"
-                aria-label="Target uptime percentage"
+                aria-label={t('systemStatus.slo.targetAria', 'Target uptime percentage')}
               />
-              <span>%</span>
-              <Button type="button" size="sm" variant="primary" onClick={handleSaveTarget}>Save</Button>
-              <Button type="button" size="sm" variant="ghost" onClick={() => { setEditing(false); setDraftTarget(String(target)) }}>Cancel</Button>
+              <Caption>%</Caption>
+              <Button type="button" size="sm" variant="primary" wrapLabel onClick={handleSaveTarget}>{t('common.save', 'Save')}</Button>
+              <Button type="button" size="sm" variant="ghost" wrapLabel onClick={handleCancelEdit}>{t('common.cancel', 'Cancel')}</Button>
             </>
           ) : (
             <>
-              <span>Target {target}%</span>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(true)} className="text-xs">Edit</Button>
+              <Caption>{t('systemStatus.slo.targetValue', 'Target {{target}}%', { target })}</Caption>
+              <Button type="button" size="sm" variant="ghost" wrapLabel onClick={handleStartEdit}>{t('common.edit', 'Edit')}</Button>
             </>
           )}
-        </div>
+        </div>}
       </div>
 
-      <div className="mt-3 flex flex-wrap items-baseline gap-3">
-        <div className={cn('text-3xl font-semibold tabular-nums', tone)} aria-live="polite">
-          {pct == null ? '—' : fmtPercent(pct, 2)}
-        </div>
-        <div className="text-xs text-[var(--text-muted)]">
-          {WINDOW_LABEL[win]} · {data?.healthy_count ?? '—'} / {data?.total_count ?? '—'} components healthy
-        </div>
-      </div>
-
-      <div className="mt-3 flex flex-wrap gap-1" role="tablist" aria-label="Uptime window selector">
-        {(Object.keys(WINDOW_LABEL) as Window[]).map((w) => (
-          <button
-            key={w}
-            type="button"
-            role="tab"
-            aria-selected={win === w}
-            onClick={() => setWin(w)}
-            className={cn(
-              'rounded-full px-3 py-1 text-xs font-medium transition-colors',
-              win === w
-                ? 'bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-400/40'
-                : 'bg-white/[0.04] text-[var(--text-secondary)] hover:bg-white/[0.08]',
-            )}
-          >
-            {w}
-          </button>
-        ))}
+      <StaleRefreshWarning state={state} label={t('systemStatus.slo.title', 'Uptime & SLO')} />
+      {showControls && (
+        <Tabs
+          tabs={windowTabs}
+          activeTab={win}
+          onChange={(key) => {
+            if (Object.prototype.hasOwnProperty.call(WINDOW_LABEL, key)) setWin(key as Window)
+          }}
+          idBase={tabsId}
+          ariaLabel={t('systemStatus.slo.windowAria', 'Uptime window selector')}
+          className="mt-3"
+        />
+      )}
+      <div
+        role={showControls ? 'tabpanel' : undefined}
+        id={showControls ? `${tabsId}-panel-${win}` : undefined}
+        aria-labelledby={showControls ? `${tabsId}-tab-${win}` : undefined}
+        tabIndex={showControls ? 0 : undefined}
+        className="min-w-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+      >
+      <div className="mt-3" aria-live="polite">
+        <SystemSummaryBrief
+          variant="embedded"
+          title={t('systemStatus.slo.metricsTitle', 'Uptime evidence')}
+          description={data?.note ?? t('systemStatus.slo.briefDescription', 'Historical uptime is shown only for a series-backed response; current component health is separate snapshot evidence.')}
+          scope={hasHistory ? windowLabels[win] : t('systemStatus.currentHealthOnly', 'Current component health')}
+          freshness={data?.generated_at}
+          available={state.hasData} loading={isLoading && !state.hasData} retained={state.hasData && query.isError}
+          metricTones={{ uptime: pct == null ? 'neutral' : pct >= target ? 'success' : pct >= target - 1 ? 'warning' : 'danger' }}
+          metrics={[
+            { metricId: 'percent', occurrenceId: 'uptime', rawValue: pct, label: t('systemStatus.slo.uptimeMetric', 'Historical uptime'),
+              context: t('systemStatus.slo.targetValue', 'Target {{target}}%', { target }),
+              display: { formatter: (raw) => ({ value: fmtPercent(raw), unit: '' }) } },
+            { metricId: 'count', occurrenceId: 'healthy-components', rawValue: healthy,
+              label: t('systemStatus.slo.componentsMetric', 'Healthy components'),
+              display: totalComponents == null ? undefined : { countTotal: totalComponents },
+              context: t('systemStatus.slo.healthyComponents', '{{healthy}} / {{total}} components healthy', { healthy: healthy ?? '—', total: totalComponents ?? '—' }) },
+          ]}
+        />
       </div>
 
       {data?.historical_source && data.historical_source !== 'series' && (
-        <p className="mt-3 inline-flex items-start gap-1.5 text-xs text-amber-200/80">
-          <Info className="h-3 w-3 mt-0.5 shrink-0" />
+        <Text as="p" variant="caption" role="note" className="mt-3 inline-flex items-start gap-1.5 text-amber-300">
+          <Info aria-hidden="true" className="h-3 w-3 mt-0.5 shrink-0" />
           <span>
-            {data.note ?? 'Per-window historical uptime requires the heartbeat history backend (planned). This figure reflects the current snapshot.'}
+            {data.note ?? t('systemStatus.slo.snapshotNote', 'Per-window historical uptime requires the heartbeat history backend (planned). This figure reflects the current snapshot.')}
           </span>
-        </p>
+        </Text>
       )}
 
-      {isLoading && <p className="mt-3 text-xs text-[var(--text-muted)]">Loading uptime…</p>}
-      {error && <p className="mt-3 text-xs text-red-300">Failed to load uptime data.</p>}
+      {isLoading && !state.hasData && <Text as="p" variant="caption" role="status" className="mt-3">{t('systemStatus.slo.loading', 'Loading uptime…')}</Text>}
+      {state.fatalError && <QueryError
+        error={state.fatalError}
+        message={t('systemStatus.slo.loadFailed', 'Failed to load uptime data.')}
+        onRetry={() => { void query.refetch(); }}
+      />}
+      </div>
     </GlassPanel>
   )
 }

@@ -6,6 +6,7 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -26,9 +27,10 @@ type AuditLogQuery struct {
 	Offset     int
 }
 
-// AuditLogRow is the wire shape returned to the admin UI. before/after
-// are kept as raw JSON so the UI can render them as a tree without a
-// Go-side schema.
+// AuditLogRow is the wire shape returned to the admin UI. Before/After
+// retain the scanned bytes internally and serialize as raw JSON text strings.
+// Empty evidence is omitted; nonempty evidence, including invalid JSON and
+// explicit JSON null, is preserved for the UI's parse-or-display-raw behavior.
 type AuditLogRow struct {
 	ID          int64     `json:"id"`
 	Ts          time.Time `json:"ts"`
@@ -48,9 +50,30 @@ type AuditLogRow struct {
 	Success     *bool     `json:"success,omitempty"`
 }
 
+// MarshalJSON prevents encoding/json from base64-encoding the evidence bytes.
+// JSON text remains a string, not an embedded value, so invalid evidence cannot
+// break the response or be silently replaced with missing evidence.
+func (row AuditLogRow) MarshalJSON() ([]byte, error) {
+	type fields AuditLogRow
+	return json.Marshal(struct {
+		fields
+		Before string `json:"before,omitempty"`
+		After  string `json:"after,omitempty"`
+	}{
+		fields: fields(row),
+		Before: string(row.Before),
+		After:  string(row.After),
+	})
+}
+
 // AuditLogQueryRepo is the read-side repo.
+//
+// exec is the database.DBTX execution seam (satisfied by *pgxpool.Pool
+// in production). Holding the interface rather than the concrete pool
+// lets List/DistinctCategories/DistinctActions be unit tested against
+// the in-repo DBTX fake.
 type AuditLogQueryRepo struct {
-	db *database.DB
+	exec database.DBTX
 }
 
 // NewAuditLogQueryRepo constructs the repo. Returns nil when db is nil.
@@ -58,7 +81,7 @@ func NewAuditLogQueryRepo(db *database.DB) *AuditLogQueryRepo {
 	if db == nil || db.Pool == nil {
 		return nil
 	}
-	return &AuditLogQueryRepo{db: db}
+	return &AuditLogQueryRepo{exec: db.Pool}
 }
 
 // List returns audit rows matching the filter ordered by ts DESC.
@@ -118,7 +141,7 @@ SELECT id, ts, actor, category, action, entity_type, entity_id, detail,
  ORDER BY ts DESC, id DESC
  LIMIT $%d OFFSET $%d`, where, len(args)-1, len(args))
 
-	rows, err := r.db.Pool.Query(ctx, sql, args...)
+	rows, err := r.exec.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("audit_log_query: list: %w", err)
 	}
@@ -148,7 +171,7 @@ func (r *AuditLogQueryRepo) DistinctCategories(ctx context.Context) ([]string, e
 	if r == nil {
 		return nil, nil
 	}
-	rows, err := r.db.Pool.Query(ctx,
+	rows, err := r.exec.Query(ctx,
 		`SELECT DISTINCT category FROM audit_logs WHERE category IS NOT NULL ORDER BY category LIMIT 100`)
 	if err != nil {
 		return nil, fmt.Errorf("audit_log_query: distinct categories: %w", err)
@@ -163,7 +186,7 @@ func (r *AuditLogQueryRepo) DistinctActions(ctx context.Context) ([]string, erro
 	if r == nil {
 		return nil, nil
 	}
-	rows, err := r.db.Pool.Query(ctx,
+	rows, err := r.exec.Query(ctx,
 		`SELECT action FROM audit_logs GROUP BY action ORDER BY MAX(ts) DESC LIMIT 100`)
 	if err != nil {
 		return nil, fmt.Errorf("audit_log_query: distinct actions: %w", err)

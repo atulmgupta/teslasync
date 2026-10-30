@@ -23,6 +23,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, cleanup } from '@testing-library/react';
 import React from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import '@/i18n';
 
 import {
@@ -43,6 +44,18 @@ const polylineProps: Array<{
   pathOptions?: unknown;
   eventHandlers?: { click?: (e: { latlng: { lat: number; lng: number } }) => void };
 }> = [];
+
+// jsdom resolves no CSS custom properties; give the map renderer concrete paint.
+vi.mock('@/lib/colors', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/colors')>(),
+  resolveMapRendererColor: (role: string) => ({
+    'var(--semantic-success)': 'rgb(56, 97, 79)',
+    'var(--semantic-info)': 'rgb(56, 94, 126)',
+    'var(--semantic-warning)': 'rgb(116, 88, 41)',
+    'var(--semantic-danger)': 'rgb(131, 70, 78)',
+    'var(--text-secondary)': 'rgb(71, 85, 105)',
+  } as Record<string, string>)[role] ?? null,
+}));
 
 vi.mock('@/components/maps', async () => {
   const passthrough = ({ children }: { children?: React.ReactNode }) =>
@@ -132,7 +145,9 @@ function withQuery(node: React.ReactNode): React.ReactElement {
   });
   return (
     <QueryClientProvider client={client}>
-      <ToastProvider>{node}</ToastProvider>
+      <MemoryRouter>
+        <ToastProvider>{node}</ToastProvider>
+      </MemoryRouter>
     </QueryClientProvider>
   );
 }

@@ -1,149 +1,141 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Calendar, Route, Car, Zap, Leaf, TrendingUp, Timer, Star,
-} from 'lucide-react';
-import { AnimatedNumber } from '@/components/data-display';
-import { EmptyState } from '@/components/feedback';
+import { Calendar } from 'lucide-react';
+
 import { useYearReview } from '@/api/hooks/useAnalytics';
 import { useVehicles } from '@/api/hooks/useVehicles';
-import { useUnits } from '@/hooks/useUnits';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
-import { UNITS } from '@/lib/constants';
-import { WidgetShell } from './WidgetShell';
-import { WidgetStatGrid, type StatGridItem } from './shared';
-import type { WidgetProps } from './types';
+import { isFiniteNumber } from '@/lib/numberFormat';
 import { convertDistanceFromSI, convertSpeedFromSI } from '@/lib/unitConversion';
+import { useDataState } from '@/hooks/useDataState';
+import { useDateLabels } from '@/hooks/useDateLabels';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useUnits } from '@/hooks/useUnits';
+import { EmptyState } from '@/components/feedback';
+import { Badge } from '@/components/ui';
 
-const MONTH_NAMES = [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-];
+import { WidgetShell } from './WidgetShell';
+import { WidgetBigNumber, WidgetStatGrid, type StatGridItem } from './shared';
+import type { WidgetProps } from './types';
+
+const METERS_PER_KM = 1000;
+const METERS_PER_SECOND_PER_KMH = 3.6;
 
 export default function YearReviewWidget({ vehicleId, size }: WidgetProps) {
   const { t } = useTranslation('dashboard');
-  const { data: vehicles } = useVehicles();
-  const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
-
-  const currentYear = new Date().getFullYear();
-  const {
-    data, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch, } = useYearReview(currentYear, id > 0 ? String(id) : undefined);
-
+  const { fmtNumber } = useNumberFormatting();
   const { unitPrefs } = useUnits();
-  const toDistanceDisplay = (value: number) => convertDistanceFromSI(value, unitPrefs.distance);
+  const { formatMonthName } = useDateLabels('utc');
+  const vehiclesQuery = useVehicles();
+  const id = vehicleId ?? vehiclesQuery.data?.[0]?.id ?? 0;
+
+  // Calendar year is an independent UTC calendar-business scope, not the
+  // dashboard analysis range and not a timezone-dependent instant.
+  const currentYear = new Date().getUTCFullYear();
+  const query = useYearReview(currentYear, id > 0 ? String(id) : undefined);
+  const { data, isLoading, error, isFetching, isStale, isError, dataUpdatedAt, refetch } = query;
+  const dataState = useDataState(query, { provenance: 'historical' });
 
   const distanceUnit = unitPrefs.distance;
   const speedUnit = unitPrefs.speed;
-  const toSpeedDisplay = (value: number) => convertSpeedFromSI(value, unitPrefs.speed);
-
   const isCompact = size.cols <= 1;
-  const isWide = size.cols >= 3;
 
-  // API returns km; convert km → mi (internal) → user pref
-  const distanceMi = (data?.total_distance_km ?? 0) * UNITS.KM_TO_MI;
-  const displayDistance = toDistanceDisplay(distanceMi);
+  const displayDistance = isFiniteNumber(data?.total_distance_km)
+    ? convertDistanceFromSI((data?.total_distance_km ?? 0) * METERS_PER_KM, distanceUnit)
+    : null;
 
-  const longestDriveMi = ((data?.longest_drive?.distance_km ?? 0) * UNITS.KM_TO_MI);
-  const displayLongestDrive = toDistanceDisplay(longestDriveMi);
-
-  const fastestSpeedMph = (data?.fastest_speed_kmh ?? 0) * UNITS.KM_TO_MI;
-  const displayFastestSpeed = toSpeedDisplay(fastestSpeedMph);
-
-  // Find busiest month
-  const busiestMonth = useMemo(() => {
+  const bestMonth = useMemo(() => {
     const stats = data?.monthly_stats ?? [];
-    if (stats.length === 0) return '—';
-    const best = stats.reduce((a, b) => (b.drives > a.drives ? b : a), stats[0]);
-    return MONTH_NAMES[(best.month - 1) % 12] ?? '—';
-  }, [data?.monthly_stats]);
+    if (stats.length === 0) return null;
+    const valid = stats.filter((item) =>
+      Number.isInteger(item.month) && item.month >= 1 && item.month <= 12
+      && isFiniteNumber(item.drives),
+    );
+    if (valid.length === 0) return null;
+    const best = valid.reduce((a, b) => b.drives > a.drives ? b : a, valid[0]);
+    return formatMonthName(best.month);
+  }, [data?.monthly_stats, formatMonthName]);
 
-  const coreStats = useMemo((): StatGridItem[] => {
-    if (!data) return [];
-    return [
+  const stats: StatGridItem[] = [
+    {
+      label: t('widget.lifetimeStats.totalDistance', 'Total distance'),
+      value: displayDistance == null ? null : fmtNumber(displayDistance, 0),
+      unit: distanceUnit,
+    },
+    {
+      label: t('widget.yearReview.totalDrives', 'Total drives'),
+      value: isFiniteNumber(data?.total_drives) ? fmtNumber(data?.total_drives ?? 0, 0) : null,
+    },
+    {
+      label: t('widget.yearReview.longestDrive', 'Longest drive'),
+      value: isFiniteNumber(data?.longest_drive?.distance_km)
+        ? fmtNumber(convertDistanceFromSI((data?.longest_drive?.distance_km ?? 0) * METERS_PER_KM, distanceUnit), 0)
+        : null,
+      unit: distanceUnit,
+    },
+    {
+      label: t('widget.yearReview.energyUsed', 'Energy used'),
+      value: isFiniteNumber(data?.total_energy_kwh) ? fmtNumber(data?.total_energy_kwh ?? 0, 1) : null,
+      unit: 'kWh',
+    },
+    {
+      label: t('widget.yearReview.co2Saved', 'CO₂ saved'),
+      value: isFiniteNumber(data?.co2_offset_kg) ? fmtNumber(data.co2_offset_kg, 1) : null,
+      unit: 'kg',
+    },
+    {
+      label: t('widget.yearReview.charges', 'Charges'),
+      value: isFiniteNumber(data?.total_charge_sessions) ? fmtNumber(data.total_charge_sessions, 0) : null,
+    },
+    ...(size.cols >= 4 ? [
       {
-        label: t('widget.yearReview.totalDistance', 'Total Miles'),
-        value: fmtNumber(displayDistance, 0),
-        unit: distanceUnit,
-        icon: <Route className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.yearReview.totalDrives', 'Total Drives'),
-        value: fmtInt(data.total_drives ?? 0),
-        icon: <Car className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.yearReview.energyUsed', 'Energy Used'),
-        value: fmtNumber(data.total_energy_kwh ?? 0, 1),
-        unit: 'kWh',
-        icon: <Zap className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.yearReview.co2Saved', 'CO₂ Saved'),
-        value: fmtNumber(data.co2_offset_kg ?? 0, 0),
-        unit: 'kg',
-        icon: <Leaf className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.yearReview.busiestMonth', 'Best Month'),
-        value: busiestMonth,
-        icon: <Star className="h-3.5 w-3.5" />,
-      },
-      {
-        label: t('widget.yearReview.longestDrive', 'Longest Drive'),
-        value: fmtNumber(displayLongestDrive, 1),
-        unit: distanceUnit,
-        icon: <TrendingUp className="h-3.5 w-3.5" />,
-      },
-    ];
-  }, [data, displayDistance, displayLongestDrive, distanceUnit, busiestMonth, t]);
-
-  const wideStats = useMemo((): StatGridItem[] => {
-    if (!data) return [];
-    return [
-      {
-        label: t('widget.yearReview.drivingTime', 'Driving Time'),
-        value: fmtInt(Math.round((data.total_driving_minutes ?? 0) / 60)),
+        label: t('widget.yearReview.drivingTime', 'Driving time'),
+        value: isFiniteNumber(data?.total_driving_minutes)
+          ? fmtNumber((data?.total_driving_minutes ?? 0) / 60, 1)
+          : null,
         unit: 'h',
-        icon: <Timer className="h-3.5 w-3.5" />,
       },
       {
-        label: t('widget.yearReview.topSpeed', 'Top Speed'),
-        value: fmtNumber(displayFastestSpeed, 0),
+        label: t('widget.yearReview.topSpeed', 'Top speed'),
+        value: isFiniteNumber(data?.fastest_speed_kmh)
+          ? fmtNumber(convertSpeedFromSI((data?.fastest_speed_kmh ?? 0) / METERS_PER_SECOND_PER_KMH, speedUnit), 0)
+          : null,
         unit: speedUnit,
-        icon: <TrendingUp className="h-3.5 w-3.5" />,
       },
-    ];
-  }, [data, displayFastestSpeed, speedUnit, t]);
+    ] : []),
+  ];
 
-  const allStats = useMemo(
-    () => (isWide ? [...coreStats, ...wideStats] : coreStats),
-    [isWide, coreStats, wideStats],
-  );
+  const chips = [
+    bestMonth == null ? null : {
+      label: t('widget.yearReview.busiestMonth', 'Best month'),
+      value: bestMonth,
+    },
+  ].filter((item): item is { label: string; value: string } => item != null);
 
-  // Compact: single big number
+  const shellProps = {
+    title: `${t('widget.yearReview.title', 'Year in review')} ${currentYear}`,
+    dataState: data != null || isLoading || isError ? dataState : undefined,
+    loading: isLoading,
+    error: error ? String(error) : null,
+    updatedAt: dataUpdatedAt,
+    isFetching,
+    isStale,
+    isError,
+    onRefresh: () => { void refetch(); },
+  };
+
   if (isCompact) {
     return (
-      <WidgetShell
-        loading={isLoading}
-        error={error ? String(error) : null}
-        updatedAt={dataUpdatedAt}
-        isFetching={isFetching}
-        isStale={isStale}
-        isError={isError}
-        onRefresh={() => refetch()}
-      >
-        {data ? (
-          <div className="h-full flex flex-col items-center justify-center gap-0.5 min-h-[44px]">
-            <AnimatedNumber
-              value={displayDistance}
-              className="text-2xl font-bold text-[var(--text-primary)]"
-            />
-            <span className="text-[10px] text-[var(--text-muted)] uppercase tracking-wider">
-              {distanceUnit} {t('widget.yearReview.inYear', 'in {year}').replace('{year}', String(currentYear))}
-            </span>
-          </div>
+      <WidgetShell {...shellProps} icon={<Calendar className="h-3.5 w-3.5 text-violet-400" />}>
+        {data != null ? (
+          <WidgetBigNumber
+            value={displayDistance == null ? null : fmtNumber(displayDistance, 0)}
+            unit={distanceUnit}
+            subtitle={t('widget.yearReview.inYear', 'in {{year}}', { year: currentYear })}
+            align="center"
+          />
         ) : (
-          <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+          <EmptyState
+            variant="informational"
             icon={<Calendar className="h-5 w-5" />}
             message={t('widget.yearReview.noData', 'No year-in-review data')}
             className="py-4"
@@ -153,23 +145,31 @@ export default function YearReviewWidget({ vehicleId, size }: WidgetProps) {
     );
   }
 
-  // Standard / Wide
   return (
-    <WidgetShell
-      title={t('widget.yearReview.title', 'Year in Review') + ` ${currentYear}`}
-      icon={<Calendar className="h-3.5 w-3.5 text-violet-400" />}
-      loading={isLoading}
-      error={error ? String(error) : null}
-      updatedAt={dataUpdatedAt}
-      isFetching={isFetching}
-      isStale={isStale}
-      isError={isError}
-      onRefresh={() => refetch()}
-    >
-      {data ? (
-        <WidgetStatGrid stats={allStats} cols={isWide ? 4 : 2} />
+    <WidgetShell {...shellProps} icon={<Calendar className="h-3.5 w-3.5 text-violet-400" />}>
+      {data != null ? (
+        <section
+          aria-label={t('widget.yearReview.summary.title', 'Year operating summary')}
+          data-testid="year-review-widget"
+          className="flex min-w-0 flex-col gap-3"
+        >
+          <Badge variant="neutral" size="sm" className="self-start tabular-nums">
+            {t('widget.yearReview.calendarYear', '{{year}} so far', { year: currentYear })}
+          </Badge>
+          <WidgetStatGrid stats={stats} cols={3} maxPerRow={3} />
+          {chips.length > 0 && (
+            <div className="flex flex-wrap gap-2" aria-label={t('widget.yearReview.highlights', 'Year highlights')}>
+              {chips.map((chip) => (
+                <Badge key={chip.label} variant="neutral" size="sm">
+                  {chip.label}: {chip.value}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </section>
       ) : (
-        <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+        <EmptyState
+          variant="informational"
           icon={<Calendar className="h-5 w-5" />}
           message={t('widget.yearReview.noData', 'No year-in-review data')}
           className="py-4"

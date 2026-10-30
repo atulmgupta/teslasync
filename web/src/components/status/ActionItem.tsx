@@ -8,8 +8,12 @@
 
 import { type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { AlertTriangle, AlertCircle, Info, ChevronRight } from 'lucide-react'
+import { Text } from '@/components/ui'
+import { VisuallyHidden } from '@/components/a11y'
 import { cn } from '@/lib/cn'
+import { typography } from '@/lib/tokens'
 
 export type ActionSeverity = 'info' | 'warn' | 'error'
 
@@ -29,7 +33,10 @@ export interface ActionItemProps {
 }
 
 export function ActionItem({ severity, title, description, cta }: ActionItemProps) {
-  const cfg = SEVERITY_CFG[severity]
+  // Fall back to the neutral `info` config when an unexpected severity slips
+  // through at runtime (untyped API-derived values) — a missing config would
+  // otherwise crash the whole panel on `cfg.icon`.
+  const cfg = SEVERITY_CFG[severity] ?? SEVERITY_CFG.info
   const Icon = cfg.icon
 
   return (
@@ -43,9 +50,9 @@ export function ActionItem({ severity, title, description, cta }: ActionItemProp
       <Icon className={cn('h-5 w-5 shrink-0 mt-0.5', cfg.text)} aria-hidden />
 
       <div className="flex-1 min-w-0 space-y-0.5">
-        <div className="text-sm font-medium text-[var(--text-primary)]">{title}</div>
+        <Text as="div" size="sm" weight="medium" color="primary">{title}</Text>
         {description && (
-          <div className="text-xs text-[var(--text-secondary)]">{description}</div>
+          <Text as="div" variant="bodySm">{description}</Text>
         )}
       </div>
 
@@ -57,8 +64,11 @@ export function ActionItem({ severity, title, description, cta }: ActionItemProp
 }
 
 function ActionCTA({ cta, severityText }: { cta: NonNullable<ActionItemProps['cta']>; severityText: string }) {
+  const { t } = useTranslation()
   const baseClasses = cn(
-    'inline-flex items-center gap-1 shrink-0 rounded-md px-3 py-1.5 text-xs font-medium',
+    'inline-flex items-center gap-1 shrink-0 rounded-md px-3 py-1.5',
+    typography.size.xs,
+    typography.weight.medium,
     'min-h-[36px] transition-colors hover:bg-[var(--surface-2)]',
     'focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60',
     severityText,
@@ -69,14 +79,15 @@ function ActionCTA({ cta, severityText }: { cta: NonNullable<ActionItemProps['ct
       return (
         <a href={cta.to} target="_blank" rel="noopener noreferrer" className={baseClasses}>
           {cta.label}
-          <ChevronRight className="h-3.5 w-3.5" />
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden />
+          <VisuallyHidden>{t('common.opensInNewTab', '(opens in a new tab)')}</VisuallyHidden>
         </a>
       )
     }
     return (
       <Link to={cta.to} className={baseClasses}>
         {cta.label}
-        <ChevronRight className="h-3.5 w-3.5" />
+        <ChevronRight className="h-3.5 w-3.5" aria-hidden />
       </Link>
     )
   }
@@ -85,7 +96,7 @@ function ActionCTA({ cta, severityText }: { cta: NonNullable<ActionItemProps['ct
     return (
       <button type="button" onClick={cta.onClick} className={baseClasses}>
         {cta.label}
-        <ChevronRight className="h-3.5 w-3.5" />
+        <ChevronRight className="h-3.5 w-3.5" aria-hidden />
       </button>
     )
   }

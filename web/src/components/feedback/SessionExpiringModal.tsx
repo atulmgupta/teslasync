@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Modal, Button } from '@/components/ui'
+import { Modal, Button } from '@/components/ui/runtime'
 import { Clock, AlertTriangle } from 'lucide-react'
 import { useSessionMonitor } from '@/hooks/useSessionMonitor'
 import { navigateToReauth } from '@/lib/resilience'
@@ -155,9 +155,12 @@ export function SessionExpiringModal() {
       open={open}
       onClose={handleClose}
       size="sm"
-      ariaLabel={t('session.expiring.title', 'Your session is about to expire')}
+      ariaLabel={open ? t('session.expiring.title', 'Your session is about to expire') : undefined}
       data-testid="session-expiring-modal"
     >
+      {/* Modal hides its DOM when closed, but children still evaluate: avoid
+          fetching the session locale until there is an expiring session. */}
+      {open && (
       <div className="space-y-4">
         <div className="flex items-start gap-3">
           <div className="rounded-lg bg-amber-300/15 p-2 shrink-0">
@@ -178,7 +181,7 @@ export function SessionExpiringModal() {
 
         {drafts.length > 0 && (
           <div className="rounded-lg border border-amber-300/20 bg-amber-300/[0.04] p-3">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-amber-300">
+            <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-amber-300">
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
               {t('session.expiring.unsavedTitle', 'Unsaved drafts')}
             </div>
@@ -226,6 +229,7 @@ export function SessionExpiringModal() {
           </Button>
         </div>
       </div>
+      )}
     </Modal>
   )
 }

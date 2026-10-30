@@ -4,8 +4,13 @@ package signal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+// ErrTimelineEventLimit signals that a bounded read cannot return a complete
+// timeline; callers must not interpret its partial prefix as a full window.
+var ErrTimelineEventLimit = errors.New("timeline raw event limit exceeded")
 
 // SignalValue is the opaque payload of a single change-feed observation. Tesla
 // Fleet Telemetry signals can be numeric, string, boolean, or JSON-structured
@@ -51,9 +56,18 @@ type TimelineRow struct {
 	// Timestamp is the change-feed emission time. This is authoritative; if
 	// Fields contains a colliding key "ts" it is dropped during JSON marshaling.
 	Timestamp time.Time
+	// ReceivedAt is signal_log.received_at for this emission (MQTT/HTTP
+	// ingest boundary). Nil when the row predates provenance (000234) or
+	// the writer never stored a receipt time. Not included in MarshalJSON
+	// so chart payloads stay {ts, fields…}.
+	ReceivedAt *time.Time
 	// Fields maps output field name (per FieldMapping.Field) to the value
 	// observed at Timestamp.
 	Fields map[string]SignalValue
+	// ObservedAt records per-field emissions seen within this timeline.
+	// Seed-only fields have no entry: their freshness is unknown. This is
+	// internal provenance and is deliberately omitted from MarshalJSON.
+	ObservedAt map[string]time.Time
 }
 
 // MarshalJSON flattens TimelineRow to the legacy JSON shape:
@@ -92,6 +106,15 @@ type TimelineOptions struct {
 	// CollapseBy lists output Field names whose value-tuple identifies a
 	// distinct row in list mode. Empty = chart mode (no collapsing).
 	CollapseBy []string
+	// MaxRows caps rows returned after collapse. Zero means unlimited.
+	// The cap keeps the oldest prefix of the window; callers that need
+	// the newest data must choose a window that fits.
+	MaxRows int
+	// MaxEvents caps the raw change-feed rows scanned by the SQL timeline
+	// window, independently of MaxRows (which caps folded output). When hit,
+	// Timeline returns ErrTimelineEventLimit rather than a partial timeline.
+	// Zero preserves the existing unlimited behavior.
+	MaxEvents int
 }
 
 // StateReader is the canonical state-read interface for cold-path callers

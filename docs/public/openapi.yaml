@@ -194,6 +194,54 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  # ─── Onboarding ─────────────────────────────────────────────────────
+  /onboarding/status:
+    get:
+      operationId: onboardingStatus
+      summary: First-run onboarding gate status
+      description: >
+        Reports the durable setup contract plus live, informational
+        runtime anchors. `setup_complete` (and its backward-compatible
+        alias `is_complete`) is persisted once tesla_connected,
+        vehicle_count>0, and data_flowing were all observed true at
+        least once; after that it is NEVER recomputed back to false by
+        a later Fleet Telemetry outage or an expired Tesla token —
+        `setup_required` is simply `!setup_complete`. `data_flowing`,
+        `last_telemetry_at`, and `telemetry_health` remain live/
+        informational fields for the onboarding UI and do not gate
+        setup completeness.
+      tags: [System]
+      responses:
+        "200":
+          description: Onboarding status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tesla_connected:
+                    type: boolean
+                  vehicle_count:
+                    type: integer
+                  data_flowing:
+                    type: boolean
+                  last_telemetry_at:
+                    type: string
+                    format: date-time
+                    nullable: true
+                  telemetry_health:
+                    type: string
+                    enum: [healthy, stale, unknown]
+                  setup_required:
+                    type: boolean
+                  setup_complete:
+                    type: boolean
+                  is_complete:
+                    type: boolean
+                    description: Backward-compatible alias of setup_complete.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   # ─── Vehicles ───────────────────────────────────────────────────────
   /vehicles:
     get:
@@ -242,6 +290,225 @@ paths:
           $ref: "#/components/responses/TeslaAPIError"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /vehicles/states:
+    get:
+      operationId: getFleetVehicleStates
+      summary: Batch current state for the fleet
+      description: >-
+        Returns the current state of every requested vehicle in ONE request,
+        replacing the per-vehicle fan-out. Every item carries its own outcome
+        and provenance, so a single unreadable vehicle degrades that item only —
+        it never fails the batch and is never reported as "offline". All items in
+        one response are classified against a single request-level `now`.
+
+
+        Storage reads are BULK: one pipelined Redis read (L2), one set-based
+        signal_log query (durable last-known values) and one set-based
+        fsm_transitions query cover the whole page, instead of three round
+        trips per vehicle. The layering and every per-vehicle verdict are
+        unchanged.
+
+
+        Concurrent IDENTICAL requests are coalesced into one execution and a
+        successful result is micro-cached for ~1s (never more than 2s).
+        Failures are never cached, and the cache key carries every dimension
+        that changes the result (scope, the exact id set, limit, offset), so
+        results can never cross scopes.
+      tags: [Vehicles]
+      parameters:
+        - name: vehicle_ids
+          in: query
+          required: false
+          description: Comma-separated positive vehicle ids. Omitted means the whole fleet. Ids outside the caller's fleet are silently dropped.
+          schema:
+            type: string
+            example: "1,2,3"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 200
+            minimum: 1
+            maximum: 500
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+      responses:
+        "200":
+          description: Batch of per-vehicle current states
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [now, total, limit, offset, counts, summary, vehicles]
+                    properties:
+                      now:
+                        type: string
+                        format: date-time
+                        description: The single instant every item was classified against.
+                      total:
+                        type: integer
+                        description: Matching vehicles before pagination.
+                      limit:
+                        type: integer
+                      offset:
+                        type: integer
+                      counts:
+                        type: object
+                        properties:
+                          resolved: { type: integer }
+                          missing: { type: integer }
+                          failed: { type: integer }
+                      summary:
+                        type: object
+                        description: >-
+                          Server-derived Fleet Posture roll-up of THIS page,
+                          computed from the same items, the same request-level
+                          `now` and the same trust precedence (verified
+                          charging → verified motion → verified FSM state), so
+                          a client can paint the posture panel on first frame
+                          without re-deriving anything. Every item lands in
+                          exactly one bucket:
+                          sum(operational) + sum(attention) == counted ==
+                          length(vehicles). Operational totals count only
+                          TRUSTED claims; `offline` is reachable only from a
+                          verified, currently-fresh FSM state and is NEVER
+                          inferred from missing, stale, unverified or failed
+                          data.
+                        required:
+                          [counted, verified_count, attention_count, operational,
+                           attention, oldest_observed_at, newest_observed_at, observed_count]
+                        properties:
+                          counted:
+                            type: integer
+                            description: Items in this page the summary describes (length of vehicles, not total).
+                          verified_count:
+                            type: integer
+                            description: Items carrying a trusted operational status ("N of M verified").
+                          attention_count:
+                            type: integer
+                            description: counted - verified_count.
+                          operational:
+                            type: object
+                            description: >-
+                              Trusted operational status totals. The vocabulary
+                              is the backend FSM's (internal/enums); `updating`
+                              is a Tesla-API/front-end-only label with no FSM
+                              transition behind it and is therefore absent
+                              rather than reported as a permanent zero. Any
+                              trusted state outside the vocabulary is counted
+                              in `other`.
+                            required: [charging, driving, parked, asleep, online, offline, other]
+                            properties:
+                              charging: { type: integer }
+                              driving: { type: integer }
+                              parked: { type: integer }
+                              asleep: { type: integer }
+                              online: { type: integer }
+                              offline: { type: integer }
+                              other: { type: integer }
+                          attention:
+                            type: object
+                            description: >-
+                              Items with NO trusted operational status, split by
+                              the reason. These are statements about our
+                              EVIDENCE, never about the vehicle.
+                            required: [unverified, stale, unknown, missing, failed]
+                            properties:
+                              unverified:
+                                type: integer
+                                description: Stream is fresh but the deciding field is not backed by a real observation.
+                              stale:
+                                type: integer
+                                description: A real observation exists but is outside the freshness window.
+                              unknown:
+                                type: integer
+                                description: No real observation at all (durable fallback / legacy values only).
+                              missing:
+                                type: integer
+                                description: The read succeeded and there is authoritatively no state.
+                              failed:
+                                type: integer
+                                description: Resolution failed for this vehicle. A fact about us.
+                          oldest_observed_at:
+                            type: string
+                            format: date-time
+                            nullable: true
+                            description: Oldest REAL observation among items that have one; null when none does. Never a fetch time.
+                          newest_observed_at:
+                            type: string
+                            format: date-time
+                            nullable: true
+                            description: Newest REAL observation among items that have one; null when none does.
+                          observed_count:
+                            type: integer
+                            description: Items carrying a real observation instant.
+                      vehicles:
+                        type: array
+                        items:
+                          type: object
+                          required: [vehicle_id, outcome, state, live, data_source, freshness, verified_fields]
+                          properties:
+                            vehicle_id:
+                              type: integer
+                              format: int64
+                            outcome:
+                              type: string
+                              enum: [resolved, missing, failed]
+                              description: >-
+                                resolved = a state was assembled; missing = the read
+                                succeeded and there is authoritatively no state;
+                                failed = resolution failed for this vehicle. A null
+                                state is never an offline classification.
+                            state:
+                              type: object
+                              nullable: true
+                              description: Assembled vehicle state; null for missing/failed items.
+                            live:
+                              type: boolean
+                            data_source:
+                              type: string
+                              enum: [live_signal_store, db_fallback, unavailable]
+                              description: >-
+                                Provenance of a resolved state. Missing and
+                                failed items use unavailable because no state
+                                source can be asserted.
+                            observed_at:
+                              type: string
+                              format: date-time
+                              nullable: true
+                              description: Instant of the newest real live observation. Absent when unknown.
+                            freshness:
+                              type: string
+                              enum: [fresh, stale, unknown]
+                            verified_fields:
+                              type: array
+                              items:
+                                type: string
+                              description: State fields backed by real live signals.
+                            error:
+                              type: string
+                              enum: [state_unavailable]
+                              description: Stable machine code; present only for failed items.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          description: Fleet state subsystem not configured on this deployment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /vehicles/{vehicleID}:
     get:
@@ -988,6 +1255,63 @@ paths:
                       format: date-time
         "500":
           $ref: "#/components/responses/InternalError"
+  /automations/history:
+    get:
+      operationId: listAutomationHistory
+      summary: List execution history across all automation rules
+      description: |
+        Returns paginated executions plus summary and daily trend aggregates over
+        the entire filtered range, independent of pagination. The optional IANA
+        timezone controls trend day keys only; stored timestamps and filter
+        instants are unchanged. Without a timezone, day keys retain UTC semantics.
+      tags: [Automations]
+      parameters:
+        - $ref: "#/components/parameters/limitParam"
+        - $ref: "#/components/parameters/offsetParam"
+        - $ref: "#/components/parameters/automationHistoryStatus"
+        - $ref: "#/components/parameters/automationHistorySince"
+        - $ref: "#/components/parameters/automationHistoryUntil"
+        - $ref: "#/components/parameters/automationHistoryTimezone"
+      responses:
+        "200":
+          $ref: "#/components/responses/AutomationHistory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /automations/{id}/history:
+    get:
+      operationId: listAutomationRuleHistory
+      summary: List execution history for one automation rule
+      description: |
+        Uses the same bounds, timezone and full-range aggregate semantics as
+        /automations/history, restricted to the specified rule.
+      tags: [Automations]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - $ref: "#/components/parameters/limitParam"
+        - $ref: "#/components/parameters/offsetParam"
+        - $ref: "#/components/parameters/automationHistoryStatus"
+        - $ref: "#/components/parameters/automationHistorySince"
+        - $ref: "#/components/parameters/automationHistoryUntil"
+        - $ref: "#/components/parameters/automationHistoryTimezone"
+      responses:
+        "200":
+          $ref: "#/components/responses/AutomationHistory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   # ─── Alerts ─────────────────────────────────────────────────────────
   /alerts:
     get:
@@ -1085,6 +1409,8 @@ paths:
                   example: 20
                 vehicle_id:
                   type: integer
+                channel_ids:
+                  $ref: "#/components/schemas/AlertRuleChannels"
       responses:
         "201":
           description: Alert rule created
@@ -1092,6 +1418,48 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AlertRule"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /alerts/rules/bulk/delete:
+    post:
+      operationId: bulkDeleteAlertRules
+      summary: Delete explicitly selected alert rules
+      description: Deletes the specified rules and their pack memberships. Unknown IDs are ignored. Rate limited.
+      tags: [Alerts]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: integer
+                    format: int64
+                    minimum: 1
+      responses:
+        "200":
+          description: IDs of rules actually deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted_ids]
+                properties:
+                  deleted_ids:
+                    type: array
+                    items:
+                      type: integer
+                      format: int64
         "400":
           $ref: "#/components/responses/BadRequest"
         "500":
@@ -1124,6 +1492,8 @@ paths:
                   type: number
                 enabled:
                   type: boolean
+                channel_ids:
+                  $ref: "#/components/schemas/AlertRuleChannels"
       responses:
         "200":
           description: Alert rule updated
@@ -1165,6 +1535,95 @@ paths:
           $ref: "#/components/responses/InternalError"
 
   # ─── Analytics ──────────────────────────────────────────────────────
+  /insurance-telematics:
+    get:
+      operationId: getInsuranceRiskProfile
+      summary: Get the selected-clock insurance risk profile
+      description: |
+        Scores completed-drive evidence over the existing rolling UTC instant
+        window. Optional timezone changes overnight trip-start classification
+        and Sunday-start calendar-week trend grouping, not stored timestamps
+        or eligibility bounds. The night_distance_m field remains the full
+        distance of trips starting at or after 22:00 or before 05:00 in that
+        clock; it is not measured distance traveled overnight. Omitting timezone
+        preserves UTC behavior. The limited risk-summary checksum now uses a
+        v2 canonical prefix and includes timezone, not the complete evidence.
+      tags: [Analytics]
+      parameters:
+        - name: vehicle_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: window_days
+          in: query
+          schema:
+            type: integer
+            default: 90
+            maximum: 1095
+        - name: timezone
+          in: query
+          description: IANA location; defaults to UTC. Unknown zones and Local are rejected.
+          schema:
+            type: string
+            default: UTC
+      responses:
+        "200":
+          description: Existing risk profile plus its effective timezone; trend bucket_start remains an absolute instant
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /analytics/sleep:
+    get:
+      operationId: getSleepAnalytics
+      summary: Get vehicle sleep transition evidence
+      description: |
+        Explicit RFC3339 bounds select [start, end) at database microsecond
+        precision. Workspace callers send both shared-header instants, preserving
+        selected-clock calendar dates, DST and rolling windows. Legacy date-only
+        inputs retain their UTC calendar behavior and existing (start, end] SQL
+        representation. Without a start bound, days selects a rolling UTC window
+        (default 30, maximum 365). period_days is the rounded elapsed-day count,
+        at least one; it does not establish observed sleep duration or occupancy.
+        Transition counts remain available while dwell and per-park drain
+        reconstruction are unavailable.
+      tags: [Analytics]
+      parameters:
+        - name: vehicle_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: start
+          in: query
+          schema:
+            type: string
+          description: Inclusive RFC3339 instant or legacy YYYY-MM-DD UTC date.
+        - name: end
+          in: query
+          schema:
+            type: string
+          description: Exclusive RFC3339 instant or legacy inclusive YYYY-MM-DD UTC date.
+        - name: days
+          in: query
+          schema:
+            type: integer
+            default: 30
+            minimum: 1
+            maximum: 365
+          description: Used only when no explicit start bound is supplied.
+      responses:
+        "200":
+          description: Transition evidence with preserved unavailable-duration fields
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /analytics/fleet:
     get:
       operationId: getFleetAnalytics
@@ -1314,6 +1773,46 @@ paths:
                 type: object
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /notifications/event-types:
+    get:
+      operationId: listNotificationEventTypes
+      summary: List the stable component-health notification event-type catalog
+      description: >
+        Returns the complete, stable catalog of component-health
+        notification event types (system.<component>.<outage|recovery>
+        — telemetry, mqtt, database, redis, tesla_api, worker) a channel
+        can opt in or out of via
+        GET/PUT /notifications/{channelID}/preferences. Static and
+        DB-free — the Channels UI should fetch this once to render one
+        toggle per event_type without hardcoding or guessing the
+        strings, then read/write the per-channel enabled state via the
+        preferences endpoints, defaulting an absent preference row to
+        each entry's default_enabled.
+      tags: [Notifications]
+      responses:
+        "200":
+          description: Event-type catalog
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    event_type:
+                      type: string
+                      example: system.mqtt.outage
+                    component:
+                      type: string
+                      example: mqtt
+                    transition:
+                      type: string
+                      enum: [outage, recovery]
+                    default_enabled:
+                      type: boolean
+                    description:
+                      type: string
 
   /notifications/schedules:
     get:
@@ -2734,6 +3233,80 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /system/api-usage/history:
+    get:
+      operationId: getTeslaUsageHistory
+      summary: Observed Tesla usage in the selected calendar
+      description: |
+        Sparse daily or Monday-start weekly usage from locally observed traffic,
+        not an invoice. Both sources use the selected calendar at query time.
+        Only events in the exact half-open [start,end) interval contribute,
+        including partial calendar buckets. No missing buckets are zero-filled.
+        Totals cover the full requested interval independently of pagination.
+        Fixed 30-day observation cycles are not changed by this endpoint.
+      tags: [System]
+      parameters:
+        - name: start
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+          description: Inclusive RFC3339 instant.
+        - name: end
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+          description: Exclusive RFC3339 instant, at most 366 selected-calendar days after start and no later than tomorrow.
+        - name: bucket
+          in: query
+          required: true
+          schema: { type: string, enum: [day, week] }
+        - name: timezone
+          in: query
+          schema: { type: string, default: UTC, maxLength: 64 }
+          description: Valid IANA calendar name. Omitted or empty retains UTC; host-dependent Local and invalid names return 400.
+        - name: limit
+          in: query
+          schema: { type: integer, default: 366, minimum: 1, maximum: 366 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0, minimum: 0, maximum: 366 }
+      responses:
+        "200":
+          description: Selected-range totals and sparse observed buckets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [start, end, bucket, total, points]
+                properties:
+                  start: { type: string, format: date-time }
+                  end: { type: string, format: date-time }
+                  bucket: { type: string, enum: [day, week] }
+                  total:
+                    allOf:
+                      - $ref: "#/components/schemas/TeslaUsageAmounts"
+                      - type: object
+                        required: [start, end]
+                        properties:
+                          start: { type: string, format: date-time }
+                          end: { type: string, format: date-time }
+                  points:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: "#/components/schemas/TeslaUsageAmounts"
+                        - type: object
+                          required: [bucket_start]
+                          properties:
+                            bucket_start:
+                              type: string
+                              format: date-time
+                              description: Absolute start instant of this selected-calendar bucket.
+        "400":
+          description: Invalid range, calendar, bucket or pagination.
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /system/compression-stats:
     get:
       operationId: getCompressionStats
@@ -3667,27 +4240,495 @@ paths:
                   stale_drives:
                     type: array
                     items:
-                      type: object
-                      properties:
-                        id:
-                          type: integer
-                        vehicle_id:
-                          type: integer
-                        start_time:
-                          type: string
-                          format: date-time
+                      $ref: "#/components/schemas/Drive"
                   stale_charging:
                     type: array
                     items:
-                      type: object
-                      properties:
-                        id:
-                          type: integer
-                        vehicle_id:
-                          type: integer
-                        start_time:
-                          type: string
-                          format: date-time
+                      $ref: "#/components/schemas/ChargingSession"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/suggestions:
+    get:
+      operationId: diagnoseDataRepairSuggestions
+      summary: Diagnose session-boundary anomalies
+      description: Returns bounded, evidence-backed repair proposals without changing source data.
+      tags: [Data Repair]
+      parameters:
+        - name: vehicle_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: lookback_days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+        - name: limit
+          in: query
+          description: Maximum candidates inspected per session kind.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Evidence-backed repair diagnosis
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairSuggestionReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          description: Diagnosis source is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases:
+    get:
+      operationId: listDataRepairCases
+      summary: List durable repair cases
+      description: Returns a bounded keyset-paginated repair worklist.
+      tags: [Data Repair]
+      parameters:
+        - name: vehicle_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/DataRepairCaseStatus"
+        - name: kind
+          in: query
+          schema:
+            $ref: "#/components/schemas/DataRepairSessionKind"
+        - name: confidence
+          in: query
+          schema:
+            $ref: "#/components/schemas/DataRepairConfidence"
+        - name: assigned_to
+          in: query
+          schema:
+            type: string
+            maxLength: 255
+        - name: cursor_last_seen_at
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: cursor_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Repair case page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCaseList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          description: Case management is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/stats:
+    get:
+      operationId: getDataRepairCaseStats
+      summary: Get repair-case statistics
+      tags: [Data Repair]
+      parameters:
+        - name: vehicle_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: Repair-case counts and latest successful scan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCaseStats"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          description: Case management is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/scan:
+    post:
+      operationId: runDataRepairCaseScan
+      summary: Run a bounded integrity scan
+      description: Creates or refreshes durable cases using the shared cluster-locked scanner. Never mutates drive or charging source rows.
+      tags: [Data Repair]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                vehicle_id:
+                  type: integer
+                  minimum: 1
+      responses:
+        "200":
+          description: Completed scan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairScanResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Another scanner currently owns the cluster-wide lock
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          description: Scanner is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /data-repair/cases/bulk-transition:
+    post:
+      operationId: bulkTransitionDataRepairCases
+      summary: Begin review or dismiss multiple cases
+      tags: [Data Repair]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [case_ids, status]
+              properties:
+                case_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  uniqueItems: true
+                  items:
+                    type: integer
+                    minimum: 1
+                status:
+                  type: string
+                  enum: [in_review, dismissed]
+                resolution_note:
+                  type: string
+                  maxLength: 4000
+      responses:
+        "200":
+          description: Bulk transition result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated, skipped]
+                properties:
+                  updated:
+                    type: integer
+                    minimum: 0
+                  skipped:
+                    type: integer
+                    minimum: 0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/{id}:
+    get:
+      operationId: getDataRepairCase
+      summary: Get one repair case and its review trail
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      responses:
+        "200":
+          description: Repair case detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCaseDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/{id}/transition:
+    post:
+      operationId: transitionDataRepairCase
+      summary: Change a repair case lifecycle state
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [status, expected_updated_at]
+              properties:
+                status:
+                  type: string
+                  enum: [open, in_review, dismissed, resolved]
+                expected_updated_at:
+                  type: string
+                  format: date-time
+                resolution_note:
+                  type: string
+                  maxLength: 4000
+      responses:
+        "200":
+          description: Updated repair case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCase"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Lifecycle conflict or stale optimistic-concurrency token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/{id}/assignment:
+    put:
+      operationId: assignDataRepairCase
+      summary: Assign or unassign a repair case
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [assigned_to]
+              properties:
+                assigned_to:
+                  type: string
+                  nullable: true
+                  maxLength: 255
+      responses:
+        "200":
+          description: Updated repair case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCase"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/{id}/comments:
+    post:
+      operationId: addDataRepairCaseComment
+      summary: Add a review note to a repair case
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [body]
+              properties:
+                body:
+                  type: string
+                  minLength: 1
+                  maxLength: 4000
+      responses:
+        "201":
+          description: Created review note
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairCaseComment"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/cases/{id}/quarantine:
+    post:
+      operationId: quarantineDataRepairCase
+      summary: Move a case's source session into reversible quarantine
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        $ref: "#/components/requestBodies/DataRepairReason"
+      responses:
+        "200":
+          description: Quarantine ledger record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairQuarantine"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Case, source, or quarantine state conflicts with the request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/quarantine:
+    get:
+      operationId: listDataRepairQuarantine
+      summary: List payload-free quarantine records
+      description: Returns recovery metadata only. Opaque source snapshots are never serialized.
+      tags: [Data Repair]
+      parameters:
+        - name: vehicle_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: kind
+          in: query
+          schema:
+            $ref: "#/components/schemas/DataRepairSessionKind"
+        - name: restored
+          in: query
+          schema:
+            type: boolean
+        - name: cursor_quarantined_at
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: cursor_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Quarantine ledger page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairQuarantineList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/quarantine/{id}/restore:
+    post:
+      operationId: restoreDataRepairQuarantine
+      summary: Verify and restore a quarantined session
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        $ref: "#/components/requestBodies/DataRepairReason"
+      responses:
+        "200":
+          description: Restored quarantine record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairQuarantine"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Snapshot integrity, schema, or lifecycle conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -3695,7 +4736,7 @@ paths:
     put:
       operationId: updateChargingData
       summary: Update charging session data
-      description: Manually updates charging session data for repair purposes.
+      description: Applies an audited partial correction. Session boundaries must use the preview and close endpoints.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3715,21 +4756,25 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: charging session updated
+                $ref: "#/components/schemas/ChargingSession"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Session changed while the correction was being applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
     delete:
       operationId: deleteChargingData
-      summary: Delete charging session
-      description: Permanently deletes a charging session.
+      summary: Quarantine a charging session
+      description: Legacy compatibility route that atomically snapshots the session, creates an operator case, removes it from active data, and retains a verified restore path.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3737,27 +4782,31 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        $ref: "#/components/requestBodies/DataRepairReason"
       responses:
-        "200":
-          description: Charging session deleted
+        "204":
+          description: Charging session moved to reversible quarantine
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Source or quarantine state conflicts with the request
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: charging session deleted
-        "404":
-          $ref: "#/components/responses/NotFound"
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/InternalError"
 
   /data-repair/charging/{id}/close:
     post:
       operationId: closeChargingSession
-      summary: Force close charging session
-      description: Forces a stale charging session to close.
+      summary: Apply a charging-session boundary repair
+      description: Revalidates the reviewed boundary and applies it atomically with the case transition and audit trail.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3765,17 +4814,23 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DataRepairCloseRequest"
       responses:
         "200":
           description: Charging session closed
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: charging session closed
+                $ref: "#/components/schemas/DataRepairCloseResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -3787,11 +4842,45 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /data-repair/charging/{id}/preview:
+    post:
+      operationId: previewChargingSessionRepair
+      summary: Preview a charging-session boundary repair
+      description: Validates the requested boundary and reports exact changed and preserved fields without mutating data.
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DataRepairCloseRequest"
+      responses:
+        "200":
+          description: Server-calculated impact preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairPreview"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Reviewed boundary no longer matches durable evidence
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /data-repair/drive/{id}:
     put:
       operationId: updateDriveData
       summary: Update drive session data
-      description: Manually updates drive session data for repair purposes.
+      description: Applies an audited partial correction. Session boundaries must use the preview and close endpoints.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3811,21 +4900,25 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: drive session updated
+                $ref: "#/components/schemas/Drive"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Drive changed while the correction was being applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
     delete:
       operationId: deleteDriveData
-      summary: Delete drive session
-      description: Permanently deletes a drive session.
+      summary: Quarantine a drive session
+      description: Legacy compatibility route that atomically snapshots the drive and linked relationships, creates an operator case, removes it from active data, and retains a verified restore path.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3833,27 +4926,31 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        $ref: "#/components/requestBodies/DataRepairReason"
       responses:
-        "200":
-          description: Drive session deleted
+        "204":
+          description: Drive moved to reversible quarantine
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Source or quarantine state conflicts with the request
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: drive session deleted
-        "404":
-          $ref: "#/components/responses/NotFound"
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           $ref: "#/components/responses/InternalError"
 
   /data-repair/drive/{id}/close:
     post:
       operationId: closeDriveSession
-      summary: Force close drive session
-      description: Forces a stale drive session to close.
+      summary: Apply a drive boundary repair
+      description: Revalidates the reviewed boundary and applies it atomically with the case transition and audit trail.
       tags: [Data Repair]
       parameters:
         - name: id
@@ -3861,21 +4958,61 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DataRepairCloseRequest"
       responses:
         "200":
           description: Drive session closed
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  message:
-                    type: string
-                    example: drive session closed
+                $ref: "#/components/schemas/DataRepairCloseResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
           description: Session still active
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /data-repair/drive/{id}/preview:
+    post:
+      operationId: previewDriveSessionRepair
+      summary: Preview a drive boundary repair
+      description: Validates the requested boundary and reports exact changed and preserved fields without mutating data.
+      tags: [Data Repair]
+      parameters:
+        - $ref: "#/components/parameters/dataRepairID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DataRepairCloseRequest"
+      responses:
+        "200":
+          description: Server-calculated impact preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DataRepairPreview"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Reviewed boundary no longer matches durable evidence
           content:
             application/json:
               schema:
@@ -4279,6 +5416,10 @@ paths:
                   type: string
                   enum: [csv, json]
                   default: csv
+                start:
+                  $ref: "#/components/schemas/QueuedExportStart"
+                end:
+                  $ref: "#/components/schemas/QueuedExportEnd"
       responses:
         "202":
           description: Export job submitted
@@ -4324,6 +5465,36 @@ paths:
                     completed_at:
                       type: string
                       format: date-time
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /export/jobs/account:
+    post:
+      operationId: submitAccountExportJob
+      summary: Queue an account ZIP export
+      description: |
+        Produces one CSV per allowed account table plus a manifest. Optional
+        bounds use the same instant contract as /export/jobs; omitted sides
+        remain unbounded. Existing date-only clients retain UTC midnight bounds.
+      tags: [Export]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vehicle_id:
+                  type: integer
+                start:
+                  $ref: "#/components/schemas/QueuedExportStart"
+                end:
+                  $ref: "#/components/schemas/QueuedExportEnd"
+      responses:
+        "202":
+          description: Account export queued
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -4422,6 +5593,39 @@ paths:
 # ═══════════════════════════════════════════════════════════════════════
 components:
   parameters:
+    automationHistoryTimezone:
+      name: timezone
+      in: query
+      description: |
+        IANA timezone used for full-range daily trend grouping. Does not change
+        timestamps or since/until bounds. Unknown zones and server-local "Local"
+        are rejected with HTTP 400.
+      schema:
+        type: string
+        default: UTC
+        example: America/Los_Angeles
+    automationHistorySince:
+      name: since
+      in: query
+      description: Inclusive RFC3339 instant, or legacy date-only UTC midnight.
+      schema:
+        type: string
+        example: "2026-03-08T08:00:00Z"
+    automationHistoryUntil:
+      name: until
+      in: query
+      description: |
+        Exclusive RFC3339 instant. A legacy date-only value includes that entire
+        UTC date, independent of timezone. Must be after since when both exist.
+      schema:
+        type: string
+        example: "2026-03-09T07:00:00Z"
+    automationHistoryStatus:
+      name: status
+      in: query
+      description: Restrict executions and both aggregates to this status.
+      schema:
+        type: string
     vehicleID:
       name: vehicleID
       in: path
@@ -4478,6 +5682,16 @@ components:
       schema:
         type: string
 
+    dataRepairID:
+      name: id
+      in: path
+      required: true
+      description: Data-repair case, session, or quarantine identifier
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+
     limitParam:
       name: limit
       in: query
@@ -4497,7 +5711,58 @@ components:
         default: 0
         minimum: 0
 
+  requestBodies:
+    DataRepairReason:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [reason]
+            properties:
+              reason:
+                type: string
+                minLength: 1
+                maxLength: 1000
+
   responses:
+    AutomationHistory:
+      description: Execution page and unpaginated summary and daily trend
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [items, total, limit, offset, summary, trend]
+            properties:
+              items:
+                type: array
+                items:
+                  type: object
+              total:
+                type: integer
+              limit:
+                type: integer
+              offset:
+                type: integer
+              summary:
+                type: object
+                description: Aggregate statistics across the complete filtered range.
+              trend:
+                type: array
+                items:
+                  type: object
+                  required: [day, status, count]
+                  properties:
+                    day:
+                      type: string
+                      format: date
+                      description: Civil date in the requested timezone, not a UTC timestamp.
+                    status:
+                      type: string
+                    count:
+                      type: integer
+                      minimum: 0
     BadRequest:
       description: Bad request - validation error
       content:
@@ -4605,9 +5870,36 @@ components:
             category: internal
 
   schemas:
+    TeslaUsageAmounts:
+      type: object
+      required: [signals, commands, data_requests, wakes, estimated_usd]
+      properties:
+        signals: { type: integer, format: int64 }
+        commands: { type: integer, format: int64 }
+        data_requests: { type: integer, format: int64 }
+        wakes: { type: integer, format: int64 }
+        estimated_usd:
+          type: number
+          description: Unrounded estimate from the four documented local observation rates.
+    QueuedExportStart:
+      type: string
+      description: |
+        Inclusive RFC3339 instant. Legacy YYYY-MM-DD inputs retain UTC-midnight
+        semantics. Omitted or empty values leave the lower bound unbounded.
+      example: "2026-03-08T08:00:00.000Z"
+    QueuedExportEnd:
+      type: string
+      description: |
+        Exclusive RFC3339 instant. The existing worker and inclusive SQL bounds
+        receive the preceding microsecond, matching database precision without
+        changing storage or MQTT fields. Legacy YYYY-MM-DD inputs retain their
+        inclusive UTC-midnight behavior, not end-of-day behavior. Omitted or
+        empty values leave the upper bound unbounded. Backup exports always
+        contain the complete database and do not apply date filters.
+      example: "2026-03-09T07:00:00.000Z"
     ErrorResponse:
       type: object
-      required: [error, code, category]
+      required: [error, code]
       properties:
         error:
           type: string
@@ -4618,6 +5910,13 @@ components:
           description: Machine-readable error code
           example: DB_RECORD_NOT_FOUND
           enum:
+            - BAD_REQUEST
+            - UNAUTHORIZED
+            - FORBIDDEN
+            - NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - CONFLICT
+            - UNPROCESSABLE_ENTITY
             - AUTH_INVALID_CREDENTIALS
             - AUTH_TOKEN_EXPIRED
             - AUTH_TOKEN_INVALID
@@ -4673,7 +5972,9 @@ components:
             - RATE_LIMITED
             - INTERNAL_ERROR
             - SERVICE_UNAVAILABLE
+            - GATEWAY_TIMEOUT
             - NOT_IMPLEMENTED
+            - ERROR
         category:
           type: string
           description: Error category
@@ -4695,6 +5996,576 @@ components:
             - export
             - rate_limiting
             - internal
+
+    DataRepairSessionKind:
+      type: string
+      enum: [drive, charging]
+
+    DataRepairConfidence:
+      type: string
+      enum: [high, medium]
+
+    DataRepairCaseStatus:
+      type: string
+      enum: [open, in_review, applied, dismissed, quarantined, restored, resolved]
+
+    DataRepairEvidence:
+      type: object
+      required: [ts, source, field, value]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [signal_log, drive_telemetry, charging_telemetry, drives, charging_sessions]
+        field:
+          type: string
+        value:
+          type: string
+
+    DataRepairSuggestion:
+      type: object
+      required:
+        - kind
+        - session_id
+        - vehicle_id
+        - rule
+        - confidence
+        - started_at
+        - contradicting_evidence
+        - suggested_ended_at
+        - suggested_duration_s
+        - evidence_gap_s
+        - applicable
+      properties:
+        kind:
+          $ref: "#/components/schemas/DataRepairSessionKind"
+        session_id:
+          type: integer
+          format: int64
+        vehicle_id:
+          type: integer
+          format: int64
+        rule:
+          type: string
+        confidence:
+          $ref: "#/components/schemas/DataRepairConfidence"
+        started_at:
+          type: string
+          format: date-time
+        stored_ended_at:
+          type: string
+          format: date-time
+          nullable: true
+        stored_duration_s:
+          type: integer
+          format: int64
+          nullable: true
+        last_in_session_evidence:
+          allOf:
+            - $ref: "#/components/schemas/DataRepairEvidence"
+          nullable: true
+        contradicting_evidence:
+          $ref: "#/components/schemas/DataRepairEvidence"
+        suggested_ended_at:
+          type: string
+          format: date-time
+        suggested_duration_s:
+          type: integer
+          format: int64
+          minimum: 0
+        evidence_gap_s:
+          type: integer
+          format: int64
+          minimum: 0
+        applicable:
+          type: boolean
+        blocked_reason:
+          type: string
+
+    DataRepairSuggestionReport:
+      type: object
+      required:
+        - generated_at
+        - lookback_days
+        - scanned_drives
+        - scanned_charging_sessions
+        - drive_suggestions
+        - charging_suggestions
+        - truncated
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        lookback_days:
+          type: integer
+        scanned_drives:
+          type: integer
+        scanned_charging_sessions:
+          type: integer
+        drive_suggestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/DataRepairSuggestion"
+        charging_suggestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/DataRepairSuggestion"
+        truncated:
+          type: boolean
+
+    DataRepairCase:
+      type: object
+      required:
+        - id
+        - fingerprint
+        - kind
+        - session_id
+        - vehicle_id
+        - rule
+        - confidence
+        - status
+        - evidence_started_at
+        - evidence_contradiction_ts
+        - evidence_contradiction_src
+        - evidence_contradiction_field
+        - evidence_contradiction_value
+        - evidence_gap_s
+        - applicable
+        - first_seen_at
+        - last_seen_at
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        fingerprint:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        kind:
+          $ref: "#/components/schemas/DataRepairSessionKind"
+        session_id:
+          type: integer
+          format: int64
+        related_session_id:
+          type: integer
+          format: int64
+          nullable: true
+        vehicle_id:
+          type: integer
+          format: int64
+        rule:
+          type: string
+        confidence:
+          $ref: "#/components/schemas/DataRepairConfidence"
+        status:
+          $ref: "#/components/schemas/DataRepairCaseStatus"
+        suggested_ended_at:
+          type: string
+          format: date-time
+          nullable: true
+        evidence_started_at:
+          type: string
+          format: date-time
+        evidence_stored_ended_at:
+          type: string
+          format: date-time
+          nullable: true
+        evidence_contradiction_ts:
+          type: string
+          format: date-time
+        evidence_contradiction_src:
+          type: string
+        evidence_contradiction_field:
+          type: string
+        evidence_contradiction_value:
+          type: string
+        evidence_last_in_session_ts:
+          type: string
+          format: date-time
+          nullable: true
+        evidence_last_in_session_src:
+          type: string
+          nullable: true
+        evidence_last_in_session_field:
+          type: string
+          nullable: true
+        evidence_last_in_session_value:
+          type: string
+          nullable: true
+        evidence_gap_s:
+          type: integer
+          format: int64
+          minimum: 0
+        assigned_to:
+          type: string
+          nullable: true
+        resolution_note:
+          type: string
+          nullable: true
+        applicable:
+          type: boolean
+        blocked_reason:
+          type: string
+          nullable: true
+        first_seen_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        applied_at:
+          type: string
+          format: date-time
+          nullable: true
+        dismissed_at:
+          type: string
+          format: date-time
+          nullable: true
+        quarantined_at:
+          type: string
+          format: date-time
+          nullable: true
+        restored_at:
+          type: string
+          format: date-time
+          nullable: true
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DataRepairCaseComment:
+      type: object
+      required: [id, case_id, actor, body, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        case_id:
+          type: integer
+          format: int64
+        actor:
+          type: string
+        body:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    DataRepairQuarantine:
+      type: object
+      description: Payload-free quarantine metadata. The opaque source snapshot is never exposed.
+      required:
+        - id
+        - case_id
+        - kind
+        - session_id
+        - vehicle_id
+        - schema_version
+        - checksum
+        - reason
+        - quarantined_by
+        - quarantined_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        case_id:
+          type: integer
+          format: int64
+        kind:
+          $ref: "#/components/schemas/DataRepairSessionKind"
+        session_id:
+          type: integer
+          format: int64
+        vehicle_id:
+          type: integer
+          format: int64
+        schema_version:
+          type: integer
+          minimum: 1
+        checksum:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        reason:
+          type: string
+        quarantined_by:
+          type: string
+        quarantined_at:
+          type: string
+          format: date-time
+        restored_by:
+          type: string
+          nullable: true
+        restored_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    DataRepairCaseList:
+      type: object
+      required: [cases, has_more]
+      properties:
+        cases:
+          type: array
+          items:
+            $ref: "#/components/schemas/DataRepairCase"
+        has_more:
+          type: boolean
+        next_cursor:
+          type: object
+          nullable: true
+          required: [last_seen_at, id]
+          properties:
+            last_seen_at:
+              type: string
+              format: date-time
+            id:
+              type: integer
+              format: int64
+
+    DataRepairCaseDetail:
+      type: object
+      required: [case, comments]
+      properties:
+        case:
+          $ref: "#/components/schemas/DataRepairCase"
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/DataRepairCaseComment"
+        quarantine:
+          allOf:
+            - $ref: "#/components/schemas/DataRepairQuarantine"
+          nullable: true
+
+    DataRepairCaseStats:
+      type: object
+      required:
+        - total
+        - open
+        - in_review
+        - applied
+        - dismissed
+        - quarantined
+        - restored
+        - resolved
+        - drive
+        - charging
+      properties:
+        total:
+          type: integer
+        open:
+          type: integer
+        in_review:
+          type: integer
+        applied:
+          type: integer
+        dismissed:
+          type: integer
+        quarantined:
+          type: integer
+        restored:
+          type: integer
+        resolved:
+          type: integer
+        drive:
+          type: integer
+        charging:
+          type: integer
+        oldest_open_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_scan_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    DataRepairQuarantineList:
+      type: object
+      required: [quarantines, has_more]
+      properties:
+        quarantines:
+          type: array
+          items:
+            $ref: "#/components/schemas/DataRepairQuarantine"
+        has_more:
+          type: boolean
+        next_cursor:
+          type: object
+          nullable: true
+          required: [quarantined_at, id]
+          properties:
+            quarantined_at:
+              type: string
+              format: date-time
+            id:
+              type: integer
+              format: int64
+
+    DataRepairScanResult:
+      type: object
+      required: [run_id, status, discovered, refreshed, truncated]
+      properties:
+        run_id:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum: [completed]
+        discovered:
+          type: integer
+          minimum: 0
+        refreshed:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+
+    DataRepairCloseRequest:
+      type: object
+      additionalProperties: false
+      required: [ended_at, rule, expected_stored_ended_at]
+      properties:
+        case_id:
+          type: integer
+          format: int64
+          minimum: 1
+        ended_at:
+          type: string
+          format: date-time
+        rule:
+          type: string
+          description: Server-provided diagnosis rule, or manual for an explicit operator boundary.
+        expected_stored_ended_at:
+          type: string
+          description: RFC3339 timestamp, or an empty string to assert that the session remains open.
+
+    DataRepairCloseResponse:
+      type: object
+      required: [status, session_id, ended_at]
+      properties:
+        status:
+          type: string
+          enum: [closed, already_applied]
+        session_id:
+          type: integer
+          format: int64
+        ended_at:
+          type: string
+          format: date-time
+        duration_s:
+          type: integer
+          format: int64
+        recomputed_fields:
+          type: array
+          items:
+            type: string
+
+    DataRepairPreviewValue:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [null, timestamp, int64, float64, string]
+        "null":
+          type: boolean
+        timestamp:
+          type: string
+          format: date-time
+        int64:
+          type: integer
+          format: int64
+        float64:
+          type: number
+          format: double
+        string:
+          type: string
+
+    DataRepairPreview:
+      type: object
+      required:
+        - kind
+        - session_id
+        - rule
+        - source
+        - status
+        - started_at
+        - proposed_ended_at
+        - proposed_duration_s
+        - fields_changed
+        - fields_preserved
+        - warnings
+      properties:
+        kind:
+          $ref: "#/components/schemas/DataRepairSessionKind"
+        session_id:
+          type: integer
+          format: int64
+        rule:
+          type: string
+        source:
+          type: string
+          enum: [manual, suggestion]
+        status:
+          type: string
+          enum: [ready, already_applied]
+        started_at:
+          type: string
+          format: date-time
+        current_ended_at:
+          type: string
+          format: date-time
+          nullable: true
+        proposed_ended_at:
+          type: string
+          format: date-time
+        current_duration_s:
+          type: integer
+          format: int64
+          nullable: true
+        proposed_duration_s:
+          type: integer
+          format: int64
+        fields_changed:
+          type: array
+          items:
+            type: object
+            required: [field, before, after]
+            properties:
+              field:
+                type: string
+              before:
+                $ref: "#/components/schemas/DataRepairPreviewValue"
+              after:
+                $ref: "#/components/schemas/DataRepairPreviewValue"
+        fields_preserved:
+          type: array
+          items:
+            type: object
+            required: [field, value, reason]
+            properties:
+              field:
+                type: string
+              value:
+                $ref: "#/components/schemas/DataRepairPreviewValue"
+              reason:
+                type: string
+        warnings:
+          type: array
+          items:
+            type: string
 
     Vehicle:
       type: object
@@ -4796,6 +6667,16 @@ components:
           format: int64
           description: Drive duration in seconds (SI canonical).
           example: 3312
+        start_odometer_m:
+          type: number
+          nullable: true
+          description: Recorded odometer at departure in meters; null when unavailable.
+          example: 120000000
+        end_odometer_m:
+          type: number
+          nullable: true
+          description: Recorded odometer at arrival in meters; null while unavailable or in progress.
+          example: 120124761
         avg_speed_mps:
           type: number
           description: Average speed in meters per second (SI canonical).
@@ -4996,6 +6877,17 @@ components:
           type: string
           format: date-time
 
+    AlertRuleChannels:
+      type: array
+      nullable: true
+      maxItems: 100
+      uniqueItems: true
+      description: Null selects all enabled external channels, including future channels. An empty array disables external delivery. An explicit list selects only those channels. Browser notifications are unchanged. Omission during update preserves the current selection.
+      items:
+        type: integer
+        format: int64
+        minimum: 1
+
     AlertRule:
       type: object
       properties:
@@ -5005,6 +6897,8 @@ components:
         name:
           type: string
           example: Low Battery Alert
+        channel_ids:
+          $ref: "#/components/schemas/AlertRuleChannels"
         type:
           type: string
           enum: [battery_low, speed_limit, geofence_enter, geofence_exit, sentry_mode]

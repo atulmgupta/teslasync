@@ -65,7 +65,10 @@ type AlertRule struct {
 	// (kind="signal") and aggregated computed-metric rules
 	// (kind="computed_metric"). Defaults to "signal" for backward compat;
 	// added in migration 000158_alert_rule_kinds.
-	Kind string `db:"kind" json:"kind"`
+	Kind          string  `db:"kind" json:"kind"`
+	ComponentName *string `db:"component_name" json:"component_name,omitempty"`
+	Transition    *string `db:"transition" json:"transition,omitempty"`
+	PlaceID       *int64  `db:"place_id" json:"place_id,omitempty"`
 	// MetricID names a registered computed metric (e.g. "charging_cost").
 	// Required when Kind=="computed_metric"; nil otherwise.
 	MetricID *string `db:"metric_id" json:"metric_id,omitempty"`
@@ -114,9 +117,26 @@ type AlertRule struct {
 	// body-only output; the canonical title is still persisted in
 	// notification_logs and broadcast over SSE so the in-app UI is unaffected.
 	IncludeTitle bool `db:"include_title" json:"include_title"`
+	// Nil preserves all-channel delivery; an empty selection disables external delivery.
+	ChannelIDs []int64 `db:"channel_ids" json:"channel_ids"`
 
 	CreatedAt time.Time `db:"created_at" json:"created_at"`
 	UpdatedAt time.Time `db:"updated_at" json:"updated_at"`
+}
+
+func (r *AlertRule) DeliversToChannel(id int64) bool {
+	if r == nil {
+		return false
+	}
+	if r.ChannelIDs == nil {
+		return true
+	}
+	for _, channelID := range r.ChannelIDs {
+		if channelID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // AppliesTo reports whether this rule should be evaluated against the
@@ -145,8 +165,10 @@ func (r *AlertRule) AppliesTo(vehicleID int64) bool {
 
 // Kind constants. See migration 000158_alert_rule_kinds.up.sql.
 const (
-	AlertRuleKindSignal         = "signal"
-	AlertRuleKindComputedMetric = "computed_metric"
+	AlertRuleKindSignal          = "signal"
+	AlertRuleKindComputedMetric  = "computed_metric"
+	AlertRuleKindSystemComponent = "system_component"
+	AlertRuleKindPlace           = "place"
 )
 
 // NotificationLogEvent represents one entry in the per-alert audit timeline.

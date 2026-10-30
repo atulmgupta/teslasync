@@ -1,0 +1,32 @@
+{
+  "vehicleHero": {
+    "observationLimitation": "Telemetry stream observation does not verify individual reading timestamps or completeness.",
+    "gauge": {
+      "battery": "Battery",
+      "range": "Range",
+      "inside": "Inside",
+      "outside": "Outside"
+    },
+    "photo": {
+      "alt": "{{name}} photo"
+    },
+    "stat": {
+      "insideTemp": "Inside temp",
+      "outsideTemp": "Outside temp",
+      "odometer": "Odometer",
+      "range": "Range",
+      "status": "Status",
+      "sentry": "Sentry",
+      "firmware": "Firmware",
+      "power": "Power"
+    },
+    "locked": "Locked",
+    "unlocked": "Unlocked",
+    "action": {
+      "details": "Details",
+      "commands": "Commands",
+      "liveMap": "Live map"
+    },
+    "noState": "Live telemetry unavailable"
+  }
+}

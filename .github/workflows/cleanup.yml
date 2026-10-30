@@ -11,38 +11,62 @@ on:
         options:
           - arc-runner
           - ubuntu-latest
-        default: arc-runner
+        default: ubuntu-latest
+      delete_packages:
+        description: 'Delete eligible versions (review a dry-run report first)'
+        type: boolean
+        default: false
+      protected_versions:
+        description: 'Deployed/rollback versions to preserve, comma-separated (in addition to policy pins)'
+        type: string
+        default: ''
 
 permissions:
-  packages: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  maintenance:
-    name: Cleanup & Stale
-    runs-on: ${{ inputs.runner || 'arc-runner' }}
+  package-retention:
+    name: Package retention
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    concurrency:
+      group: package-retention
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Cleanup backend images
-        uses: actions/delete-package-versions@v5
-        continue-on-error: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v5
         with:
-          package-name: teslasync
-          package-type: container
-          min-versions-to-keep: 10
-          delete-only-untagged-versions: true
-
-      - name: Cleanup web images
-        uses: actions/delete-package-versions@v5
-        continue-on-error: true
+          node-version: '22'
+      - name: Test retention policy
+        run: node --test scripts/package-retention.test.mjs
+      - name: Inventory and apply retention policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELETE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.delete_packages == true }}
+          PROTECTED_VERSIONS: ${{ inputs.protected_versions }}
+        run: node scripts/package-retention.mjs
+      - name: Upload retention report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          package-name: teslasync-web
-          package-type: container
-          min-versions-to-keep: 10
-          delete-only-untagged-versions: true
+          name: package-retention-report
+          path: |
+            package-retention-plan.json
+            package-retention-results.jsonl
+          retention-days: 90
+          if-no-files-found: warn
 
+  maintenance:
+    name: Stale issues and PRs
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
       - name: Mark stale issues and PRs
-        uses: actions/stale@v9
+        uses: actions/stale@v10
         with:
           stale-issue-message: >-
             This issue has been automatically marked as stale because it has not had

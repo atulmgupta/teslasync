@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,18 +16,39 @@ import (
 	"github.com/ev-dev-labs/teslasync/internal/database"
 
 	settingsdb "github.com/ev-dev-labs/teslasync/internal/database/settings"
+	"github.com/ev-dev-labs/teslasync/internal/tesla"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel"
 )
 
 // SettingsHandler handles user settings.
 type SettingsHandler struct {
 	settingsRepo     *settingsdb.SettingsRepo
+	endpointControls endpointControlsStore
 	db               *database.DB
 	telemetryHandler any
 }
 
+var validFontFamily = map[string]bool{
+	"inter": true, "system": true, "roboto": true, "source": true, "plex": true, "atkinson": true,
+	"nunito": true, "dm-sans": true, "manrope": true, "outfit": true, "poppins": true,
+	"work-sans": true, "public-sans": true, "lato": true, "open-sans": true, "noto-sans": true, "custom": true,
+}
+
+var validFontMono = map[string]bool{
+	"jetbrains": true, "fira": true, "plex-mono": true, "source-code-pro": true,
+	"roboto-mono": true, "inconsolata": true, "space-mono": true, "ubuntu-mono": true,
+	"system": true, "custom": true,
+}
+
+type endpointControlsStore interface {
+	GetEndpointControls(context.Context) (settingsmodel.LegacyPollingConfig, error)
+	UpsertEndpointControls(context.Context, settingsmodel.LegacyPollingConfig) error
+}
+
 func NewSettingsHandler(db *database.DB) *SettingsHandler {
-	return &SettingsHandler{settingsRepo: settingsdb.NewSettingsRepo(db), db: db}
+	repo := settingsdb.NewSettingsRepo(db)
+	return &SettingsHandler{settingsRepo: repo, endpointControls: repo, db: db}
 }
 
 // SetTelemetryHandler allows the settings handler to sync capture toggle changes.
@@ -117,6 +139,37 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "chart_palette must be 'cb_safe' or 'neon'")
 		return
 	}
+	// ── Typography validation (Typography Unit 0) ──
+	// Mirror the union types + slider bounds in FontProvider.tsx. Empty values
+	// are tolerated (a partial round-trip keeps the stored default).
+	if s.FontFamily != "" && !validFontFamily[s.FontFamily] {
+		httpx.WriteError(w, http.StatusBadRequest, "font_family must be a supported UI font")
+		return
+	}
+	if s.FontMono != "" && !validFontMono[s.FontMono] {
+		httpx.WriteError(w, http.StatusBadRequest, "font_mono must be a supported monospace font")
+		return
+	}
+	if len(s.FontCustomSans) > 200 || len(s.FontCustomMono) > 200 {
+		httpx.WriteError(w, http.StatusBadRequest, "font_custom_sans / font_custom_mono must be 200 characters or less")
+		return
+	}
+	if len(s.FontTracking) > 16 {
+		httpx.WriteError(w, http.StatusBadRequest, "font_tracking must be 16 characters or less")
+		return
+	}
+	if s.FontScale != 0 && (s.FontScale < 0.5 || s.FontScale > 2) {
+		httpx.WriteError(w, http.StatusBadRequest, "font_scale must be between 0.5 and 2")
+		return
+	}
+	if s.FontLeading != 0 && (s.FontLeading < 1 || s.FontLeading > 2.5) {
+		httpx.WriteError(w, http.StatusBadRequest, "font_leading must be between 1 and 2.5")
+		return
+	}
+	if s.FontHeadingWeight != 0 && (s.FontHeadingWeight < 100 || s.FontHeadingWeight > 900) {
+		httpx.WriteError(w, http.StatusBadRequest, "font_heading_weight must be between 100 and 900")
+		return
+	}
 	// ADR-015 §I2 — three modes, one flag. Validate so a typo in
 	// the request body cannot poison the DB and inadvertently
 	// flip the user out of the off-by-default state.
@@ -129,6 +182,15 @@ func (h *SettingsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "ai_cost_cap_cents must be >= 0")
 		return
 	}
+
+	// completed_tours uses replace semantics — the SPA always sends the full
+	// list of "{tourId}:{version}" markers on save. Normalise defensively
+	// (trim, drop blank/oversized entries, de-dupe, cap at MaxCompletedTours)
+	// so a malformed payload cannot bloat the settings row, but never reject
+	// unknown tour ids: a newer client build may introduce tours this server
+	// has never heard of. NormalizeCompletedTours always returns a non-nil
+	// slice so the echoed response serialises as "[]" rather than null.
+	s.CompletedTours = settingsdb.NormalizeCompletedTours(s.CompletedTours)
 
 	// ADR-015 §I9: Get redacts AI secrets and archived feature state in off mode,
 	// so preserve stored values across SPA round-trips that omit those fields.
@@ -209,27 +271,84 @@ func (h *SettingsHandler) ToggleAPISuspend(w http.ResponseWriter, r *http.Reques
 }
 
 // GetPollingConfig returns the current polling endpoint configuration.
-// Per-vehicle polling tuning now lives in the `polling_config` table;
-// this endpoint returns a backward-compatible LegacyPollingConfig with
-// all endpoints enabled (default safe state).
+// The installation-wide endpoint switches live in settings, separately from
+// per-vehicle interval tuning in polling_config.
 func (h *SettingsHandler) GetPollingConfig(w http.ResponseWriter, r *http.Request) {
-	pc := settingsmodel.DefaultPollingConfig()
-	httpx.WriteJSON(w, http.StatusOK, pc)
+	ctx, span := otel.Tracer("api").Start(r.Context(), "api.settings.get_endpoint_controls")
+	defer span.End()
+	pc, err := h.endpointControls.GetEndpointControls(ctx)
+	if err != nil {
+		span.RecordError(err)
+		log.Error().Err(err).Str("trace_id", span.SpanContext().TraceID().String()).Msg("failed to read endpoint controls")
+		httpx.WriteError(w, http.StatusInternalServerError, "failed to read endpoint controls")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, endpointControlsView(pc))
+}
+
+type endpointControlsResponse struct {
+	settingsmodel.LegacyPollingConfig
+	EndpointCatalog []tesla.FleetEndpoint `json:"endpoint_catalog"`
+}
+
+func endpointControlsView(pc settingsmodel.LegacyPollingConfig) endpointControlsResponse {
+	catalog := tesla.FleetEndpointCatalog()
+	enabled := make(map[string]bool, len(catalog))
+	auto := make(map[string]bool)
+	for _, endpoint := range catalog {
+		enabled[endpoint.Key] = pc.EndpointEnabled(endpoint.Key)
+		if endpoint.Pollable {
+			auto[endpoint.Key] = enabled[endpoint.Key] && pc.AutoPreference(endpoint.Key)
+		}
+	}
+	pc.FleetEndpoints = enabled
+	pc.AutoEndpoints = auto
+	return endpointControlsResponse{LegacyPollingConfig: pc, EndpointCatalog: catalog}
 }
 
 // UpdatePollingConfig accepts a polling configuration update.
-// Per-vehicle polling tuning now lives in the `polling_config` table;
-// this is a no-op that returns the default config.
 func (h *SettingsHandler) UpdatePollingConfig(w http.ResponseWriter, r *http.Request) {
+	ctx, span := otel.Tracer("api").Start(r.Context(), "api.settings.update_endpoint_controls")
+	defer span.End()
 	var pc settingsmodel.LegacyPollingConfig
-	if err := json.NewDecoder(r.Body).Decode(&pc); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&pc); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
-	log.Info().Interface("polling_config", pc).Msg("polling config updated (legacy no-op)")
-
-	httpx.WriteJSON(w, http.StatusOK, pc)
+	if pc.TelemetryCapture || (pc.TelemetryCaptureRetentionDays != 0 && pc.TelemetryCaptureRetentionDays != 7) {
+		httpx.WriteError(w, http.StatusBadRequest, "telemetry capture is not supported by endpoint controls")
+		return
+	}
+	pc.TelemetryCaptureRetentionDays = 7
+	valid := make(map[string]tesla.FleetEndpoint)
+	for _, endpoint := range tesla.FleetEndpointCatalog() {
+		valid[endpoint.Key] = endpoint
+	}
+	for key := range pc.FleetEndpoints {
+		if _, ok := valid[key]; !ok {
+			httpx.WriteError(w, http.StatusBadRequest, "unknown Fleet API endpoint key")
+			return
+		}
+	}
+	for key, enabled := range pc.AutoEndpoints {
+		if endpoint, ok := valid[key]; !ok || !endpoint.Pollable {
+			httpx.WriteError(w, http.StatusBadRequest, "endpoint is not eligible for automatic polling")
+			return
+		}
+		if enabled && !pc.EndpointEnabled(key) {
+			httpx.WriteError(w, http.StatusBadRequest, "disabled endpoint cannot participate in automatic polling")
+			return
+		}
+	}
+	if err := h.endpointControls.UpsertEndpointControls(ctx, pc); err != nil {
+		span.RecordError(err)
+		log.Error().Err(err).Str("trace_id", span.SpanContext().TraceID().String()).Msg("failed to persist endpoint controls")
+		httpx.WriteError(w, http.StatusInternalServerError, "failed to persist endpoint controls")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, endpointControlsView(pc))
 }
 
 // dashboardLayoutsResponse is the JSON envelope for dashboard layout persistence.

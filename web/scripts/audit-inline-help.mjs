@@ -52,7 +52,8 @@ const TARGETS = [
   },
   {
     name: 'alert-studio',
-    path: 'src/features/notifications/pages/AlertStudioPage.tsx',
+    // The thin editor forwards its fields to these dedicated production renderers.
+    path: 'src/features/notifications/components/alert-editor-source-closure',
     min: 6,
   },
   {
@@ -62,7 +63,11 @@ const TARGETS = [
   },
   {
     name: 'notification-channels',
-    path: 'src/features/notifications/components/NotificationChannelsView.tsx',
+    // The former single-file NotificationChannelsView.tsx was decomposed into
+    // this directory (ChannelCard / ChannelFormModal / ChannelProvidersPanel /
+    // ChannelsGrid / ChannelStatsBand). Point at the directory so the target
+    // survives further decomposition inside it.
+    path: 'src/features/notifications/components/channels',
     min: 4,
   },
 ];

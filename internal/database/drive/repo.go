@@ -11,6 +11,7 @@ import (
 
 	"github.com/ev-dev-labs/teslasync/internal/tracing"
 	"github.com/jackc/pgx/v5"
+	"github.com/rs/zerolog/log"
 )
 
 // SI canonical schema (migration 000185_drives_si). The drives table is
@@ -47,7 +48,8 @@ const driveColumns = `id, vehicle_id, started_at, ended_at, duration_s, distance
 	start_place, end_place, start_lat, start_lng, end_lat, end_lng,
 	start_soc_pct, end_soc_pct,
 	energy_used_wh, regen_energy_wh, avg_speed_mps, max_speed_mps, avg_power_w,
-	ambient_temp_c_avg`
+	ambient_temp_c_avg, start_geofence_id, end_geofence_id,
+	start_odometer_m, end_odometer_m`
 
 // scanDrive scans the SI canonical column list into a drivemodel.Drive. No unit
 // conversion is performed — both struct and DB are SI canonical.
@@ -64,7 +66,8 @@ func scanDrive(row interface{ Scan(dest ...any) error }) (*drivemodel.Drive, err
 		&d.StartAddress, &d.EndAddress, &d.StartLat, &d.StartLon, &d.EndLat, &d.EndLon,
 		&startSocPct, &endSocPct,
 		&d.EnergyUsedWh, &d.RegenEnergyWh, &d.AvgSpeedMps, &d.MaxSpeedMps, &d.AvgPowerW,
-		&d.OutsideTempAvgC,
+		&d.OutsideTempAvgC, &d.StartGeofenceID, &d.EndGeofenceID,
+		&d.StartOdometerM, &d.EndOdometerM,
 	)
 	if err != nil {
 		return nil, err
@@ -175,7 +178,9 @@ func (r *DriveRepo) GetByVehicle(ctx context.Context, vehicleID int64, limit, of
 		args = append(args, endTime)
 		argIdx++
 	}
-	query += fmt.Sprintf(" ORDER BY started_at DESC LIMIT $%d OFFSET $%d", argIdx, argIdx+1)
+	// ID is a deterministic tie-breaker for sessions with the same
+	// telemetry timestamp, keeping offset pagination stable between requests.
+	query += fmt.Sprintf(" ORDER BY started_at DESC, id DESC LIMIT $%d OFFSET $%d", argIdx, argIdx+1)
 	args = append(args, limit, offset)
 	rows, err := r.db.Pool.Query(ctx, query, args...)
 	if err != nil {
@@ -191,7 +196,15 @@ func (r *DriveRepo) GetByVehicle(ctx context.Context, vehicleID int64, limit, of
 		}
 		drives = append(drives, d)
 	}
-	return drives, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.resolveCurrentGeofenceNames(ctx, drives); err != nil {
+		// Non-fatal: the list is still correct using stored start_place/
+		// end_place text, just not refreshed with a since-renamed place.
+		log.Warn().Err(err).Int64("vehicle_id", vehicleID).Msg("drives: failed to resolve current geofence names")
+	}
+	return drives, nil
 }
 
 func (r *DriveRepo) GetByID(ctx context.Context, id int64) (*drivemodel.Drive, error) {
@@ -203,7 +216,88 @@ func (r *DriveRepo) GetByID(ctx context.Context, id int64) (*drivemodel.Drive, e
 		return nil, nil
 	}
 	tracing.EndSpan(span, err)
-	return d, err
+	if err != nil {
+		return nil, err
+	}
+	if err := r.resolveCurrentGeofenceNames(ctx, []*drivemodel.Drive{d}); err != nil {
+		log.Warn().Err(err).Int64("drive_id", id).Msg("drives: failed to resolve current geofence names")
+	}
+	return d, nil
+}
+
+// resolveCurrentGeofenceNames overlays each drive's StartAddress/EndAddress
+// with the CURRENT name of its attached geofence (StartGeofenceID /
+// EndGeofenceID), leaving the originally-stored start_place/end_place text
+// untouched as the fallback when no geofence is attached or the batch
+// lookup comes up empty for that id. This is what lets a place rename
+// (e.g. "Unnamed Charging Place" → "Grandma's House") retroactively improve
+// historical drive display without rewriting any stored row.
+//
+// Deliberately does NOT filter on archived_at: "archived places... remain
+// resolvable for history" means an archived place's current (possibly
+// renamed) name is still preferred over the frozen fallback text — only a
+// truly nonexistent id (never possible today; ids are never hard-deleted)
+// would fail to resolve and fall back silently.
+//
+// One batched `id = ANY($1)` query regardless of how many drives are
+// passed in, so GetByVehicle's page of (up to) LIMIT rows costs one extra
+// round trip, not one per row.
+func (r *DriveRepo) resolveCurrentGeofenceNames(ctx context.Context, drives []*drivemodel.Drive) error {
+	ids := make(map[int64]struct{})
+	for _, d := range drives {
+		if d == nil {
+			continue
+		}
+		if d.StartGeofenceID != nil {
+			ids[*d.StartGeofenceID] = struct{}{}
+		}
+		if d.EndGeofenceID != nil {
+			ids[*d.EndGeofenceID] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	idList := make([]int64, 0, len(ids))
+	for id := range ids {
+		idList = append(idList, id)
+	}
+
+	rows, err := r.db.Pool.Query(ctx, `SELECT id, name FROM geofences WHERE id = ANY($1)`, idList)
+	if err != nil {
+		return fmt.Errorf("drives resolve_geofence_names query: %w", err)
+	}
+	defer rows.Close()
+
+	names := make(map[int64]string, len(idList))
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return fmt.Errorf("drives resolve_geofence_names scan: %w", err)
+		}
+		names[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("drives resolve_geofence_names iter: %w", err)
+	}
+
+	for _, d := range drives {
+		if d == nil {
+			continue
+		}
+		if d.StartGeofenceID != nil {
+			if name, ok := names[*d.StartGeofenceID]; ok {
+				d.StartAddress = &name
+			}
+		}
+		if d.EndGeofenceID != nil {
+			if name, ok := names[*d.EndGeofenceID]; ok {
+				d.EndAddress = &name
+			}
+		}
+	}
+	return nil
 }
 
 // GetStale returns drives that have no end timestamp and started before the
@@ -226,6 +320,32 @@ func (r *DriveRepo) GetStale(ctx context.Context, cutoff time.Time) ([]*drivemod
 		drives = append(drives, d)
 	}
 	return drives, rows.Err()
+}
+
+// GetOpenSince returns open drives that started at or after cutoff. Restart
+// recovery uses the recent side of the boundary so abandoned historical rows
+// are not restored as live sessions.
+func (r *DriveRepo) GetOpenSince(ctx context.Context, cutoff time.Time) ([]*drivemodel.Drive, error) {
+	query := `SELECT ` + driveColumns + ` FROM drives WHERE ended_at IS NULL AND started_at >= $1
+		ORDER BY started_at DESC`
+	rows, err := r.db.Pool.Query(ctx, query, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("get open drives since %s: %w", cutoff.Format(time.RFC3339), err)
+	}
+	defer rows.Close()
+
+	var drives []*drivemodel.Drive
+	for rows.Next() {
+		d, err := scanDrive(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan open drive: %w", err)
+		}
+		drives = append(drives, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate open drives: %w", err)
+	}
+	return drives, nil
 }
 
 // FindRecentEndedForMerge returns the most recent ended drive for a vehicle
@@ -273,7 +393,6 @@ func (r *DriveRepo) ResumeForMerge(ctx context.Context, id int64) error {
 // is allowed to mutate. Callers MUST pass SI canonical keys directly;
 // display-unit aliases are not accepted.
 var DrivePartialAllowed = map[string]string{
-	"ended_at":           "ended_at",
 	"distance_m":         "distance_m",
 	"duration_s":         "duration_s",
 	"end_soc_pct":        "end_soc_pct",
@@ -295,6 +414,11 @@ var DrivePartialAllowed = map[string]string{
 	// values in meters directly.
 	"start_odometer_m": "start_odometer_m",
 	"end_odometer_m":   "end_odometer_m",
+	// Charging-place geofence attribution (migration
+	// 000228_geofence_charging_place_pricing). Match-only, no DB FK — see
+	// drivemodel.Drive.StartGeofenceID / EndGeofenceID doc comment.
+	"start_geofence_id": "start_geofence_id",
+	"end_geofence_id":   "end_geofence_id",
 }
 
 // PartialUpdate updates only the provided fields on a drive. The fields map
@@ -309,10 +433,58 @@ func (r *DriveRepo) PartialUpdate(ctx context.Context, id int64, fields map[stri
 	return err
 }
 
+const updateRepairBoundaryIfUnchangedSQL = `
+	UPDATE drives
+	SET ended_at = $3, duration_s = $4
+	WHERE id = $1
+	  AND ended_at IS NOT DISTINCT FROM $2`
+
+// UpdateRepairBoundaryIfUnchanged atomically applies a reviewed data-repair
+// boundary only when ended_at still matches the value observed during review.
+// IS NOT DISTINCT FROM gives NULL-safe compare-and-swap semantics.
+func (r *DriveRepo) UpdateRepairBoundaryIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedEndedAt *time.Time,
+	endedAt time.Time,
+	durationS int64,
+) (bool, error) {
+	return r.UpdateRepairBoundaryIfUnchangedWithTx(
+		ctx, r.db.Pool, id, expectedEndedAt, endedAt, durationS,
+	)
+}
+
+// UpdateRepairBoundaryIfUnchangedWithTx applies the boundary through the
+// supplied transaction so the repair and its audit row can commit atomically.
+func (r *DriveRepo) UpdateRepairBoundaryIfUnchangedWithTx(
+	ctx context.Context,
+	tx database.DBTX,
+	id int64,
+	expectedEndedAt *time.Time,
+	endedAt time.Time,
+	durationS int64,
+) (bool, error) {
+	tag, err := tx.Exec(ctx, updateRepairBoundaryIfUnchangedSQL,
+		id, expectedEndedAt, endedAt.UTC(), durationS)
+	if err != nil {
+		return false, fmt.Errorf("update drive %d repair boundary: %w", id, err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // Delete removes a drive by ID.
 func (r *DriveRepo) Delete(ctx context.Context, id int64) error {
-	_, err := r.db.Pool.Exec(ctx, "DELETE FROM drives WHERE id=$1", id)
+	_, err := r.DeleteWithTx(ctx, r.db.Pool, id)
 	return err
+}
+
+// DeleteWithTx deletes through the supplied transaction.
+func (r *DriveRepo) DeleteWithTx(ctx context.Context, tx database.DBTX, id int64) (bool, error) {
+	tag, err := tx.Exec(ctx, "DELETE FROM drives WHERE id=$1", id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // FilterExistingIDs returns the subset of `ids` that exist in the drives
@@ -339,24 +511,44 @@ func (r *DriveRepo) FilterExistingIDs(ctx context.Context, ids []int64) ([]int64
 }
 
 // BulkDelete removes drives whose IDs are in `ids`, all inside a single
-// transaction. Returns the actual rows-affected count. Callers should
-// pre-validate which ids exist via FilterExistingIDs to surface failed ids
-// to the client; this method itself is idempotent for missing ids.
+// transaction. Callers that need per-ID concurrent-delete diagnostics should
+// prefer BulkDeleteReturning.
 func (r *DriveRepo) BulkDelete(ctx context.Context, ids []int64) (int64, error) {
-	if len(ids) == 0 {
-		return 0, nil
+	deleted, err := r.BulkDeleteReturning(ctx, ids)
+	if err != nil {
+		return 0, err
 	}
-	var deleted int64
+	return int64(len(deleted)), nil
+}
+
+// BulkDeleteReturning removes drives in one transaction and returns the
+// actual IDs PostgreSQL deleted. The returned IDs let HTTP handlers distinguish
+// an absent request ID from a row that changed after their preflight read.
+func (r *DriveRepo) BulkDeleteReturning(ctx context.Context, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return []int64{}, nil
+	}
+	deleted := make([]int64, 0, len(ids))
 	err := r.db.WithTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM drives WHERE id = ANY($1)`, ids)
+		rows, err := tx.Query(ctx, `DELETE FROM drives WHERE id = ANY($1) RETURNING id`, ids)
 		if err != nil {
-			return err
+			return fmt.Errorf("delete drives: %w", err)
 		}
-		deleted = tag.RowsAffected()
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return fmt.Errorf("scan deleted drive: %w", err)
+			}
+			deleted = append(deleted, id)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate deleted drives: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("bulk delete drives: %w", err)
+		return nil, fmt.Errorf("bulk delete drives: %w", err)
 	}
 	return deleted, nil
 }
@@ -403,6 +595,59 @@ func (r *DriveRepo) FindMissingAddresses(ctx context.Context) ([]*drivemodel.Dri
 	return drives, rows.Err()
 }
 
+// PlaceLabelVersion is the current revision of the start_place / end_place
+// labelling logic (see geocoding.GeoResult.ShortName). Rows written by an
+// older revision carry a lower drives.place_label_version and are re-resolved
+// once by the startup repair. Bump this whenever a change to ShortName would
+// produce a materially better label for already-stored rows.
+//
+// Revision 3 additionally repairs the endpoint coordinates a label is derived
+// from: a drive whose stored end_lat/end_lng collapsed onto its start could
+// only ever geocode to the same label twice, however good the labelling logic.
+const PlaceLabelVersion = 3
+
+// FindStalePlaceLabels returns drives whose place names were produced by an
+// older labelling revision and that still have the coordinates needed to
+// re-resolve them, newest first. Bounded by limit so a single pass over a large
+// backlog stays predictable.
+func (r *DriveRepo) FindStalePlaceLabels(ctx context.Context, limit int) ([]*drivemodel.Drive, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	query := `SELECT ` + driveColumns + ` FROM drives
+		WHERE place_label_version < $1
+		  AND ((start_lat IS NOT NULL AND start_lng IS NOT NULL)
+		    OR (end_lat IS NOT NULL AND end_lng IS NOT NULL))
+		ORDER BY id DESC
+		LIMIT $2`
+	rows, err := r.db.Pool.Query(ctx, query, PlaceLabelVersion, limit)
+	if err != nil {
+		return nil, fmt.Errorf("drives find_stale_place_labels: %w", err)
+	}
+	defer rows.Close()
+
+	var drives []*drivemodel.Drive
+	for rows.Next() {
+		d, err := scanDrive(rows)
+		if err != nil {
+			return nil, fmt.Errorf("drives find_stale_place_labels scan: %w", err)
+		}
+		drives = append(drives, d)
+	}
+	return drives, rows.Err()
+}
+
+// MarkPlaceLabelVersion records that a drive's place names were produced by the
+// current labelling revision, removing it from the repair backlog.
+func (r *DriveRepo) MarkPlaceLabelVersion(ctx context.Context, id int64) error {
+	_, err := r.db.Pool.Exec(ctx,
+		`UPDATE drives SET place_label_version = $2 WHERE id = $1`, id, PlaceLabelVersion)
+	if err != nil {
+		return fmt.Errorf("drives mark_place_label_version: %w", err)
+	}
+	return nil
+}
+
 // PartialUpdateWithTx is like PartialUpdate but uses the provided transaction.
 // The fields map MUST be keyed by SI canonical column names.
 func (r *DriveRepo) PartialUpdateWithTx(ctx context.Context, tx database.DBTX, id int64, fields map[string]interface{}) error {
@@ -412,6 +657,25 @@ func (r *DriveRepo) PartialUpdateWithTx(ctx context.Context, tx database.DBTX, i
 	}
 	_, err := tx.Exec(ctx, query, args...)
 	return err
+}
+
+// PartialUpdateForRepairWithTx applies a reviewed non-boundary repair and
+// reports whether the target row still existed.
+func (r *DriveRepo) PartialUpdateForRepairWithTx(
+	ctx context.Context,
+	tx database.DBTX,
+	id int64,
+	fields map[string]interface{},
+) (bool, error) {
+	query, args := database.BuildPartialUpdate("drives", id, fields, DrivePartialAllowed)
+	if query == "" {
+		return false, nil
+	}
+	tag, err := tx.Exec(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // BackfillDriveTelemetryDriveIDInTx attaches the supplied driveID to every

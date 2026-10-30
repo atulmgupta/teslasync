@@ -22,6 +22,20 @@ export interface SignalCatalogEntry {
   last_seen_at: string;
 }
 
+export interface SignalCatalogRow {
+  field: string;
+  destination: string;
+  value_kind: string;
+  last_seen_at: string | null;
+  sample_count_total: number | null;
+  vehicle_count: number | null;
+}
+
+export interface SignalsCatalogResponse {
+  signals: SignalCatalogRow[];
+  generated_at: string;
+}
+
 // Discriminated children — exactly one value_* is populated
 export interface NumericSignalObservation extends SignalObservation {
   value_type: 'numeric';
@@ -44,7 +58,11 @@ export type TypedSignalObservation =
 /**
  * Narrows a raw SignalObservation against its catalog entry, surfacing the
  * single populated value via `.value` and `.value_type`. Returns null if the
- * row is malformed (e.g., value_type=numeric but value_numeric is null).
+ * row is malformed — either the discriminant column is empty (e.g.,
+ * value_type=numeric but value_numeric is null) or the catalog reports an
+ * unrecognized value_type. The catalog is sourced from an unvalidated API
+ * response, so the default branch keeps the declared `| null` return honest
+ * at runtime rather than leaking an `undefined` a caller would dereference.
  */
 export function narrowSignal(
   obs: SignalObservation,
@@ -63,5 +81,7 @@ export function narrowSignal(
       return obs.value_bool == null
         ? null
         : { ...obs, value_type: 'bool', value: obs.value_bool };
+    default:
+      return null;
   }
 }

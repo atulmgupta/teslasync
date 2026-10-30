@@ -20,7 +20,6 @@ package auth
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -28,6 +27,7 @@ import (
 	"github.com/google/uuid"
 
 	dbauth "github.com/ev-dev-labs/teslasync/internal/database/auth"
+	"github.com/ev-dev-labs/teslasync/internal/platform/httputil"
 )
 
 // SessionCookieName is the cookie name TeslaSync uses for its own
@@ -78,11 +78,8 @@ type SessionTrackerOptions struct {
 	// rare.
 	CookieName string
 
-	// CookieSecure forces the Secure flag on the issued cookie. When
-	// false the cookie is set Secure only when the inbound request was
-	// observed over TLS (X-Forwarded-Proto=https or r.TLS != nil).
-	// Production deployments behind a TLS-terminating reverse proxy
-	// should set this to true to be defensive against misconfiguration.
+	// CookieSecure is retained for source compatibility. Session cookies
+	// are always Secure; use HTTPS for authenticated development too.
 	CookieSecure bool
 
 	// CookieDomain pins the cookie to a specific domain. Empty means
@@ -131,6 +128,15 @@ func Middleware(headerName string, store SessionStore, opts SessionTrackerOption
 				// failed to inject identity. ForwardAuthMiddleware
 				// already 401s in this case, but our middleware may
 				// run on an unauthenticated path; pass through.
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if _, ok := AppTokenSubjectFromContext(r.Context()); ok {
+				// App-token request: the client authenticates every call
+				// with a Bearer token and holds no session cookie.
+				// Minting here would create one orphan session row per
+				// request, so skip tracking entirely.
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -197,7 +203,10 @@ func mintAndAttach(ctx context.Context, store SessionStore, subject string, r *h
 	if err != nil {
 		return uuid.Nil, false
 	}
-	id, err := store.Create(ctx, subject, hash, requestUserAgent(r), requestClientIP(r))
+	id, err := store.Create(ctx, subject, hash, requestUserAgent(r), httputil.ClientIP(r, httputil.ClientIPOptions{
+		TrustForwardedHeaders:  true,
+		SkipEmptyXForwardedFor: true,
+	}))
 	if err != nil {
 		return uuid.Nil, false
 	}
@@ -206,7 +215,7 @@ func mintAndAttach(ctx context.Context, store SessionStore, subject string, r *h
 		Value:    token,
 		Path:     "/",
 		Domain:   opts.CookieDomain,
-		Secure:   opts.CookieSecure || requestIsTLS(r),
+		Secure:   true,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(CookieMaxAge.Seconds()),
@@ -222,7 +231,7 @@ func clearCookie(w http.ResponseWriter, cookieName string, opts SessionTrackerOp
 		Value:    "",
 		Path:     "/",
 		Domain:   opts.CookieDomain,
-		Secure:   opts.CookieSecure || requestIsTLS(r),
+		Secure:   true,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
@@ -258,42 +267,4 @@ func WithSessionForTests(ctx context.Context, id uuid.UUID) context.Context {
 // requestUserAgent returns the trimmed User-Agent header.
 func requestUserAgent(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("User-Agent"))
-}
-
-// requestClientIP returns the best-effort client IP for r. Prefers
-// X-Forwarded-For (left-most) when present, falls back to RemoteAddr.
-// Mirrors the helper in internal/api/audit.go but lives here so the
-// auth package has no api-package dependency.
-func requestClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		// Left-most non-empty token.
-		for _, candidate := range strings.Split(xff, ",") {
-			c := strings.TrimSpace(candidate)
-			if c == "" {
-				continue
-			}
-			return c
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
-}
-
-// requestIsTLS reports whether the inbound request was observed over
-// TLS — directly via r.TLS or via the X-Forwarded-Proto header set by a
-// terminating reverse proxy.
-func requestIsTLS(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); proto == "https" {
-		return true
-	}
-	return false
 }

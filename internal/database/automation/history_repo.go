@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -11,6 +12,38 @@ import (
 
 	"github.com/jackc/pgx/v5"
 )
+
+// HistorySectionAvailability describes coverage without changing stored payloads.
+type HistorySectionAvailability struct {
+	Status    string `json:"status"`
+	Truncated bool   `json:"truncated"`
+	Complete  bool   `json:"complete"`
+	Total     int64  `json:"total"`
+}
+
+// ActionResultsAvailability distinguishes missing results from a recorded empty list.
+func ActionResultsAvailability(h *automationmodel.AutomationHistory) HistorySectionAvailability {
+	meta := HistorySectionAvailability{Status: "unavailable"}
+	if h == nil {
+		return meta
+	}
+	var actions []json.RawMessage
+	if len(h.ActionsExecuted) == 0 || string(h.ActionsExecuted) == "null" {
+		return meta
+	}
+	if err := json.Unmarshal(h.ActionsExecuted, &actions); err != nil {
+		meta.Status = "failed"
+		return meta
+	}
+	if actions == nil {
+		return meta
+	}
+	meta.Status = "available"
+	meta.Total = int64(len(actions))
+	meta.Truncated = len(actions) < h.ActionsSucceeded+h.ActionsFailed
+	meta.Complete = !meta.Truncated && h.Status != "running"
+	return meta
+}
 
 // AutomationHistoryRepo provides automation execution history data access.
 type AutomationHistoryRepo struct {
@@ -185,6 +218,8 @@ type HistoryFilter struct {
 	AutomationID int64     // 0 = all automations
 	Status       string    // empty = no status filter
 	Since        time.Time // zero = no lower bound
+	Before       time.Time // zero = no upper bound (exclusive)
+	Timezone     string    // daily trend buckets only; empty = UTC
 }
 
 // ListAll returns execution history matching the filter with pagination.
@@ -207,7 +242,7 @@ func (r *AutomationHistoryRepo) ListAll(ctx context.Context, f HistoryFilter, li
 	}
 
 	// Fetch
-	fetchQuery := fmt.Sprintf("SELECT %s FROM automation_history%s ORDER BY triggered_at DESC LIMIT $%d OFFSET $%d",
+	fetchQuery := fmt.Sprintf("SELECT %s FROM automation_history%s ORDER BY triggered_at DESC, id DESC LIMIT $%d OFFSET $%d",
 		automationHistoryColumns, where, len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
 
@@ -243,24 +278,77 @@ type HistoryStats struct {
 	Partial         int     `json:"partial"`
 	SuccessRate     float64 `json:"success_rate"` // percentage, excludes running/skipped/cancelled
 	AvgDurationMs   float64 `json:"avg_duration_ms"`
+	// Duration includes any status with a recorded duration, except test/undo.
+	// Its population is independent of the completed-run TotalExecutions.
+	AvgDurationPopulation string `json:"avg_duration_population"`
+	AvgDurationRuns       int    `json:"avg_duration_runs"`
 }
 
-// GetStats returns aggregate statistics for executions matching the filter.
-func (r *AutomationHistoryRepo) GetStats(ctx context.Context, f HistoryFilter) (*HistoryStats, error) {
-	where, args := buildHistoryWhere(f)
+// HistoryTrendPoint is a requested-zone day/status bucket across the entire filtered range.
+type HistoryTrendPoint struct {
+	Day    string `json:"day"`
+	Status string `json:"status"`
+	Count  int    `json:"count"`
+}
 
-	query := `SELECT
+func (r *AutomationHistoryRepo) GetTrend(ctx context.Context, f HistoryFilter) ([]HistoryTrendPoint, error) {
+	query, args := historyTrendQuery(f)
+	rows, err := r.db.Pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("get automation history trend: %w", err)
+	}
+	defer rows.Close()
+	points := make([]HistoryTrendPoint, 0)
+	for rows.Next() {
+		var point HistoryTrendPoint
+		if err := rows.Scan(&point.Day, &point.Status, &point.Count); err != nil {
+			return nil, fmt.Errorf("scan automation history trend: %w", err)
+		}
+		points = append(points, point)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate automation history trend: %w", err)
+	}
+	return points, nil
+}
+
+func historyTrendQuery(f HistoryFilter) (string, []any) {
+	where, args := buildHistoryWhere(f)
+	timezone := f.Timezone
+	if timezone == "" {
+		timezone = "UTC"
+	}
+	zoneParameter := fmt.Sprintf("$%d", len(args)+1)
+	query := `
+		SELECT to_char(triggered_at AT TIME ZONE ` + zoneParameter + `, 'YYYY-MM-DD') AS day, status, COUNT(*)::int
+		FROM automation_history` + where + `
+		GROUP BY day, status ORDER BY day, status`
+	return query, append(args, timezone)
+}
+
+const historyDurationFilter = `duration_ms IS NOT NULL AND status NOT IN ('test','undo')`
+
+const historyStatsQuery = `SELECT
 		COUNT(*) FILTER (WHERE status NOT IN ('running','skipped','cancelled','test','undo')),
 		COUNT(*) FILTER (WHERE status = 'success'),
 		COUNT(*) FILTER (WHERE status = 'failed'),
 		COUNT(*) FILTER (WHERE status = 'partial'),
-		COALESCE(AVG(duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND status NOT IN ('test','undo')), 0)
-	FROM automation_history` + where
+		COALESCE(AVG(duration_ms) FILTER (WHERE ` + historyDurationFilter + `), 0),
+		COUNT(*) FILTER (WHERE ` + historyDurationFilter + `)
+	FROM automation_history`
 
-	s := &HistoryStats{}
+// GetStats returns aggregate statistics for executions matching the filter,
+// including the recorded-duration population across the full filtered range.
+func (r *AutomationHistoryRepo) GetStats(ctx context.Context, f HistoryFilter) (*HistoryStats, error) {
+	where, args := buildHistoryWhere(f)
+	return scanHistoryStats(r.db.Pool.QueryRow(ctx, historyStatsQuery+where, args...))
+}
+
+func scanHistoryStats(row pgx.Row) (*HistoryStats, error) {
+	s := &HistoryStats{AvgDurationPopulation: "runs_with_recorded_duration_excluding_test_undo"}
 	var avgDur float64
-	if err := r.db.Pool.QueryRow(ctx, query, args...).Scan(
-		&s.TotalExecutions, &s.Succeeded, &s.Failed, &s.Partial, &avgDur,
+	if err := row.Scan(
+		&s.TotalExecutions, &s.Succeeded, &s.Failed, &s.Partial, &avgDur, &s.AvgDurationRuns,
 	); err != nil {
 		return nil, fmt.Errorf("get automation history stats: %w", err)
 	}
@@ -290,6 +378,11 @@ func buildHistoryWhere(f HistoryFilter) (string, []interface{}) {
 	if !f.Since.IsZero() {
 		clauses = append(clauses, fmt.Sprintf("triggered_at >= $%d", idx))
 		args = append(args, f.Since)
+		idx++
+	}
+	if !f.Before.IsZero() {
+		clauses = append(clauses, fmt.Sprintf("triggered_at < $%d", idx))
+		args = append(args, f.Before)
 	}
 
 	if len(clauses) == 0 {

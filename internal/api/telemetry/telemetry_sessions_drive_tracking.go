@@ -14,8 +14,10 @@ import (
 	dbadmin "github.com/ev-dev-labs/teslasync/internal/database/admin"
 	"github.com/ev-dev-labs/teslasync/internal/enums"
 	"github.com/ev-dev-labs/teslasync/internal/events"
+	"github.com/ev-dev-labs/teslasync/internal/fsm"
 	"github.com/ev-dev-labs/teslasync/internal/metrics"
 	"github.com/ev-dev-labs/teslasync/internal/signal"
+	signalcounter "github.com/ev-dev-labs/teslasync/internal/signal/counter"
 	"github.com/ev-dev-labs/teslasync/internal/units"
 )
 
@@ -73,8 +75,9 @@ type streamingDrive struct {
 	LastSpeed         float64
 	LastSeen          time.Time
 	LastSpeedZeroTime time.Time
-	GearBased         bool // true if drive was started by Gear signal (not speed)
-	Completing        bool // true while being completed — prevents double-completion
+	PendingParkSince  time.Time // Gear=P debounce; Tesla Neutral is not Park
+	GearBased         bool      // true if drive was started by Gear signal (not speed)
+	Completing        bool      // true while being completed — prevents double-completion
 
 	// Signal accumulator — merges signals across MQTT batches for rich telemetry writes.
 	// Fleet telemetry sends each field as a separate MQTT message, so individual batches
@@ -152,7 +155,7 @@ func (t *TelemetrySessionTracker) trackDriving(ctx context.Context, vehicleID in
 	// === GEAR-BASED PATH (primary) ===
 	if hasGear {
 		isDrivingGear := gear == enums.GearDrive || gear == enums.GearReverse
-		isParkGear := gear == enums.GearPark || gear == enums.GearNeutral
+		isParkGear := gear == enums.GearPark
 
 		if isDrivingGear && !hasDrive {
 			// Gear→D/R with no active drive → START DRIVE immediately
@@ -167,23 +170,58 @@ func (t *TelemetrySessionTracker) trackDriving(ctx context.Context, vehicleID in
 		}
 
 		if isDrivingGear && hasDrive {
-			// Gear still D/R — update active drive
+			// Gear still D/R — update active drive and cancel a spurious Park debounce
 			active.LastSeen = time.Now().UTC()
-			active.LastSpeedZeroTime = time.Time{} // reset any speed-zero timer
+			active.LastSpeedZeroTime = time.Time{}
+			active.PendingParkSince = time.Time{}
+			t.updateActiveDriveLocked(ctx, active, signals, speed, hasSpeed)
+			return
+		}
+
+		if gear == enums.GearNeutral && hasDrive {
+			// Neutral is in-gear rolling (car wash, tow, bump). It is not Park.
+			active.LastSeen = time.Now().UTC()
+			active.PendingParkSince = time.Time{}
 			t.updateActiveDriveLocked(ctx, active, signals, speed, hasSpeed)
 			return
 		}
 
 		if isParkGear && hasDrive {
-			// Gear→P with active drive → END DRIVE immediately
-			log.Info().Int64("vehicle_id", vehicleID).Int64("drive_id", active.DriveID).
-				Str("gear", gear).Msg("telemetry: gear→P, ending drive")
-			t.completeDriveLocked(ctx, vehicleID, active, signals, payloadTs, fieldTs)
+			now := parkEventTime(payloadTs, fieldTs)
+			if hasSpeed && speed > 1.0 {
+				active.PendingParkSince = time.Time{}
+				active.LastSeen = time.Now().UTC()
+				t.updateActiveDriveLocked(ctx, active, signals, speed, hasSpeed)
+				return
+			}
+			if active.PendingParkSince.IsZero() {
+				active.PendingParkSince = now
+			}
+			if now.Sub(active.PendingParkSince) >= fsm.StateConfirmDuration {
+				log.Info().Int64("vehicle_id", vehicleID).Int64("drive_id", active.DriveID).
+					Str("gear", gear).Msg("telemetry: gear→P confirmed, ending drive")
+				t.completeDriveLocked(ctx, vehicleID, active, signals, payloadTs, fieldTs)
+				return
+			}
+			active.LastSeen = time.Now().UTC()
+			t.updateActiveDriveLocked(ctx, active, signals, speed, hasSpeed)
 			return
 		}
 
 		// Gear=P/N with no active drive — nothing to do
 		if !hasDrive {
+			return
+		}
+	}
+
+	if hasDrive && !active.PendingParkSince.IsZero() {
+		now := eventTimeOrNow(payloadTs)
+		if hasSpeed && speed > 1.0 {
+			active.PendingParkSince = time.Time{}
+		} else if now.Sub(active.PendingParkSince) >= fsm.StateConfirmDuration {
+			log.Info().Int64("vehicle_id", vehicleID).Int64("drive_id", active.DriveID).
+				Msg("telemetry: gear→P debounce elapsed, ending drive")
+			t.completeDriveLocked(ctx, vehicleID, active, signals, payloadTs, fieldTs)
 			return
 		}
 	}
@@ -214,29 +252,37 @@ func (t *TelemetrySessionTracker) trackDriving(ctx context.Context, vehicleID in
 		// Speed > 0, active drive → UPDATE
 		active.LastSeen = time.Now().UTC()
 		active.LastSpeedZeroTime = time.Time{}
+		if speed > 1.0 {
+			active.PendingParkSince = time.Time{}
+		}
 		t.updateActiveDriveLocked(ctx, active, signals, speed, true)
 
 	} else if speed == 0 && hasDrive {
 		// Speed = 0, active drive → check for drive end (2-min timeout fallback)
 		active.LastSeen = time.Now().UTC()
 		active.LastSpeed = 0
+		speedEventTs := payloadTs
+		if ts, ok := fieldTs["VehicleSpeed"]; ok && !ts.IsZero() {
+			speedEventTs = ts
+		}
+		speedEventTs = eventTimeOrNow(speedEventTs)
 
 		if active.LastSpeedZeroTime.IsZero() {
-			active.LastSpeedZeroTime = time.Now().UTC()
+			active.LastSpeedZeroTime = speedEventTs
 		}
 
 		// Before ending: check SignalStore for last known Gear.
 		// If the car's gear is still D/R (traffic light, jam, long stop), do NOT end the drive.
 		// Gear signals only fire on CHANGE — a Gear=D from 2 hours ago is still valid
 		// as long as no Gear=P was received since.
-		if !active.LastSpeedZeroTime.IsZero() && time.Since(active.LastSpeedZeroTime) > 2*time.Minute {
+		if !active.LastSpeedZeroTime.IsZero() && speedEventTs.Sub(active.LastSpeedZeroTime) > 2*time.Minute {
 			if t.localSignals != nil {
 				if gv := t.localSignals.Get(vehicleID, "Gear"); gv != nil {
 					gearStr, _ := gv.Raw.(string)
 					if gearStr == enums.GearDrive || gearStr == enums.GearReverse {
 						// Last known Gear is D/R — car hasn't shifted to P.
 						// Keep the drive alive (traffic light, jam, accident, etc.)
-						active.LastSpeedZeroTime = time.Now().UTC()
+						active.LastSpeedZeroTime = speedEventTs
 						log.Debug().Int64("vehicle_id", vehicleID).Str("gear", gearStr).
 							Msg("telemetry: speed=0 >2min but last Gear=D/R — keeping drive alive")
 						return
@@ -398,7 +444,7 @@ func (t *TelemetrySessionTracker) startDriveLocked(ctx context.Context, vehicleI
 
 	// Reverse geocode start address (async to not block)
 	if hasLoc {
-		go t.resolveAndUpdateAddress(drive.ID, lat, lon, true)
+		go t.resolveAndUpdateAddress(drive.ID, lat, lon, true, resolveUseCache)
 	}
 
 	trigger := "speed"
@@ -456,7 +502,7 @@ func (t *TelemetrySessionTracker) updateActiveDriveLocked(ctx context.Context, a
 			active.StartLongitude = floatPtr(lo)
 			startBackfill["start_lat"] = la
 			startBackfill["start_lng"] = lo
-			go t.resolveAndUpdateAddress(active.DriveID, la, lo, true)
+			go t.resolveAndUpdateAddress(active.DriveID, la, lo, true, resolveUseCache)
 		}
 	}
 	if active.StartRatedRange == nil {
@@ -732,15 +778,15 @@ func (t *TelemetrySessionTracker) recordDriveTelemetry(ctx context.Context, driv
 	_ = reading
 }
 
-func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehicleID int64, active *streamingDrive, signals map[string]interface{}, payloadTs time.Time, fieldTs map[string]time.Time) {
+func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehicleID int64, active *streamingDrive, signals map[string]interface{}, payloadTs time.Time, fieldTs map[string]time.Time) bool {
 	// Guard: prevent double-completion race between cleanup and normal end
 	if active.Completing {
-		return
+		return false
 	}
 	active.Completing = true
 
-	// Resolve end timestamp from event-time first: prefer Gear=P /
-	// Gear=N's EmittedAt for gear-based ends, then
+	// Resolve end timestamp from event-time first: prefer Gear=P
+	// EmittedAt for gear-based ends, then
 	// VehicleSpeed for speed-fallback ends, then payloadTs (batch
 	// high-water), then wall-clock. Without this, replaying a 24-min
 	// historical batch produces an end timestamp at the replay clock
@@ -794,9 +840,9 @@ func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehic
 	// init point (line ~826) where it can be inserted into the map.
 	var distanceMeters float64
 	if active.StartOdometer != nil && active.LastOdometer != nil {
-		distanceMeters = *active.LastOdometer - *active.StartOdometer
-		if distanceMeters < 0 {
-			distanceMeters = 0
+		change := signalcounter.Compare(*active.StartOdometer, *active.LastOdometer)
+		if change.Kind == signalcounter.ChangeAdvanced {
+			distanceMeters = change.Delta
 		}
 	}
 
@@ -1040,9 +1086,9 @@ func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehic
 		// reported in kWh; convert to SI Wh for the energy_used_wh column.
 		if startEnergy, ok := snapFloat(startSnap, "LifetimeEnergyUsed"); ok {
 			if endEnergy, ok := snapFloat(endSnap, "LifetimeEnergyUsed"); ok {
-				energyUsedDisplay := endEnergy - startEnergy
-				if energyUsedDisplay > 0 {
-					enhancedFields["energy_used_wh"] = energyUsedDisplay * 1000.0
+				change := signalcounter.Compare(startEnergy, endEnergy)
+				if change.Kind == signalcounter.ChangeAdvanced {
+					enhancedFields["energy_used_wh"] = change.Delta * 1000.0
 				}
 			}
 		}
@@ -1185,7 +1231,7 @@ func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehic
 		powerMaxW = &w
 	}
 
-	if err := t.db.WithTx(ctx, func(tx pgx.Tx) error {
+	if err := t.withTransaction(ctx, func(tx pgx.Tx) error {
 		var endBatteryPct *int16
 		if endBattery := int16(endBattery); endBattery > 0 {
 			endBatteryPct = &endBattery
@@ -1225,19 +1271,24 @@ func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehic
 		}
 		return nil
 	}); err != nil {
+		active.Completing = false
 		log.Error().Err(err).Int64("drive_id", active.DriveID).Msg("telemetry: failed to complete drive")
+		return false
 	}
 
 	// --- Backfill missing start/end values from nearest position data ---
 	// Fleet Telemetry sends signals at different intervals (SOC every ~5 min,
 	// odometer sporadically). If the drive start/end moment didn't coincide
 	// with a reading, we find the closest position within ±10 minutes.
-	go t.backfillDriveValues(active, vehicleID)
-
-	// Reverse geocode end address (async)
-	if endLat != nil && endLon != nil {
-		go t.resolveAndUpdateAddress(active.DriveID, *endLat, *endLon, false)
-	}
+	// Endpoint finalization must observe the backfilled coordinates, so it is
+	// chained after the backfill instead of raced against it — both write
+	// end_lat/end_lng and the later writer would win. Finalization also owns
+	// the drive-completion geocode, because the end label has to be resolved
+	// from the endpoint that survives that correction.
+	go func() {
+		t.backfillDriveValues(active, vehicleID, endTs)
+		t.finalizeDriveEndpoints(active.DriveID)
+	}()
 
 	log.Info().Int64("vehicle_id", vehicleID).Int64("drive_id", active.DriveID).
 		Int64("duration_s", durationS).Float64("distance_m", distanceMeters).Msg("telemetry: drive ended")
@@ -1266,12 +1317,13 @@ func (t *TelemetrySessionTracker) completeDriveLocked(ctx context.Context, vehic
 		// metrics.TotalDistanceKm is reported in km; convert from SI meters.
 		metrics.TotalDistanceKm.Add(distanceMeters / 1000.0)
 	}
+	return true
 }
 
 // backfillDriveValues checks if a completed drive has missing start/end values
 // (SOC, odometer, range, elevation) and fills them from the nearest position data.
 // Runs async after drive completion — does not block the telemetry pipeline.
-func (t *TelemetrySessionTracker) backfillDriveValues(active *streamingDrive, vehicleID int64) {
+func (t *TelemetrySessionTracker) backfillDriveValues(active *streamingDrive, vehicleID int64, endTime time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1296,7 +1348,6 @@ func (t *TelemetrySessionTracker) backfillDriveValues(active *streamingDrive, ve
 	}
 
 	// --- Backfill end values ---
-	endTime := time.Now().UTC()
 	endPos, err := findNearestPositionFallback(ctx, t.posRepo, vehicleID, endTime, lookupWindow)
 	if err == nil && endPos != nil {
 		if endPos.BatteryLvl > 0 {
@@ -1333,7 +1384,24 @@ func (t *TelemetrySessionTracker) backfillDriveValues(active *streamingDrive, ve
 	}
 }
 
-func (t *TelemetrySessionTracker) resolveAndUpdateAddress(driveID int64, lat, lon float64, isStart bool) {
+// addressResolveMode selects whether a place lookup may be served from the
+// places cache. Repairs must bypass it: the cache stores the label produced by
+// the labelling revision in force when it was written, so a cached read would
+// hand the repair back the very string it is trying to replace.
+type addressResolveMode int
+
+const (
+	resolveUseCache addressResolveMode = iota
+	resolveBypassCache
+)
+
+// geocodeRateLimit paces provider calls during bulk backfill/repair passes.
+// Nominatim's usage policy caps callers at 1 request/second.
+const geocodeRateLimit = 1100 * time.Millisecond
+
+// resolveAndUpdateAddress resolves a place name for one drive endpoint and
+// writes it to start_place or end_place. It reports whether a name was stored.
+func (t *TelemetrySessionTracker) resolveAndUpdateAddress(driveID int64, lat, lon float64, isStart bool, mode addressResolveMode) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -1344,23 +1412,38 @@ func (t *TelemetrySessionTracker) resolveAndUpdateAddress(driveID int64, lat, lo
 	// skips fields not in the allowlist, leaving end_place permanently NULL
 	// and the Visited Locations page empty.
 	field := "end_place"
+	geofenceField := "end_geofence_id"
 	if isStart {
 		field = "start_place"
+		geofenceField = "start_geofence_id"
 	}
 
-	// 1. Check geofences first (user-defined names like "Home", "Office")
+	// 1. Check geofences first (user-defined names like "Home", "Office").
+	// Match-only — a drive endpoint NEVER auto-creates a geofence (that is
+	// exclusive to a confirmed charging session; see
+	// telemetry_sessions_charge_geofence_pricing.go). Attaching
+	// start_geofence_id/end_geofence_id lets a later place rename
+	// retroactively improve this drive's displayed name — see
+	// DriveRepo.resolveCurrentGeofenceNames and the StartGeofenceID doc on
+	// drivemodel.Drive — while start_place/end_place keep storing today's
+	// name as the permanent fallback.
 	if geofences, err := t.geofenceRepo.FindByCoordinates(ctx, lat, lon); err == nil && len(geofences) > 0 {
-		_ = t.driveRepo.PartialUpdate(ctx, driveID, map[string]interface{}{field: geofences[0].Name})
+		_ = t.driveRepo.PartialUpdate(ctx, driveID, map[string]interface{}{
+			field:         geofences[0].Name,
+			geofenceField: geofences[0].ID,
+		})
 		metrics.GeocodingTotal.WithLabelValues("geofence").Inc()
-		return
+		return true
 	}
 
 	// 2. Check places cache (previously resolved locations within 50m)
-	if cached, err := t.placesCache.FindNearby(ctx, lat, lon, 50); err == nil && cached != nil {
-		_ = t.placesCache.IncrementHitCount(ctx, cached.ID)
-		_ = t.driveRepo.PartialUpdate(ctx, driveID, map[string]interface{}{field: cached.DisplayName})
-		metrics.GeocodingTotal.WithLabelValues("cached").Inc()
-		return
+	if mode == resolveUseCache {
+		if cached, err := t.placesCache.FindNearby(ctx, lat, lon, 50); err == nil && cached != nil {
+			_ = t.placesCache.IncrementHitCount(ctx, cached.ID)
+			_ = t.driveRepo.PartialUpdate(ctx, driveID, map[string]interface{}{field: cached.DisplayName})
+			metrics.GeocodingTotal.WithLabelValues("cached").Inc()
+			return true
+		}
 	}
 
 	// 3. Reverse geocode via Nominatim (or Google when configured)
@@ -1370,32 +1453,53 @@ func (t *TelemetrySessionTracker) resolveAndUpdateAddress(driveID int64, lat, lo
 	if err != nil {
 		metrics.GeocodingTotal.WithLabelValues("failure").Inc()
 		log.Warn().Err(err).Float64("lat", lat).Float64("lon", lon).Msg("telemetry: reverse geocode failed")
-		return
+		return false
+	}
+	if result == nil {
+		metrics.GeocodingTotal.WithLabelValues("failure").Inc()
+		log.Warn().Float64("lat", lat).Float64("lon", lon).Msg("telemetry: reverse geocode returned no result")
+		return false
 	}
 	metrics.GeocodingTotal.WithLabelValues("success").Inc()
 
 	name := result.ShortName()
+	if name == "" {
+		log.Warn().Float64("lat", lat).Float64("lon", lon).Msg("telemetry: reverse geocode produced an empty place name")
+		return false
+	}
 
-	// Save to cache for future lookups
+	// Save to cache for future lookups. Upsert overwrites any entry within 50m,
+	// so a repair also refreshes the stale label other drives would have read.
 	_ = t.placesCache.Upsert(ctx, &dbadmin.PlaceCacheEntry{
-		Latitude:    lat,
-		Longitude:   lon,
-		DisplayName: name,
-		Source:      "geocoding",
-		City:        ptrStrOrNil(result.City),
-		State:       ptrStrOrNil(result.State),
-		Country:     ptrStrOrNil(result.Country),
-		Postcode:    ptrStrOrNil(result.PostCode),
+		Latitude:     lat,
+		Longitude:    lon,
+		DisplayName:  name,
+		Source:       "geocoding",
+		BusinessName: ptrStrOrNil(result.Name),
+		City:         ptrStrOrNil(result.City),
+		State:        ptrStrOrNil(result.State),
+		Country:      ptrStrOrNil(result.Country),
+		Postcode:     ptrStrOrNil(result.PostCode),
 	})
 
 	if err := t.driveRepo.PartialUpdate(ctx, driveID, map[string]interface{}{field: name}); err != nil {
 		log.Error().Err(err).Int64("drive_id", driveID).Str("field", field).Msg("telemetry: failed to update address")
+		return false
 	}
+	return true
 }
 
-// BackfillAddresses geocodes drives that have coordinates but no address names.
-// Runs as a background goroutine at startup to fill in missing addresses.
+// BackfillAddresses geocodes drives that have coordinates but no address names,
+// then repairs drives still carrying labels from an older labelling revision.
+// Runs as a background goroutine at startup.
 func (t *TelemetrySessionTracker) BackfillAddresses(ctx context.Context) {
+	t.backfillMissingAddresses(ctx)
+	t.RepairStalePlaceLabels(ctx)
+}
+
+// backfillMissingAddresses fills in place names for drives that have never been
+// geocoded at all.
+func (t *TelemetrySessionTracker) backfillMissingAddresses(ctx context.Context) {
 	drives, err := t.driveRepo.FindMissingAddresses(ctx)
 	if err != nil {
 		log.Error().Err(err).Msg("backfill: failed to query drives missing addresses")
@@ -1414,29 +1518,250 @@ func (t *TelemetrySessionTracker) BackfillAddresses(ctx context.Context) {
 			break
 		}
 
+		// A drive missing labels may also carry endpoints that were never
+		// recorded or that collapsed onto one fix. Correct them from the track
+		// before geocoding so the two ends resolve to different places.
+		t.repairDriveEndpointCoords(ctx, d)
+
 		needStart := (d.StartAddress == nil || *d.StartAddress == "") && d.StartLat != nil && d.StartLon != nil
 		needEnd := (d.EndAddress == nil || *d.EndAddress == "") && d.EndLat != nil && d.EndLon != nil
 
 		if needStart {
-			t.resolveAndUpdateAddress(d.ID, *d.StartLat, *d.StartLon, true)
+			t.resolveAndUpdateAddress(d.ID, *d.StartLat, *d.StartLon, true, resolveUseCache)
 			filled++
 			metrics.AddressBackfillCompleted.Inc()
 			metrics.AddressBackfillRemaining.Dec()
 			// Rate-limit to avoid hammering the geocoder (Nominatim 1 req/sec policy)
-			time.Sleep(1100 * time.Millisecond)
+			time.Sleep(geocodeRateLimit)
 		}
 		if needEnd {
 			if ctx.Err() != nil {
 				break
 			}
-			t.resolveAndUpdateAddress(d.ID, *d.EndLat, *d.EndLon, false)
+			t.resolveAndUpdateAddress(d.ID, *d.EndLat, *d.EndLon, false, resolveUseCache)
 			filled++
 			metrics.AddressBackfillCompleted.Inc()
 			metrics.AddressBackfillRemaining.Dec()
-			time.Sleep(1100 * time.Millisecond)
+			time.Sleep(geocodeRateLimit)
 		}
 	}
 	log.Info().Int("resolved", filled).Int("total_drives", len(drives)).Msg("backfill: address geocoding complete")
+}
+
+// endpointsDegenerate reports whether a drive's stored endpoint coordinates
+// cannot describe two distinct places: either end is missing, or both ends hold
+// the identical fix. Such a row geocodes to the same label twice.
+func endpointsDegenerate(d *drivemodel.Drive) bool {
+	if d.StartLat == nil || d.StartLon == nil || d.EndLat == nil || d.EndLon == nil {
+		return true
+	}
+	return *d.StartLat == *d.EndLat && *d.StartLon == *d.EndLon
+}
+
+// repairDriveEndpointCoords corrects a drive's stored endpoint coordinates from
+// its recorded GPS track and reports whether anything changed.
+//
+// Re-geocoding alone cannot fix a Journey Details panel that shows the same
+// Start and Destination, because the geocoder is handed drives.start_lat /
+// end_lat — so when those columns already hold one fix twice, a repair pass
+// faithfully rewrites the identical label into both fields. The true endpoints
+// survive in signal_log, which is the same track the route map draws, which is
+// why the map looks right while the panel does not.
+//
+// The drive struct is updated in place so the caller geocodes the corrected
+// coordinates in the same pass. Only endpoints that are actually wrong are
+// rewritten: a drive that genuinely starts and ends in one place (a round trip)
+// keeps its coordinates, because the track's first and last fix agree with what
+// is stored. It reports which endpoints moved so the caller can re-resolve the
+// labels that the correction invalidated.
+func (t *TelemetrySessionTracker) repairDriveEndpointCoords(ctx context.Context, d *drivemodel.Drive) (startRepaired, endRepaired bool) {
+	if t.signalLogReader == nil || d == nil || !endpointsDegenerate(d) {
+		return false, false
+	}
+
+	endTs := time.Now()
+	if d.EndTs != nil {
+		endTs = *d.EndTs
+	}
+	track, err := t.signalLogReader.DriveEndpointCoordinates(ctx, d.VehicleID, d.StartTs, endTs)
+	if err != nil {
+		log.Warn().Err(err).Int64("drive_id", d.ID).
+			Msg("endpoint repair: failed to read drive track")
+		return false, false
+	}
+	if track == nil || track.StartLat == nil || track.EndLat == nil {
+		return false, false
+	}
+
+	fields := map[string]interface{}{}
+	if d.StartLat == nil || d.StartLon == nil || *d.StartLat != *track.StartLat || *d.StartLon != *track.StartLon {
+		fields["start_lat"] = *track.StartLat
+		fields["start_lng"] = *track.StartLon
+	}
+	if d.EndLat == nil || d.EndLon == nil || *d.EndLat != *track.EndLat || *d.EndLon != *track.EndLon {
+		fields["end_lat"] = *track.EndLat
+		fields["end_lng"] = *track.EndLon
+	}
+	if len(fields) == 0 {
+		return false, false
+	}
+
+	if err := t.driveRepo.PartialUpdate(ctx, d.ID, fields); err != nil {
+		log.Error().Err(err).Int64("drive_id", d.ID).
+			Msg("endpoint repair: failed to persist corrected coordinates")
+		return false, false
+	}
+
+	if _, ok := fields["start_lat"]; ok {
+		d.StartLat, d.StartLon = track.StartLat, track.StartLon
+		startRepaired = true
+	}
+	if _, ok := fields["end_lat"]; ok {
+		d.EndLat, d.EndLon = track.EndLat, track.EndLon
+		endRepaired = true
+	}
+	log.Info().Int64("drive_id", d.ID).Int64("vehicle_id", d.VehicleID).
+		Bool("start_repaired", startRepaired).Bool("end_repaired", endRepaired).
+		Msg("endpoint repair: corrected drive endpoints from GPS track")
+	return startRepaired, endRepaired
+}
+
+// finalizeDriveEndpoints runs once a completed drive's deferred value backfill
+// has settled. It re-reads the persisted row so it observes the final stored
+// coordinates, corrects endpoints that collapsed onto a single fix, and then
+// resolves the place labels.
+//
+// The end label is always resolved here — this is the drive-completion geocode.
+// The start label is only re-resolved when the repair moved the start endpoint,
+// because the label written at drive start then describes the wrong place.
+func (t *TelemetrySessionTracker) finalizeDriveEndpoints(driveID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	d, err := t.driveRepo.GetByID(ctx, driveID)
+	if err != nil {
+		log.Warn().Err(err).Int64("drive_id", driveID).
+			Msg("telemetry: endpoint finalize could not read drive")
+		return
+	}
+	if d == nil {
+		return
+	}
+
+	startRepaired, _ := t.repairDriveEndpointCoords(ctx, d)
+
+	if d.StartLat != nil && d.StartLon != nil &&
+		(startRepaired || d.StartAddress == nil || *d.StartAddress == "") {
+		t.resolveAndUpdateAddress(d.ID, *d.StartLat, *d.StartLon, true, resolveUseCache)
+	}
+	if d.EndLat != nil && d.EndLon != nil {
+		t.resolveAndUpdateAddress(d.ID, *d.EndLat, *d.EndLon, false, resolveUseCache)
+	}
+}
+
+// placeLabelRepairBatch bounds one database round-trip of the repair backlog.
+// The pass loops until the backlog drains, so this only caps how many rows are
+// held in memory at once.
+const placeLabelRepairBatch = 100
+
+// RepairStalePlaceLabels re-resolves start_place / end_place for drives whose
+// labels were produced by an older labelling revision.
+//
+// Every provider adapter used to discard the house number and POI name, so a
+// drive with both ends on one road stored the same road-level string twice and
+// Journey Details showed an identical Start and Destination. Fixing the
+// labelling logic only helps drives geocoded afterwards; already-stored rows
+// stay wrong until they are resolved again, which is what this pass does.
+//
+// The places cache is deliberately bypassed — it holds labels written by the
+// old revision, so a cached read would return the exact string being replaced.
+// Each drive is marked with the current revision once at least one endpoint
+// resolves, making the pass idempotent: the backlog only ever shrinks, and a
+// drive whose provider lookup fails is retried on a later run instead of being
+// silently marked done.
+func (t *TelemetrySessionTracker) RepairStalePlaceLabels(ctx context.Context) {
+	if t.driveRepo == nil || t.geocoder == nil {
+		return
+	}
+
+	repaired, failed := 0, 0
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		drives, err := t.driveRepo.FindStalePlaceLabels(ctx, placeLabelRepairBatch)
+		if err != nil {
+			log.Error().Err(err).Msg("place-label repair: failed to query stale drives")
+			return
+		}
+		if len(drives) == 0 {
+			break
+		}
+		if repaired == 0 && failed == 0 {
+			log.Info().Msg("place-label repair: re-resolving drives labelled by an older revision")
+		}
+
+		batchRepaired := 0
+		batchFailed := 0
+		for _, d := range drives {
+			if ctx.Err() != nil {
+				break
+			}
+
+			resolved := false
+			// Correct the stored coordinates first. Geocoding reads
+			// d.StartLat / d.EndLat, so repairing labels before endpoints
+			// would just rewrite the same wrong label into both fields.
+			t.repairDriveEndpointCoords(ctx, d)
+
+			if d.StartLat != nil && d.StartLon != nil {
+				if t.resolveAndUpdateAddress(d.ID, *d.StartLat, *d.StartLon, true, resolveBypassCache) {
+					resolved = true
+				}
+				time.Sleep(geocodeRateLimit)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			if d.EndLat != nil && d.EndLon != nil {
+				if t.resolveAndUpdateAddress(d.ID, *d.EndLat, *d.EndLon, false, resolveBypassCache) {
+					resolved = true
+				}
+				time.Sleep(geocodeRateLimit)
+			}
+
+			// Leave the version untouched when nothing resolved so a provider
+			// outage cannot permanently strand a drive on the old label.
+			if !resolved {
+				batchFailed++
+				continue
+			}
+			if err := t.driveRepo.MarkPlaceLabelVersion(ctx, d.ID); err != nil {
+				log.Error().Err(err).Int64("drive_id", d.ID).Msg("place-label repair: failed to mark drive resolved")
+				batchFailed++
+				continue
+			}
+			batchRepaired++
+		}
+		repaired += batchRepaired
+		// Failures stay in the backlog and are re-selected by the next query,
+		// so only the latest batch's count describes what is still outstanding;
+		// accumulating would report the same row once per pass.
+		failed = batchFailed
+
+		// The backlog query is not cursor-paginated: rows that failed stay
+		// selected. A batch that marked nothing therefore returns the identical
+		// rows next time, so stop instead of spinning. The survivors are picked
+		// up by the next run.
+		if batchRepaired == 0 {
+			break
+		}
+	}
+
+	if repaired > 0 || failed > 0 {
+		log.Info().Int("repaired", repaired).Int("deferred", failed).
+			Msg("place-label repair: complete")
+	}
 }
 
 // driveMergeWindow is the maximum gap between an ended drive's ended_at and

@@ -1,5 +1,5 @@
-import { render } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { cleanup, render } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   DateTime,
   Distance,
@@ -16,7 +16,7 @@ import {
   Duration,
 } from '../';
 import { useSettings } from '@/hooks/useSettings';
-import { setGlobalPrecision, setGlobalLocale, fmtNumber } from '@/lib/numberFormat';
+import { setGlobalPrecision, setGlobalLocale, fmtNumber, getFormatterPreferences } from '@/lib/numberFormat';
 
 vi.mock('@/hooks/useSettings', () => ({
   useSettings: vi.fn(),
@@ -50,7 +50,10 @@ const mockSettings = (overrides: Partial<ReturnType<typeof useSettings>> & Recor
   vi.mocked(useSettings).mockReturnValue(base as never);
 };
 
+let previousPreferences: ReturnType<typeof getFormatterPreferences>;
+
 beforeEach(() => {
+  previousPreferences = getFormatterPreferences();
   vi.mocked(useSettings).mockReset();
   // Pin global precision so unit-aware tests are deterministic across files.
   setGlobalPrecision(1);
@@ -58,14 +61,22 @@ beforeEach(() => {
   setGlobalLocale('en-US');
 });
 
+afterEach(() => {
+  cleanup();
+  setGlobalPrecision(previousPreferences.precision);
+  setGlobalLocale(previousPreferences.locale);
+});
+
 describe('DateTime', () => {
   beforeEach(() => mockSettings());
 
-  it('renders title attribute with the canonical ISO value', () => {
+  it('renders no title attribute (single friendly display, no ISO duplicate)', () => {
     const iso = '2026-04-04T14:30:00Z';
     const { container } = render(<DateTime value={iso} />);
     const span = container.querySelector('span');
-    expect(span?.title).toBe(new Date(iso).toISOString());
+    expect(span?.hasAttribute('title')).toBe(false);
+    expect(span?.textContent).toContain('2026');
+    expect(span?.textContent).not.toContain('2026-04-04T14:30:00');
   });
 
   it('renders — for null value', () => {
@@ -89,11 +100,13 @@ describe('DateTime', () => {
     expect(container.textContent?.toLowerCase()).toContain('just now');
   });
 
-  it('accepts a Date instance', () => {
+  it('accepts a Date instance and renders no ISO title', () => {
     const d = new Date('2026-04-04T14:30:00Z');
     const { container } = render(<DateTime value={d} />);
     const span = container.querySelector('span');
-    expect(span?.title).toBe(d.toISOString());
+    expect(span?.hasAttribute('title')).toBe(false);
+    expect(span?.textContent).toContain('2026');
+    expect(span?.textContent).not.toContain('2026-04-04T14:30:00');
   });
 });
 
@@ -105,7 +118,7 @@ describe('Distance', () => {
     });
     const { container } = render(<Distance km={100} precision={1} />);
     expect(container.textContent).toContain('100.0 km');
-    expect(container.querySelector('span')?.title).toBe('100.00 km');
+    expect(container.querySelector('span')?.title).toBe('100.0 km');
   });
 
   it('renders imperial distance from miles input', () => {
@@ -115,7 +128,7 @@ describe('Distance', () => {
     });
     const { container } = render(<Distance miles={62.1371} precision={1} />);
     expect(container.textContent).toContain('62.1 mi');
-    expect(container.querySelector('span')?.title).toBe('62.14 mi');
+    expect(container.querySelector('span')?.title).toBe('62.1 mi');
   });
 
   it('converts km input to miles when user prefers imperial', () => {
@@ -366,7 +379,7 @@ describe('FormattedNumber', () => {
 describe('Duration', () => {
   it('formats short milliseconds', () => {
     const { container } = render(<Duration ms={250} />);
-    expect(container.textContent).toBe('250ms');
+    expect(container.textContent).toBe('250.0ms');
   });
 
   it('formats long durations', () => {
@@ -391,7 +404,8 @@ describe('Duration', () => {
 
   it('exposes raw ms via title', () => {
     const { container } = render(<Duration ms={1500} />);
-    expect(container.querySelector('span')?.title).toBe('1500 ms');
+    // Integer ms per open req 5b (1,250.00 ms was the bug, not the contract).
+    expect(container.querySelector('span')?.title).toBe('1,500 ms');
   });
 });
 
@@ -399,13 +413,13 @@ describe('Currency', () => {
   it('renders the user currency symbol with the value', () => {
     mockSettings({ currencySymbol: '$' });
     const { container } = render(<Currency value={12.34} />);
-    expect(container.textContent).toBe('$12.34');
+    expect(container.textContent).toBe('$12.3');
   });
 
   it('honors a custom symbol override', () => {
     mockSettings({ currencySymbol: '$' });
     const { container } = render(<Currency value={42} symbolOverride="€" />);
-    expect(container.textContent).toBe('€42.00');
+    expect(container.textContent).toBe('€42.0');
   });
 
   it('respects the precision prop', () => {

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/cn';
-import { Modal, Input, Button } from '@/components/ui';
+import { Modal, Input, Button, Heading, Text } from '@/components/ui';
 import { AlertTriangle } from 'lucide-react';
 import type { CommandDef } from '../commands';
 
@@ -50,13 +50,21 @@ export function CommandConfirmDialog({
 
   useEffect(() => {
     if (open && confirmInput) {
-      setTimeout(() => inputRef.current?.focus(), 50);
+      const id = setTimeout(() => inputRef.current?.focus(), 50);
+      return () => clearTimeout(id);
     }
+    return undefined;
   }, [open, confirmInput]);
 
   const canConfirm =
     remaining === 0 &&
     (!confirmInput || inputValue.trim().toUpperCase() === confirmInput.toUpperCase());
+
+  // Only translate a real key. Calling `t('')` (empty key) is an i18next
+  // anti-pattern that can swallow the fallback, so branch on `confirmKey`.
+  const confirmMessage = def.confirmKey
+    ? t(def.confirmKey, def.confirmFallback ?? 'Are you sure?')
+    : def.confirmFallback ?? t('commands.confirm.default', 'Are you sure?');
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
@@ -74,45 +82,45 @@ export function CommandConfirmDialog({
       open={open}
       onClose={onClose}
       size="sm"
-      className="bg-gray-900/95 dark:bg-gray-900/95 backdrop-blur-xl border border-red-500/20"
+      ariaLabel={t(def.labelKey, def.labelFallback)}
+      className="bg-[var(--surface-1)] backdrop-blur-xl border border-red-500/20"
     >
       <div onKeyDown={handleKeyDown}>
         <div className="flex items-center gap-3 mb-4">
           <div className="rounded-xl p-2.5 bg-red-500/10 text-red-400">
             <AlertTriangle className="h-5 w-5" />
           </div>
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">
+          <Heading level="panel" as="h2">
             {t(def.labelKey, def.labelFallback)}
-          </h2>
+          </Heading>
         </div>
 
-        <p className="text-sm text-[var(--text-secondary)] mb-4">
-          {t(def.confirmKey ?? '', def.confirmFallback ?? 'Are you sure?')}
-        </p>
+        <Text as="p" size="sm" color="secondary" className="mb-4">
+          {confirmMessage}
+        </Text>
 
         {confirmInput && (
           <div className="mb-4">
-            <p className="text-xs text-[var(--text-muted)] mb-2">
-              {t('commands.confirm.typeToConfirm', { word: confirmInput, defaultValue: 'Type "{{word}}" to confirm:' })}
-            </p>
             <Input
               ref={inputRef}
+              label={t('commands.confirm.typeToConfirm', { word: confirmInput, defaultValue: 'Type "{{word}}" to confirm:' })}
               value={inputValue}
               onChange={e => setInputValue(e.target.value)}
               placeholder={confirmInput}
               autoComplete="off"
-              className="bg-[var(--surface-2)] border-[var(--border-subtle)] text-white placeholder:text-[var(--text-muted)]"
+              className="bg-[var(--surface-2)] border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
           </div>
         )}
 
-        <div className="flex items-center justify-end gap-2 pt-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
           <Button
             type="button"
             variant="ghost"
             size="sm"
+            wrapLabel
             onClick={onClose}
-            className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            className="min-h-11 min-w-11 md:min-h-9 md:min-w-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
           >
             {t('common.cancel', 'Cancel')}
           </Button>
@@ -120,13 +128,17 @@ export function CommandConfirmDialog({
             type="button"
             variant="danger"
             size="sm"
+            wrapLabel
             loading={loading}
             disabled={!canConfirm}
             onClick={onConfirm}
-            className={cn(remaining > 0 && 'opacity-50')}
+            className={cn('min-h-11 min-w-11 md:min-h-9 md:min-w-0', remaining > 0 && 'opacity-50')}
           >
             {remaining > 0
-              ? `${t('common.confirm', 'Confirm')} (${remaining}s)`
+              ? t('commands.confirm.countdown', {
+                  seconds: remaining,
+                  defaultValue: 'Confirm ({{seconds}}s)',
+                })
               : t('common.confirm', 'Confirm')}
           </Button>
         </div>

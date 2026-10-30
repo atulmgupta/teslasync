@@ -27,12 +27,20 @@ export interface FeedbackListParams {
   offset?: number
 }
 
+export interface BulkFeedbackUpdateInput {
+  ids: number[]
+  update: FeedbackUpdateInput
+}
+
 function buildQuery(params: FeedbackListParams): string {
   const sp = new URLSearchParams()
   if (params.status) sp.set('status', params.status)
   if (params.category) sp.set('category', params.category)
-  if (typeof params.limit === 'number') sp.set('limit', String(params.limit))
-  if (typeof params.offset === 'number') sp.set('offset', String(params.offset))
+  // Guard with Number.isFinite (not `typeof === 'number'`) so a NaN/Infinity
+  // leaking in from arithmetic (e.g. page * PAGE_SIZE when page is NaN) never
+  // serialises `limit=NaN`, which the backend rejects as a 400.
+  if (Number.isFinite(params.limit)) sp.set('limit', String(params.limit))
+  if (Number.isFinite(params.offset)) sp.set('offset', String(params.offset))
   const qs = sp.toString()
   return qs ? `?${qs}` : ''
 }
@@ -67,15 +75,70 @@ export function useUpdateFeedback() {
   const { success, error } = useMutationToast()
   return useMutation({
     mutationFn: ({ id, update }: { id: number; update: FeedbackUpdateInput }) =>
-      request<FeedbackEntry>(`/admin/feedback/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(update),
-      }),
+      updateFeedback(id, update),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: feedbackKeys.all })
       success('toast.feedback.update.success', 'Feedback updated')
     },
     onError: (e) => error(e, 'toast.feedback.update.error', 'Failed to update feedback'),
+  })
+}
+
+export function useBulkUpdateFeedback() {
+  const qc = useQueryClient()
+  const { success, error } = useMutationToast()
+
+  return useMutation({
+    mutationFn: async ({ ids, update }: BulkFeedbackUpdateInput) => {
+      if (
+        ids.length === 0 ||
+        ids.some((id) => !Number.isInteger(id) || id <= 0)
+      ) {
+        throw new Error('Bulk feedback updates require one or more valid feedback IDs')
+      }
+
+      const uniqueIds = Array.from(new Set(ids))
+      const settled = await Promise.allSettled(
+        uniqueIds.map((id) => updateFeedback(id, update)),
+      )
+      const updated: FeedbackEntry[] = []
+      let failed = 0
+      for (const result of settled) {
+        if (result.status === 'fulfilled') updated.push(result.value)
+        else failed += 1
+      }
+
+      if (failed > 0) {
+        throw new Error(
+          `${failed} of ${uniqueIds.length} feedback items could not be updated`,
+        )
+      }
+      return updated
+    },
+    onSuccess: (rows) => {
+      success(
+        'toast.feedback.bulkUpdate.success',
+        'Updated {{count}} feedback items',
+        { count: rows.length },
+      )
+    },
+    onError: (e) =>
+      error(
+        e,
+        'toast.feedback.bulkUpdate.error',
+        'Some feedback items could not be updated',
+      ),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: feedbackKeys.all })
+    },
+  })
+}
+
+function updateFeedback(id: number, update: FeedbackUpdateInput) {
+  return request<FeedbackEntry>(`/admin/feedback/${id}`, {
+    method: 'PATCH',
+    requiresLiveMode: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(update),
   })
 }

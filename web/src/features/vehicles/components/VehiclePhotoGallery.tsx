@@ -1,18 +1,24 @@
 /**
- * Thin wrapper around the shared Lightbox component while upload support is
- * pending. Fleet image records (`image_url`, `angle`) are normalized here for
- * the shared lightbox.
+ * Display-only vehicle photo grid backed by the shared {@link Lightbox}.
+ *
+ * Renders a responsive grid of focusable thumbnails; activating one opens the
+ * lightbox at that image's index. Callers pass already-normalized
+ * `LightboxImage` records (`src` + `alt`) — upload and normalization concerns
+ * stay out of this component.
  *
  * Contract:
- *   - Empty photos render a placeholder card, not a blank box.
- *   - Existing photos render a hero image, angle labels, and open the lightbox.
- *   - Upload mutations stay out of this display-only component.
+ *   - No photos → an accessible placeholder card, never a blank box.
+ *   - Photos present → a labelled grid of thumbnails that open the lightbox at
+ *     the clicked index.
+ *   - `vehicleName`, when provided, is woven into the grid label and every
+ *     per-thumbnail label (e.g. "Open photo 3 of 7 — Model 3 Performance") so
+ *     screen-reader users can tell one vehicle's gallery from another.
  */
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Image as ImageIcon } from 'lucide-react';
 
-import { Lightbox, type LightboxImage } from '@/components/ui/Lightbox';
+import { Button, Lightbox, type LightboxImage } from '@/components/ui';
 import { cn } from '@/lib/cn';
 
 export interface VehiclePhotoGalleryProps {
@@ -82,17 +88,27 @@ export function VehiclePhotoGallery({
       >
         {photos.map((photo, i) => (
           <li key={`${photo.src}-${i}`} className="aspect-square">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               data-testid={`vehicle-photo-thumb-${i}`}
               onClick={() => handleOpen(i)}
-              aria-label={t(
-                'vehicles.photos.openAt',
-                'Open photo {{index}} of {{total}}',
-                { index: i + 1, total: photos.length },
-              )}
+              aria-label={
+                vehicleName
+                  ? t(
+                      'vehicles.photos.openAtNamed',
+                      'Open photo {{index}} of {{total}} — {{name}}',
+                      { index: i + 1, total: photos.length, name: vehicleName },
+                    )
+                  : t(
+                      'vehicles.photos.openAt',
+                      'Open photo {{index}} of {{total}}',
+                      { index: i + 1, total: photos.length },
+                    )
+              }
               className={cn(
-                'group relative block h-full w-full overflow-hidden rounded-lg',
+                'group relative h-full w-full overflow-hidden rounded-lg p-0',
                 'border border-[var(--glass-border)] bg-[var(--surface-1)]',
                 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500',
                 'forced-colors:border-[CanvasText]',
@@ -102,9 +118,9 @@ export function VehiclePhotoGallery({
                 src={photo.src}
                 alt={photo.alt}
                 loading="lazy"
-                className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                className="h-full w-full object-cover transition-transform duration-normal group-hover:scale-[1.03]"
               />
-            </button>
+            </Button>
           </li>
         ))}
       </ul>

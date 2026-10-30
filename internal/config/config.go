@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -9,14 +10,30 @@ import (
 
 // Config holds all application configuration.
 type Config struct {
-	Port                 int
-	LogLevel             string
-	CORSOrigins          string
-	VehiclePhotoDir      string
-	Environment          string
-	ServiceVersion       string
-	OTLPEndpoint         string
-	OTELTracesSamplerArg string
+	Port int
+	// DrainPort is the port of the ISOLATED internal drain listener that
+	// serves the Kubernetes preStop hook (POST/GET /internal/flush).
+	//
+	// It is deliberately separate from Port: the drain endpoint is
+	// one-way and pod-fatal (permanent readiness 503, every SSE stream
+	// released), so it must never be reachable through the Service or
+	// the Ingress. Kubelet reaches it by dialling the pod IP directly,
+	// which needs no Service at all.
+	//
+	// See internal/app/drain.go and the exposure assertions in
+	// .github/workflows/ops-gate.yml.
+	DrainPort   int
+	LogLevel    string
+	CORSOrigins string
+	// AndroidAssetLinksJSON is the raw Digital Asset Links statement list
+	// served at /.well-known/assetlinks.json so a Trusted Web Activity build
+	// (see apps/twa) verifies against this domain. Empty disables the endpoint.
+	AndroidAssetLinksJSON string
+	VehiclePhotoDir       string
+	Environment           string
+	ServiceVersion        string
+	OTLPEndpoint          string
+	OTELTracesSamplerArg  string
 	// RequireCookieConsent opts the deployment into the GDPR / ePrivacy
 	// cookie-consent banner. Default false so
 	// the typical self-hosted single-user instance is unaffected — only
@@ -51,6 +68,7 @@ type Config struct {
 	WebPush              WebPushConfig
 	System               SystemConfig
 	GitHub               GitHubConfig
+	Physics              PhysicsConfig
 
 	// Operator-toggled behaviors that should not require a code change.
 	Features FeaturesConfig
@@ -239,6 +257,12 @@ type SyntheticConfig struct {
 	// probes so /admin/observability/synthetic returns an empty
 	// snapshot.
 	ProbeURLs string
+	// JourneyBaseURL, when set, registers the canonical critical-operator
+	// journey probe (dashboard/fleet state -> vehicle inspect -> battery
+	// health -> charging history — see
+	// internal/synthetic.OperatorChainJourneySteps) against this base URL
+	// (e.g. "http://localhost:8080"). Default empty — disabled.
+	JourneyBaseURL string
 }
 
 // HomeAssistantConfig controls the MQTT discovery publisher that emits a
@@ -273,17 +297,21 @@ type MongoDBConfig struct {
 }
 
 type FleetTelemetryConfig struct {
-	Enabled               bool
-	Host                  string
-	Port                  int
-	TopicBase             string        // MQTT topic base for fleet-telemetry (e.g., "telemetry")
-	BatchMs               int           // Signal batching window in milliseconds
-	StaleTimeout          time.Duration // How long without signals before a vehicle is considered stale (fallback to API polling)
-	FallbackPollInterval  time.Duration // How often to poll non-streaming vehicles when telemetry is enabled
-	SnapshotWriteInterval time.Duration // How often to flush accumulated signals to DB per vehicle (default 10s)
-	CleanupInterval       time.Duration // How often to run stale-session cleanup (default 2m)
-	StaleSessionTimeout   time.Duration // Close drive/charge sessions idle longer than this (default 5m)
-	LiveSignalStoreMode   string        // hybrid uses Redis-backed live reads; local keeps L1-only rollback mode
+	Enabled                  bool
+	Host                     string
+	Port                     int
+	TopicBase                string        // MQTT topic base for fleet-telemetry (e.g., "telemetry")
+	BatchMs                  int           // Signal batching window in milliseconds
+	BatchMaxMessages         int           // Maximum MQTT messages coalesced into one persistence batch
+	PersistenceConcurrency   int           // Maximum concurrent telemetry persistence workers
+	PersistenceQueueCapacity int           // In-process admission queue capacity across persistence workers
+	PersistenceTimeout       time.Duration // End-to-end timeout for one coalesced persistence batch
+	StaleTimeout             time.Duration // How long without signals before a vehicle is considered stale (fallback to API polling)
+	FallbackPollInterval     time.Duration // How often to poll non-streaming vehicles when telemetry is enabled
+	SnapshotWriteInterval    time.Duration // How often to flush accumulated signals to DB per vehicle (default 10s)
+	CleanupInterval          time.Duration // How often to run stale-session cleanup (default 2m)
+	StaleSessionTimeout      time.Duration // Close drive/charge sessions idle longer than this (default 5m)
+	LiveSignalStoreMode      string        // hybrid uses Redis-backed live reads; local keeps L1-only rollback mode
 }
 
 type DatabaseConfig struct {
@@ -322,14 +350,40 @@ func (d DatabaseConfig) MigrationDSN() string {
 	)
 }
 
+// PhysicsConfig holds the VIN's physical constants for the energy/force
+// solver (internal/physics). All fields are optional: nil means unknown
+// and the solver leaves mass-dependent terms unknown rather than assuming
+// kilograms. CdA/Crr fall back to labelled defaults inside the solver.
+type PhysicsConfig struct {
+	// MassKg is curb + typical occupants in kilograms.
+	MassKg *float64
+	// CdAM2 is drag area in square meters.
+	CdAM2 *float64
+	// Crr is the rolling-resistance coefficient (dimensionless).
+	Crr *float64
+	// TireRecommendedKpa is the door-placard cold pressure. Nil means
+	// unknown and the science lab leaves underinflation uncomputed.
+	TireRecommendedKpa *float64
+	// WeatherEnabled permits sending drive-start coordinates to Open-Meteo.
+	WeatherEnabled bool
+}
+
 type TeslaConfig struct {
-	ClientID        string
-	ClientSecret    string
-	BaseURL         string
-	AuthURL         string
-	RedirectURI     string
-	CommandProxyURL string // Vehicle Command Proxy URL for signed commands
-	Timeout         time.Duration
+	ClientID                  string
+	ClientSecret              string
+	BaseURL                   string
+	AuthURL                   string
+	RedirectURI               string
+	CommandProxyURL           string // Vehicle Command Proxy URL for signed commands
+	CommandProxyCAFile        string // PEM trust anchor for a private command proxy
+	CommandProxyTLSServerName string // Certificate DNS name when the proxy is reached by an internal service name
+	Timeout                   time.Duration
+	// DailyBudgetUSD is a conservative UTC-daily estimated Fleet API spend
+	// ceiling shared across API and worker processes. Zero disables the guard.
+	DailyBudgetUSD float64
+	// CommandReserveUSD protects part of the daily ceiling from background
+	// reads so user and automation commands retain capacity late in the day.
+	CommandReserveUSD float64
 }
 
 type MQTTConfig struct {
@@ -381,6 +435,9 @@ type RetentionConfig struct {
 	DataRetentionDays          int
 	PositionRetentionDays      int
 	SignalHistoryRetentionDays int
+	// SignalHistoryRetentionAcknowledged must be enabled explicitly after
+	// verifying a recoverable backup; this keeps upgrades non-destructive.
+	SignalHistoryRetentionAcknowledged bool
 	// AuditRetentionDays is the maximum age (in days) of rows kept in
 	// audit_logs. Default 365. Set to 0 to disable automatic cleanup.
 	AuditRetentionDays int
@@ -399,14 +456,16 @@ type RetentionConfig struct {
 // these fields first or log only non-sensitive values.
 func Load() (*Config, error) {
 	cfg := &Config{
-		Port:                 envInt("TESLASYNC_PORT", 4000),
-		LogLevel:             envStr("TESLASYNC_LOG_LEVEL", "info"),
-		CORSOrigins:          envStr("CORS_ORIGINS", ""),
-		VehiclePhotoDir:      envStr("TESLASYNC_VEHICLE_PHOTO_DIR", "/var/lib/teslasync/photos"),
-		Environment:          envStr("TESLASYNC_ENVIRONMENT", envStr("ENVIRONMENT", "development")),
-		ServiceVersion:       envStr("TESLASYNC_SERVICE_VERSION", envStr("VERSION", "dev")),
-		OTLPEndpoint:         envStr("OTEL_EXPORTER_OTLP_ENDPOINT", envStr("OTEL_ENDPOINT", "http://otel-collector:4317")),
-		OTELTracesSamplerArg: envStr("OTEL_TRACES_SAMPLER_ARG", "1.0"),
+		Port:                  envInt("TESLASYNC_PORT", 4000),
+		DrainPort:             envInt("TESLASYNC_DRAIN_PORT", 8090),
+		LogLevel:              envStr("TESLASYNC_LOG_LEVEL", "info"),
+		CORSOrigins:           envStr("CORS_ORIGINS", ""),
+		AndroidAssetLinksJSON: envStr("ANDROID_ASSETLINKS_JSON", ""),
+		VehiclePhotoDir:       envStr("TESLASYNC_VEHICLE_PHOTO_DIR", "/var/lib/teslasync/photos"),
+		Environment:           envStr("TESLASYNC_ENVIRONMENT", envStr("ENVIRONMENT", "development")),
+		ServiceVersion:        envStr("TESLASYNC_SERVICE_VERSION", envStr("VERSION", "dev")),
+		OTLPEndpoint:          envStr("OTEL_EXPORTER_OTLP_ENDPOINT", envStr("OTEL_ENDPOINT", "http://otel-collector:4317")),
+		OTELTracesSamplerArg:  envStr("OTEL_TRACES_SAMPLER_ARG", "1.0"),
 		// Default off so self-hosted installs keep working without a banner.
 		// Set TESLASYNC_REQUIRE_COOKIE_CONSENT=true
 		// only on multi-user / public-facing deployments where GDPR /
@@ -420,24 +479,28 @@ func Load() (*Config, error) {
 			Password:          envStr("DATABASE_PASS", "teslasync"),
 			Name:              envStr("DATABASE_NAME", "teslasync"),
 			SSLMode:           envStr("DATABASE_SSLMODE", "disable"),
-			MaxConns:          envInt("DATABASE_MAX_CONNS", 25),
-			MinConns:          envInt("DATABASE_MIN_CONNS", 5),
+			MaxConns:          envInt("DATABASE_MAX_CONNS", 12),
+			MinConns:          envInt("DATABASE_MIN_CONNS", 2),
 			ConnMaxLifetime:   envDuration("DATABASE_CONN_MAX_LIFETIME", 5*time.Minute),
 			ConnMaxIdleTime:   envDuration("DATABASE_CONN_MAX_IDLE_TIME", 1*time.Minute),
 			MigrationsPath:    envStr("DATABASE_MIGRATIONS", "file:///migrations"),
 			ConnectTimeout:    envInt("DATABASE_CONNECT_TIMEOUT", 5),
 			StatementTimeout:  envInt("DATABASE_STATEMENT_TIMEOUT", 30000),
-			HealthCheckPeriod: envDuration("DATABASE_HEALTH_CHECK_PERIOD", 5*time.Second),
+			HealthCheckPeriod: envDuration("DATABASE_HEALTH_CHECK_PERIOD", 30*time.Second),
 		},
 
 		Tesla: TeslaConfig{
-			ClientID:        envStr("TESLA_CLIENT_ID", ""),
-			ClientSecret:    envStr("TESLA_CLIENT_SECRET", ""),
-			BaseURL:         envStr("TESLA_API_BASE_URL", "https://fleet-api.prd.na.vn.cloud.tesla.com"),
-			AuthURL:         envStr("TESLA_AUTH_URL", "https://auth.tesla.com"),
-			RedirectURI:     envStr("TESLA_REDIRECT_URI", "http://localhost:4000/api/v1/auth/callback"),
-			CommandProxyURL: envStr("TESLA_COMMAND_PROXY_URL", ""),
-			Timeout:         envDuration("TESLA_TIMEOUT", 30*time.Second),
+			ClientID:                  envStr("TESLA_CLIENT_ID", ""),
+			ClientSecret:              envStr("TESLA_CLIENT_SECRET", ""),
+			BaseURL:                   envStr("TESLA_API_BASE_URL", "https://fleet-api.prd.na.vn.cloud.tesla.com"),
+			AuthURL:                   envStr("TESLA_AUTH_URL", "https://auth.tesla.com"),
+			RedirectURI:               envStr("TESLA_REDIRECT_URI", "http://localhost:4000/api/v1/auth/callback"),
+			CommandProxyURL:           envStr("TESLA_COMMAND_PROXY_URL", ""),
+			CommandProxyCAFile:        envStr("TESLA_COMMAND_PROXY_CA_FILE", ""),
+			CommandProxyTLSServerName: envStr("TESLA_COMMAND_PROXY_TLS_SERVER_NAME", ""),
+			Timeout:                   envDuration("TESLA_TIMEOUT", 30*time.Second),
+			DailyBudgetUSD:            envFloat64("TESLA_API_DAILY_BUDGET_USD", 0.30),
+			CommandReserveUSD:         envFloat64("TESLA_API_COMMAND_RESERVE_USD", 0.05),
 		},
 
 		MQTT: MQTTConfig{
@@ -472,25 +535,30 @@ func Load() (*Config, error) {
 		},
 
 		Retention: RetentionConfig{
-			DataRetentionDays:          envInt("DATA_RETENTION_DAYS", 0),
-			PositionRetentionDays:      envInt("POSITION_RETENTION_DAYS", 0),
-			SignalHistoryRetentionDays: envInt("SIGNAL_HISTORY_RETENTION_DAYS", 0),
-			AuditRetentionDays:         envInt("AUDIT_RETENTION_DAYS", 365),
-			AuditIPRetentionDays:       envInt("AUDIT_IP_RETENTION_DAYS", 30),
+			DataRetentionDays:                  envInt("DATA_RETENTION_DAYS", 0),
+			PositionRetentionDays:              envInt("POSITION_RETENTION_DAYS", 0),
+			SignalHistoryRetentionDays:         envInt("SIGNAL_HISTORY_RETENTION_DAYS", 365),
+			SignalHistoryRetentionAcknowledged: envBool("SIGNAL_HISTORY_RETENTION_ACKNOWLEDGED", false),
+			AuditRetentionDays:                 envInt("AUDIT_RETENTION_DAYS", 365),
+			AuditIPRetentionDays:               envInt("AUDIT_IP_RETENTION_DAYS", 30),
 		},
 
 		FleetTelemetry: FleetTelemetryConfig{
-			Enabled:               envBool("FLEET_TELEMETRY_ENABLED", false),
-			Host:                  envStr("FLEET_TELEMETRY_HOST", ""),
-			Port:                  envInt("FLEET_TELEMETRY_PORT", 4443),
-			TopicBase:             envStr("FLEET_TELEMETRY_TOPIC_BASE", "telemetry"),
-			BatchMs:               envInt("FLEET_TELEMETRY_BATCH_MS", 100),
-			StaleTimeout:          envDuration("FLEET_TELEMETRY_STALE_TIMEOUT", 15*time.Minute),
-			FallbackPollInterval:  envDuration("FLEET_TELEMETRY_FALLBACK_POLL_INTERVAL", 5*time.Minute),
-			SnapshotWriteInterval: envDuration("FLEET_TELEMETRY_SNAPSHOT_WRITE_INTERVAL", 10*time.Second),
-			CleanupInterval:       envDuration("FLEET_TELEMETRY_CLEANUP_INTERVAL", 2*time.Minute),
-			StaleSessionTimeout:   envDuration("FLEET_TELEMETRY_STALE_SESSION_TIMEOUT", 5*time.Minute),
-			LiveSignalStoreMode:   envStr("LIVE_SIGNAL_STORE_MODE", "hybrid"),
+			Enabled:                  envBool("FLEET_TELEMETRY_ENABLED", false),
+			Host:                     envStr("FLEET_TELEMETRY_HOST", ""),
+			Port:                     envInt("FLEET_TELEMETRY_PORT", 4443),
+			TopicBase:                envStr("FLEET_TELEMETRY_TOPIC_BASE", "telemetry"),
+			BatchMs:                  envInt("FLEET_TELEMETRY_BATCH_MS", 100),
+			BatchMaxMessages:         envInt("FLEET_TELEMETRY_BATCH_MAX_MESSAGES", 256),
+			PersistenceConcurrency:   envInt("FLEET_TELEMETRY_PERSISTENCE_CONCURRENCY", 2),
+			PersistenceQueueCapacity: envInt("FLEET_TELEMETRY_PERSISTENCE_QUEUE_CAPACITY", 64),
+			PersistenceTimeout:       envDuration("FLEET_TELEMETRY_PERSISTENCE_TIMEOUT", 30*time.Second),
+			StaleTimeout:             envDuration("FLEET_TELEMETRY_STALE_TIMEOUT", 15*time.Minute),
+			FallbackPollInterval:     envDuration("FLEET_TELEMETRY_FALLBACK_POLL_INTERVAL", 5*time.Minute),
+			SnapshotWriteInterval:    envDuration("FLEET_TELEMETRY_SNAPSHOT_WRITE_INTERVAL", 10*time.Second),
+			CleanupInterval:          envDuration("FLEET_TELEMETRY_CLEANUP_INTERVAL", 2*time.Minute),
+			StaleSessionTimeout:      envDuration("FLEET_TELEMETRY_STALE_SESSION_TIMEOUT", 5*time.Minute),
+			LiveSignalStoreMode:      envStr("LIVE_SIGNAL_STORE_MODE", "hybrid"),
 		},
 
 		MongoDB: MongoDBConfig{
@@ -534,6 +602,7 @@ func Load() (*Config, error) {
 			IntervalSeconds: envInt("SYNTHETIC_INTERVAL_SECONDS", 60),
 			TimeoutSeconds:  envInt("SYNTHETIC_TIMEOUT_SECONDS", 30),
 			ProbeURLs:       envStr("SYNTHETIC_PROBE_URLS", ""),
+			JourneyBaseURL:  envStr("SYNTHETIC_JOURNEY_BASE_URL", ""),
 		},
 
 		HomeAssistant: HomeAssistantConfig{
@@ -575,6 +644,14 @@ func Load() (*Config, error) {
 			Token: envStr("TESLASYNC_GITHUB_TOKEN", ""),
 		},
 
+		Physics: PhysicsConfig{
+			MassKg:             envOptionalFloat64("TESLASYNC_VEHICLE_MASS_KG"),
+			CdAM2:              envOptionalFloat64("TESLASYNC_VEHICLE_CDA_M2"),
+			Crr:                envOptionalFloat64("TESLASYNC_VEHICLE_CRR"),
+			TireRecommendedKpa: envOptionalFloat64("TESLASYNC_TIRE_RECOMMENDED_KPA"),
+			WeatherEnabled:     envBool("TESLASYNC_SCIENCE_WEATHER_ENABLED", false),
+		},
+
 		Features: FeaturesConfig{
 			DLQReplayEnabled: envBool("DLQ_REPLAY_ENABLED", false),
 			DLQRingCapacity:  envInt("DLQ_RING_CAPACITY", 200),
@@ -598,6 +675,24 @@ func envInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envFloat64(key string, fallback float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
+			return f
+		}
+	}
+	return fallback
+}
+
+func envOptionalFloat64(key string) *float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && !math.IsInf(f, 0) && !math.IsNaN(f) {
+			return &f
+		}
+	}
+	return nil
 }
 
 func envBool(key string, fallback bool) bool {

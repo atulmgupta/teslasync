@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Edit3, MoreHorizontal, Pin, Plus, RotateCcw, Save } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, Pin, RotateCcw, Save } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { Icons } from '@/lib/icons';
 import { Button, Badge, ConfirmDialog } from '@/components/ui';
 import { useConfirm } from '@/hooks/useConfirm';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+import { useProductPreferences } from '@/hooks/useProductPreferences';
 import type { SavedDashboard } from '../widgets/types';
 
 export interface LayoutSwitcherProps {
@@ -16,15 +18,33 @@ export interface LayoutSwitcherProps {
   editMode?: boolean;
   onSwitch: (id: string) => void;
   onCreate: (name: string) => string | undefined;
-  onDuplicate?: (id: string) => void;
+  /**
+   * Duplicate the layout `id`, optionally under a caller-supplied `name`.
+   * When `name` is omitted the implementation falls back to its own
+   * `"<source> (Copy)"` convention — this keeps the Save-As prompt's typed
+   * name from being silently dropped (see {@link handleSaveAs}).
+   */
+  onDuplicate?: (id: string, name?: string) => void;
   onReset: () => void;
   onToggleEdit?: () => void;
   onPinToVehicle?: (id: string, vehicleId: number | null | undefined) => void;
+  /** Rename the active layout. */
+  onRename?: (id: string, name: string) => void;
+  /** Delete the active layout (routed through a danger confirm first). */
+  onDelete?: (id: string) => void;
+  /** Reorder by indices in the complete dashboards array, including hidden vehicle layouts. */
+  onReorder?: (fromIndex: number, toIndex: number) => void;
+  /** Open the template gallery to create a layout from a starter. */
+  onOpenTemplates: (initialTemplateId?: string) => void;
+  /** Open the settings modal for the active layout. */
+  onOpenSettings?: (id: string) => void;
   className?: string;
 }
 
 /**
- * Compact dropdown for switching between saved dashboard layouts.
+ * The single control for dashboard layouts: a compact dropdown for switching
+ * plus every layout command (edit, rename, save-as, delete, new blank, new
+ * from template, settings, vehicle pin, reset) inside its menu.
  *
  * The dropdown surfaces dashboards visible for the currently selected vehicle:
  * any layout pinned to the same `vehicleId` plus all user-global layouts
@@ -33,11 +53,8 @@ export interface LayoutSwitcherProps {
  * users can carve out vehicle-specific dashboards.
  *
  * Save-As prompts for a name and creates a duplicate of the current layout via
- * `onCreate`. Reset routes through a `<ConfirmDialog>` from `useConfirm()`.
- *
- * Replaces the legacy header tab strip as the primary layout-selection
- * affordance. The full `<LayoutManager>` remains available for
- * reordering / renaming via its context menu.
+ * `onCreate`. Reset and Delete route through a `<ConfirmDialog>` from
+ * `useConfirm()`.
  */
 export function LayoutSwitcher({
   dashboards,
@@ -50,22 +67,49 @@ export function LayoutSwitcher({
   onReset,
   onToggleEdit,
   onPinToVehicle,
+  onRename,
+  onDelete,
+  onReorder,
+  onOpenTemplates,
+  onOpenSettings,
   className,
 }: LayoutSwitcherProps) {
   const { t } = useTranslation('dashboard');
-  const { vehicleId, vehicle } = useSelectedVehicle();
+  const { preferences } = useProductPreferences();
+  const { vehicleId, vehicles } = useSelectedVehicle();
   const { confirm, dialogProps } = useConfirm();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const active = dashboards.find((d) => d.id === activeId) ?? dashboards[0];
+  const active = useMemo(
+    () => (dashboards ?? []).find((d) => d.id === activeId) ?? (dashboards ?? [])[0],
+    [dashboards, activeId],
+  );
 
-  // Filter the layouts dropdown by current vehicle scope.
-  const visible = dashboards.filter((d) => {
-    const scope = d.vehicleId;
-    if (scope == null) return true;
-    return vehicleId != null && scope === vehicleId;
-  });
+  // Filter the layouts dropdown by current vehicle scope: user-global layouts
+  // (vehicleId == null) are always visible; a vehicle-pinned layout only when
+  // that vehicle is the one currently selected.
+  const visible = useMemo(
+    () =>
+      (dashboards ?? []).filter((d) => {
+        const scope = d.vehicleId;
+        if (scope == null) return true;
+        return vehicleId != null && scope === vehicleId;
+      }),
+    [dashboards, vehicleId],
+  );
+  const activeVisibleIndex = visible.findIndex((d) => d.id === active?.id);
+
+  const moveActive = (offset: -1 | 1) => {
+    if (!onReorder || activeVisibleIndex < 0) return;
+    const neighbor = visible[activeVisibleIndex + offset];
+    if (!neighbor) return;
+    const fromIndex = dashboards.findIndex((d) => d.id === active?.id);
+    const toIndex = dashboards.findIndex((d) => d.id === neighbor.id);
+    if (fromIndex < 0 || toIndex < 0) return;
+    onReorder(fromIndex, toIndex);
+    setOpen(false);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -83,9 +127,9 @@ export function LayoutSwitcher({
     };
   }, [open]);
 
-  const handleSaveAs = () => {
+  const handleSaveAs = useCallback(() => {
     setOpen(false);
-    const suggestion = active ? `${active.name} (Copy)` : t('layout.newLayoutDefault', 'New Layout');
+    const suggestion = active ? `${active.name} (Copy)` : t('layout.newLayoutDefault', 'New layout');
     const name = window.prompt(
       t('layout.saveAsPrompt', 'Name for the new layout:'),
       suggestion,
@@ -93,13 +137,16 @@ export function LayoutSwitcher({
     const trimmed = name?.trim();
     if (!trimmed) return;
     if (onDuplicate && active) {
-      onDuplicate(active.id);
+      // Honor the name the user just typed instead of discarding it — the
+      // duplicate path previously ignored `trimmed` and always produced
+      // "<source> (Copy)".
+      onDuplicate(active.id, trimmed);
     } else {
       onCreate(trimmed);
     }
-  };
+  }, [active, onDuplicate, onCreate, t]);
 
-  const handleReset = async () => {
+  const handleReset = useCallback(async () => {
     setOpen(false);
     const ok = await confirm({
       title: t('layout.resetTitle', 'Reset dashboard to default?'),
@@ -111,9 +158,9 @@ export function LayoutSwitcher({
       confirmLabel: t('layout.resetConfirm', 'Reset'),
     });
     if (ok) onReset();
-  };
+  }, [confirm, onReset, t]);
 
-  const handlePinToggle = () => {
+  const handlePinToggle = useCallback(() => {
     if (!onPinToVehicle || !active) return;
     setOpen(false);
     if (active.vehicleId != null) {
@@ -121,81 +168,107 @@ export function LayoutSwitcher({
     } else if (vehicleId != null) {
       onPinToVehicle(active.id, vehicleId);
     }
-  };
+  }, [onPinToVehicle, active, vehicleId]);
+
+  const handleRename = useCallback(() => {
+    if (!onRename || !active) return;
+    setOpen(false);
+    const name = window.prompt(
+      t('layout.renamePrompt', 'New name for this layout:'),
+      active.name,
+    );
+    const trimmed = name?.trim();
+    if (!trimmed || trimmed === active.name) return;
+    onRename(active.id, trimmed);
+  }, [onRename, active, t]);
+
+  const handleDelete = useCallback(async () => {
+    if (!onDelete || !active) return;
+    setOpen(false);
+    const ok = await confirm({
+      title: t('layout.deleteTitle', 'Delete this layout?'),
+      message: t(
+        'layout.deleteMessage',
+        'This permanently removes "{{name}}" and its widget arrangement. This cannot be undone.',
+        { name: active.name },
+      ),
+      variant: 'danger',
+      confirmLabel: t('layout.deleteConfirm', 'Delete'),
+    });
+    if (ok) onDelete(active.id);
+  }, [confirm, onDelete, active, t]);
+
+  const handleNewBlank = useCallback(() => {
+    setOpen(false);
+    onOpenTemplates('__blank__');
+  }, [onOpenTemplates]);
 
   const activeName = active?.name ?? t('layout.untitled', 'Untitled');
-  const pinnedLabel = active?.vehicleId != null && vehicle
-    ? vehicle.display_name ?? vehicle.vin ?? `#${active.vehicleId}`
+
+  // Resolve the vehicle the ACTIVE layout is pinned to from the fleet list —
+  // not the currently-selected vehicle, which can differ from the pin. Falls
+  // back to the raw id when the pinned vehicle isn't in the loaded list.
+  const pinnedVehicle = useMemo(
+    () =>
+      active?.vehicleId == null
+        ? null
+        : vehicles.find((v) => v.id === active.vehicleId) ?? null,
+    [active?.vehicleId, vehicles],
+  );
+  const pinnedLabel = active?.vehicleId != null
+    ? pinnedVehicle?.display_name ?? pinnedVehicle?.vin ?? `#${active.vehicleId}`
     : null;
 
   return (
     <div ref={containerRef} className={cn('relative inline-flex items-center gap-1', className)}>
-      <button
+      <Button
         type="button"
+        variant="ghost"
+        size="sm"
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('layout.switcherLabel', 'Switch dashboard layout')}
+        title={preferences.contextualHelp ? t('layout.discoveryHint', 'Switch, create, or edit layouts here') : undefined}
         className={cn(
-          'flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-white/[0.03] px-3 py-1.5',
+          'h-auto items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-white/[0.03] px-3 py-1.5',
           'text-sm font-medium text-[var(--text-primary)] transition-colors',
           'hover:border-[var(--border-strong)] hover:bg-white/[0.06]',
         )}
       >
-        <span className="text-xs uppercase tracking-wider text-[var(--text-muted)]">
+        <span className="text-xs tracking-wider text-[var(--text-muted)]">
           {t('layout.label', 'Layout')}
         </span>
         <span className="max-w-[10rem] truncate">{activeName}</span>
         {dirty && (
-          <Badge variant="warning" className="ml-1 px-1.5 py-0 text-[10px]">
+          <Badge variant="warning" className="ml-1 px-1.5 py-0 text-2xs">
             {t('layout.modified', 'modified')}
           </Badge>
         )}
         {pinnedLabel && (
-          <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-[10px]">
+          <Badge variant="neutral" className="ml-1 px-1.5 py-0 text-2xs">
             <Pin className="mr-1 inline h-2.5 w-2.5" aria-hidden="true" />
             {pinnedLabel}
           </Badge>
         )}
         <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-      </button>
-
-      <div className="hidden items-center gap-1 sm:flex">
-        {onToggleEdit && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onToggleEdit}
-            aria-pressed={editMode}
-            title={t('layout.editTitle', editMode ? 'Exit edit (E)' : 'Edit dashboard (E)')}
-          >
-            <Edit3 className="h-3.5 w-3.5" />
-            <span className="ml-1 hidden md:inline">
-              {editMode
-                ? t('layout.editExit', 'Done')
-                : t('layout.editEnter', 'Edit')}
-            </span>
-          </Button>
-        )}
-        <Button variant="ghost" size="sm" onClick={handleSaveAs} title={t('layout.saveAs', 'Save as new layout')}>
-          <Save className="h-3.5 w-3.5" />
-          <span className="ml-1 hidden md:inline">{t('layout.saveAsShort', 'Save as')}</span>
-        </Button>
-        <Button variant="ghost" size="sm" onClick={handleReset} title={t('layout.reset', 'Reset to default')}>
-          <RotateCcw className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+      </Button>
 
       {open && (
         <div
           role="menu"
           aria-label={t('layout.menuLabel', 'Saved layouts')}
           className={cn(
-            'absolute left-0 top-full z-50 mt-1 min-w-[16rem] rounded-xl border border-[var(--border-subtle)]',
-            'bg-[var(--surface-elevated,#15151a)] p-1.5 shadow-xl',
+            'absolute top-full left-0 z-50 mt-1 min-w-[16rem] max-h-[min(18rem,calc(100dvh-8rem))] overflow-y-auto rounded-xl border border-[var(--border-subtle)]',
+            'bg-[var(--surface-1)] p-1.5 shadow-xl sm:bottom-auto sm:top-full sm:mb-0 sm:mt-1',
           )}
         >
-          <div className="max-h-72 overflow-y-auto">
+          {preferences.contextualHelp && (
+            <p className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
+              {t('layout.discoveryHint', 'Switch, create, or edit layouts here')}
+            </p>
+          )}
+          <div>
             {visible.length === 0 ? (
               <p className="px-3 py-2 text-xs text-[var(--text-muted)]">
                 {t('layout.noneVisible', 'No layouts available for this vehicle.')}
@@ -204,9 +277,11 @@ export function LayoutSwitcher({
               visible.map((d) => {
                 const isActive = d.id === active?.id;
                 return (
-                  <button
+                  <Button
                     key={d.id}
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     role="menuitemradio"
                     aria-checked={isActive}
                     onClick={() => {
@@ -214,7 +289,7 @@ export function LayoutSwitcher({
                       setOpen(false);
                     }}
                     className={cn(
-                      'flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-sm',
+                      'h-auto w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-sm',
                       isActive
                         ? 'bg-[var(--theme-primary)]/15 text-[var(--theme-primary)]'
                         : 'text-[var(--text-primary)] hover:bg-[var(--surface-2)]',
@@ -223,7 +298,7 @@ export function LayoutSwitcher({
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate">{d.name}</span>
                       {d.isDefault && (
-                        <Badge variant="neutral" className="px-1 py-0 text-[10px]">
+                        <Badge variant="neutral" className="px-1 py-0 text-2xs">
                           {t('layout.defaultBadge', 'default')}
                         </Badge>
                       )}
@@ -232,7 +307,7 @@ export function LayoutSwitcher({
                       )}
                     </span>
                     {isActive && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
-                  </button>
+                  </Button>
                 );
               })
             )}
@@ -240,24 +315,156 @@ export function LayoutSwitcher({
 
           <div className="my-1 h-px bg-white/[0.06]" />
 
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
+            role="menuitem"
+            onClick={handleNewBlank}
+            className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+          >
+            <Icons.add className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+            {t('layout.newBlank', 'New blank layout')}
+          </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenTemplates();
+              }}
+              className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            >
+              <Icons.layoutTemplate className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+              {t('layout.newFromTemplate', 'New from template…')}
+            </Button>
+
+          <div className="my-1 h-px bg-white/[0.06]" />
+
+          {onToggleEdit && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onToggleEdit();
+              }}
+              className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            >
+              <Icons.edit className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+              {editMode
+                ? t('layout.editExitLabel', 'Exit edit mode')
+                : t('layout.editEnterLabel', 'Edit dashboard')}
+            </Button>
+          )}
+
+          {onRename && active && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              onClick={handleRename}
+              className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            >
+              <Icons.pencil className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+              {t('layout.rename', 'Rename')}
+            </Button>
+          )}
+
+          {onReorder && activeVisibleIndex >= 0 && (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                role="menuitem"
+                disabled={activeVisibleIndex === 0}
+                onClick={() => moveActive(-1)}
+                className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+              >
+                <ArrowUp className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+                {t('layout.moveEarlier', 'Move earlier')}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                role="menuitem"
+                disabled={activeVisibleIndex === visible.length - 1}
+                onClick={() => moveActive(1)}
+                className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+              >
+                <ArrowDown className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+                {t('layout.moveLater', 'Move later')}
+              </Button>
+            </>
+          )}
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
             role="menuitem"
             onClick={handleSaveAs}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
           >
-            <Plus className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-            {t('layout.newFromCurrent', 'New layout from current')}
-          </button>
+            <Save className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+            {t('layout.saveAs', 'Save as new layout')}
+          </Button>
+
+          {onDelete && active && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              onClick={handleDelete}
+              disabled={active.isDefault}
+              className={cn(
+                'h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-rose-300',
+                'hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent',
+              )}
+            >
+              <Icons.delete className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('layout.delete', 'Delete layout')}
+            </Button>
+          )}
+
+          <div className="my-1 h-px bg-white/[0.06]" />
+
+          {onOpenSettings && active && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenSettings(active.id);
+              }}
+              className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)] hover:bg-[var(--surface-2)]"
+            >
+              <Icons.settings className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+              {t('layout.layoutSettings', 'Layout settings')}
+            </Button>
+          )}
 
           {onPinToVehicle && active && (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               role="menuitem"
               onClick={handlePinToggle}
               disabled={active.vehicleId == null && vehicleId == null}
               className={cn(
-                'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)]',
+                'h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-primary)]',
                 'hover:bg-[var(--surface-2)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent',
               )}
             >
@@ -265,25 +472,22 @@ export function LayoutSwitcher({
               {active.vehicleId != null
                 ? t('layout.unpin', 'Unpin from vehicle')
                 : t('layout.pin', 'Pin to current vehicle')}
-            </button>
+            </Button>
           )}
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={handleReset}
-            className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-rose-300 hover:bg-rose-500/10"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('layout.reset', 'Reset to default')}
-          </button>
 
           <div className="my-1 h-px bg-white/[0.06]" />
 
-          <p className="flex items-center gap-2 px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-            <MoreHorizontal className="h-3 w-3" aria-hidden="true" />
-            {t('layout.menuFooter', 'Manage layouts in the tab strip below')}
-          </p>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            role="menuitem"
+            onClick={handleReset}
+            className="h-auto w-full justify-start gap-2 rounded-md px-2 py-1.5 text-left text-sm text-rose-300 hover:bg-rose-500/10"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('layout.reset', 'Reset to default')}
+          </Button>
         </div>
       )}
 

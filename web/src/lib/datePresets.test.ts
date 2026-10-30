@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { DATE_PRESETS, DEFAULT_PRESET_IDS, getDatePreset, matchPresetId } from './datePresets';
+import { DATE_PRESETS, DEFAULT_PRESET_IDS, getDatePreset, isAllTimeRange, matchPresetId } from './datePresets';
 
 // Fixed reference: Friday 2026-05-15 (May = month index 4, Q2 starts at month 3 = April).
 const NOW = new Date(2026, 4, 15, 14, 30, 0);
@@ -13,6 +13,14 @@ function preset(id: string) {
 describe('DATE_PRESETS — resolve()', () => {
   it('today → start=end=now (local date)', () => {
     expect(preset('today').resolve(NOW)).toEqual({ start: '2026-05-15', end: '2026-05-15' });
+  });
+
+  it('live → today as the calendar compatibility window', () => {
+    expect(preset('live').resolve(NOW)).toEqual({ start: '2026-05-15', end: '2026-05-15' });
+  });
+
+  it('24h → yesterday through today for calendar-only APIs', () => {
+    expect(preset('24h').resolve(NOW)).toEqual({ start: '2026-05-14', end: '2026-05-15' });
   });
 
   it('yesterday → start=end=now-1', () => {
@@ -82,6 +90,18 @@ describe('DATE_PRESETS — resolve()', () => {
   it('all → fixed 2015-01-01 floor through today', () => {
     expect(preset('all').resolve(NOW)).toEqual({ start: '2015-01-01', end: '2026-05-15' });
   });
+
+  it('today in vehicle tz is the vehicle civil day, not UTC', () => {
+    const utcMorning = new Date('2026-09-07T02:00:00.000Z');
+    expect(preset('today').resolve(utcMorning, 'America/Los_Angeles')).toEqual({
+      start: '2026-09-06',
+      end: '2026-09-06',
+    });
+    expect(preset('today').resolve(utcMorning, 'UTC')).toEqual({
+      start: '2026-09-07',
+      end: '2026-09-07',
+    });
+  });
 });
 
 describe('DATE_PRESETS — schema', () => {
@@ -132,5 +152,27 @@ describe('matchPresetId', () => {
 
   it('returns undefined for an arbitrary range that no preset produces', () => {
     expect(matchPresetId('2026-03-07', '2026-04-12', NOW)).toBeUndefined();
+  });
+
+  it('does not infer rolling scopes from ambiguous calendar dates', () => {
+    expect(matchPresetId('2026-05-14', '2026-05-15', NOW)).toBeUndefined();
+  });
+});
+
+describe('isAllTimeRange', () => {
+  it('trusts the persisted preset id without consulting the clock', () => {
+    expect(isAllTimeRange('2015-01-01', '2026-05-15', 'all')).toBe(true);
+    expect(isAllTimeRange('2026-05-01', '2026-05-15', '7d')).toBe(false);
+  });
+
+  it('recognises the resolved All time range when no preset id was stored', () => {
+    const all = getDatePreset('all')?.resolve();
+    if (!all) throw new Error('Missing All time preset');
+    expect(isAllTimeRange(all.start, all.end)).toBe(true);
+  });
+
+  it('rejects bounded ranges (fixed past dates can never resolve to All time)', () => {
+    expect(isAllTimeRange('2026-05-01', '2026-05-15')).toBe(false);
+    expect(isAllTimeRange('2015-01-01', '2015-01-31')).toBe(false);
   });
 });

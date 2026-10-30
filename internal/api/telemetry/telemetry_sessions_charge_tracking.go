@@ -11,10 +11,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog/log"
 
-	dbadmin "github.com/ev-dev-labs/teslasync/internal/database/admin"
 	"github.com/ev-dev-labs/teslasync/internal/enums"
 	"github.com/ev-dev-labs/teslasync/internal/events"
 	"github.com/ev-dev-labs/teslasync/internal/signal"
+	signalcounter "github.com/ev-dev-labs/teslasync/internal/signal/counter"
 )
 
 // chargeStateRegistry holds the per-tracker signal.StateReader injected by
@@ -81,19 +81,24 @@ func stateToLegacyMap(s signal.State) map[string]interface{} {
 
 // streamingCharge tracks comprehensive data during an active charging session.
 type streamingCharge struct {
-	SessionID   int64
-	VehicleID   int64
-	StartTime   time.Time
-	LastSeen    time.Time
-	EnergyAdded float64
+	SessionID            int64
+	VehicleID            int64
+	StartTime            time.Time
+	LastSeen             time.Time
+	EnergyAdded          float64
+	EnergyCounterField   string
+	EnergyCounterStartWh *float64
+	EnergyCounterLastWh  *float64
+	EnergyCounterReset   bool
 
 	// Signal accumulator (same pattern as streamingDrive)
 	accumulatedSignals map[string]interface{}
 	lastTelemetryWrite time.Time
 
 	// Location
-	Latitude  *float64
-	Longitude *float64
+	Latitude      *float64
+	Longitude     *float64
+	LocationFresh bool
 
 	// Temperature accumulators
 	InsideTempSum, OutsideTempSum float64
@@ -122,12 +127,161 @@ type streamingCharge struct {
 	state signal.StateReader
 }
 
+func chargeEnergyCounterValue(signals map[string]interface{}, preferredField string) (string, float64, bool) {
+	if preferredField != "" {
+		value, ok := signalFloat(signals, preferredField)
+		return preferredField, value, ok
+	}
+	for _, field := range []string{"DCChargingEnergyIn", "ACChargingEnergyIn"} {
+		if value, ok := signalFloat(signals, field); ok {
+			return field, value, true
+		}
+	}
+	return "", 0, false
+}
+
+func observeChargeEnergyCounter(active *streamingCharge, signals map[string]interface{}) {
+	field, value, ok := chargeEnergyCounterValue(signals, active.EnergyCounterField)
+	if !ok || !signalcounter.Valid(value) {
+		return
+	}
+
+	if active.EnergyCounterStartWh == nil {
+		active.EnergyCounterField = field
+		active.EnergyCounterStartWh = floatPtr(value)
+	}
+	if active.EnergyCounterLastWh != nil {
+		change := signalcounter.Compare(*active.EnergyCounterLastWh, value)
+		if change.Kind == signalcounter.ChangeReset {
+			active.EnergyCounterReset = true
+		}
+	}
+	active.EnergyCounterLastWh = floatPtr(value)
+}
+
+// chargeEnergyBaselineLookback excludes the session-start telemetry batch from
+// the cumulative energy baseline. Fleet Telemetry often emits DetailedChargeState
+// and DCChargingEnergyIn at the same timestamp after charging has already added
+// energy; an inclusive State(StartedAt) therefore undercounts the session.
+const chargeEnergyBaselineLookback = time.Millisecond
+
+func chargeEnergyBaselineTime(start time.Time) time.Time {
+	if start.IsZero() {
+		return start
+	}
+	return start.Add(-chargeEnergyBaselineLookback)
+}
+
+func snapshotChargeEnergyDelta(
+	startSnap, endSnap map[string]interface{},
+	preferredField string,
+) (float64, signalcounter.ChangeKind, bool) {
+	fields := []string{"DCChargingEnergyIn", "ACChargingEnergyIn"}
+	if preferredField != "" {
+		fields = append([]string{preferredField}, fields...)
+	}
+	seen := make(map[string]struct{}, len(fields))
+	for _, field := range fields {
+		if _, duplicate := seen[field]; duplicate {
+			continue
+		}
+		seen[field] = struct{}{}
+
+		start, startOK := snapFloat(startSnap, field)
+		end, endOK := snapFloat(endSnap, field)
+		if !startOK || !endOK {
+			continue
+		}
+		change := signalcounter.Compare(start, end)
+		return change.Delta, change.Kind, true
+	}
+	return 0, signalcounter.ChangeInvalid, false
+}
+
+func trackedChargeEnergyDelta(active *streamingCharge) (float64, bool) {
+	if active.EnergyCounterReset ||
+		active.EnergyCounterStartWh == nil ||
+		active.EnergyCounterLastWh == nil {
+		return 0, false
+	}
+	change := signalcounter.Compare(*active.EnergyCounterStartWh, *active.EnergyCounterLastWh)
+	switch change.Kind {
+	case signalcounter.ChangeAdvanced:
+		return change.Delta, true
+	case signalcounter.ChangeUnchanged:
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
+func freshChargeCoordinateValue(v *signal.Value, at time.Time) bool {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	return v != nil &&
+		!v.TimestampSynthetic &&
+		signal.IsLiveSignalFresh(v, at) &&
+		!v.Timestamp.After(at.Add(signal.LiveSignalFreshnessThreshold))
+}
+
+func firstStoredSignal(store *signal.Store, vehicleID int64, keys ...string) *signal.Value {
+	if store == nil {
+		return nil
+	}
+	for _, key := range keys {
+		if value := store.Get(vehicleID, key); value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// chargeLocationIsFresh confirms that the coordinates resolved for a charge
+// came from the current telemetry window. Auto-discovery must never act on a
+// forward-folded location from a prior drive.
+func (t *TelemetrySessionTracker) chargeLocationIsFresh(
+	vehicleID int64,
+	signals map[string]interface{},
+	fieldTs map[string]time.Time,
+	payloadTs, at time.Time,
+) bool {
+	if _, _, ok := signalLatLon(signals); ok {
+		observedAt := time.Time{}
+		for _, key := range []string{
+			"Location",
+			"LocationLatitude",
+			"LocationLongitude",
+			"Latitude",
+			"Longitude",
+		} {
+			if ts := fieldTs[key]; !ts.IsZero() &&
+				(observedAt.IsZero() || ts.Before(observedAt)) {
+				observedAt = ts
+			}
+		}
+		if observedAt.IsZero() {
+			observedAt = payloadTs
+		}
+		if observedAt.IsZero() {
+			observedAt = at
+		}
+		return freshChargeCoordinateValue(&signal.Value{Timestamp: observedAt}, at)
+	}
+
+	latValue := firstStoredSignal(t.localSignals, vehicleID, "LocationLatitude", "Latitude")
+	lonValue := firstStoredSignal(t.localSignals, vehicleID, "LocationLongitude", "Longitude")
+	return freshChargeCoordinateValue(latValue, at) &&
+		freshChargeCoordinateValue(lonValue, at)
+}
+
 func (t *TelemetrySessionTracker) trackCharging(ctx context.Context, vehicleID int64, vin string, signals map[string]interface{}, accumulatedSignals map[string]interface{}, payloadTs time.Time, fieldTs map[string]time.Time) {
 	chargeState, hasChargeState := signalStr(signals, "DetailedChargeState", "ChargeState")
 	if !hasChargeState {
 		// Even without charge state, accumulate signals for active charge
 		t.mu.Lock()
 		if active, ok := t.activeCharges[vehicleID]; ok {
+			observeChargeEnergyCounter(active, signals)
 			active.accumulatedSignals = accumulateSignals(active.accumulatedSignals, signals)
 			active.LastSeen = time.Now().UTC()
 			t.maybeFlushChargeTelemetry(ctx, active)
@@ -165,11 +319,21 @@ func (t *TelemetrySessionTracker) trackCharging(ctx context.Context, vehicleID i
 			startTs = payloadTs
 		}
 		startTs = eventTimeOrNow(startTs)
+		locationFresh := hasLoc &&
+			t.chargeLocationIsFresh(vehicleID, signals, fieldTs, payloadTs, startTs)
 
 		session := &chargingmodel.ChargingSession{
 			VehicleID:   vehicleID,
 			StartedAt:   startTs,
 			StartSocPct: floatPtr(float64(batteryLevel)),
+		}
+		// Persist last-known GPS even when the sample is stale. Parked Home/AC
+		// charges often keep the previous drive's coordinates for hours;
+		// omitting them leaves start_place empty and the list shows
+		// "No location data". Freshness still gates NEW geofence discovery.
+		if hasLoc {
+			session.StartLat = floatPtr(lat)
+			session.StartLng = floatPtr(lon)
 		}
 
 		if err := t.chargeRepo.Create(ctx, session); err != nil {
@@ -190,13 +354,38 @@ func (t *TelemetrySessionTracker) trackCharging(ctx context.Context, vehicleID i
 		if hasLoc {
 			sc.Latitude = floatPtr(lat)
 			sc.Longitude = floatPtr(lon)
+			sc.LocationFresh = locationFresh
 		}
 		if startRange > 0 {
 			sc.StartRangeKm = floatPtr(startRange)
 		}
+		observeChargeEnergyCounter(sc, accumulatedSignals)
+		observeChargeEnergyCounter(sc, signals)
 
 		t.activeCharges[vehicleID] = sc
 		metrics.ChargeSessionsActive.Inc()
+
+		// Surface a newly discovered charging place as soon as a confirmed
+		// charge starts. The same idempotent routine runs again at completion
+		// once energy is known, when it can also calculate the session cost.
+		if hasLoc && t.geofenceRepo != nil {
+			sessionID, startLat, startLon := sc.SessionID, *sc.Latitude, *sc.Longitude
+			discover := sc.LocationFresh
+			safeGo("charge_geofence_discovery", func() {
+				t.applyGeofencePricingAsync(
+					sessionID,
+					vehicleID,
+					startLat,
+					startLon,
+					startTs,
+					map[string]interface{}{
+						"start_lat": startLat,
+						"start_lng": startLon,
+					},
+					discover,
+				)
+			})
+		}
 
 		// Accumulate and flush first reading immediately
 		sc.accumulatedSignals = accumulateSignals(sc.accumulatedSignals, signals)
@@ -211,13 +400,26 @@ func (t *TelemetrySessionTracker) trackCharging(ctx context.Context, vehicleID i
 	} else if isCharging && hasCharge {
 		// === UPDATE ACTIVE CHARGE ===
 		active.LastSeen = time.Now().UTC()
+		if lat, lon, ok := t.resolveLatLon(vehicleID, signals, accumulatedSignals); ok {
+			fresh := t.chargeLocationIsFresh(
+				vehicleID,
+				signals,
+				fieldTs,
+				payloadTs,
+				eventTimeOrNow(payloadTs),
+			)
+			if fresh {
+				active.Latitude = floatPtr(lat)
+				active.Longitude = floatPtr(lon)
+				active.LocationFresh = true
+			} else if active.Latitude == nil || active.Longitude == nil {
+				active.Latitude = floatPtr(lat)
+				active.Longitude = floatPtr(lon)
+			}
+		}
 
 		// Track energy
-		if ea, ok := signalFloat(signals, "DCChargingEnergyIn"); ok {
-			active.EnergyAdded = ea
-		} else if ea, ok := signalFloat(signals, "ACChargingEnergyIn"); ok {
-			active.EnergyAdded = ea
-		}
+		observeChargeEnergyCounter(active, signals)
 
 		// Track charger details
 		if v, ok := signalInt(signals, "ChargerPhases"); ok {
@@ -263,9 +465,34 @@ func (t *TelemetrySessionTracker) trackCharging(ctx context.Context, vehicleID i
 		active.accumulatedSignals = accumulateSignals(active.accumulatedSignals, signals)
 		t.maybeFlushChargeTelemetry(ctx, active)
 
-	} else if !isCharging && hasCharge {
-		// === CHARGE ENDED ===
+	} else if !isCharging && hasCharge && enums.IsChargeEnded(chargeState) {
+		// === UNPLUGGED ===
+		observeChargeEnergyCounter(active, signals)
+		if lat, lon, ok := t.resolveLatLon(vehicleID, signals, accumulatedSignals); ok {
+			fresh := t.chargeLocationIsFresh(
+				vehicleID,
+				signals,
+				fieldTs,
+				payloadTs,
+				eventTimeOrNow(payloadTs),
+			)
+			if fresh {
+				active.Latitude = floatPtr(lat)
+				active.Longitude = floatPtr(lon)
+				active.LocationFresh = true
+			} else if active.Latitude == nil || active.Longitude == nil {
+				active.Latitude = floatPtr(lat)
+				active.Longitude = floatPtr(lon)
+			}
+		}
 		t.completeChargeLocked(ctx, vehicleID, active, signals, payloadTs)
+	} else if !isCharging && hasCharge {
+		// Stopped / Complete / NoPower / Unknown: still plugged. Keep the
+		// session and keep sampling energy until Tesla sends Disconnected.
+		active.LastSeen = time.Now().UTC()
+		observeChargeEnergyCounter(active, signals)
+		active.accumulatedSignals = accumulateSignals(active.accumulatedSignals, signals)
+		t.maybeFlushChargeTelemetry(ctx, active)
 	}
 }
 
@@ -320,10 +547,10 @@ func (t *TelemetrySessionTracker) recordChargeTelemetry(ctx context.Context, cha
 	_ = reading
 }
 
-func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehicleID int64, active *streamingCharge, signals map[string]interface{}, payloadTs time.Time) {
+func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehicleID int64, active *streamingCharge, signals map[string]interface{}, payloadTs time.Time) bool {
 	// Guard: prevent double-completion race between cleanup and normal end
 	if active.Completing {
-		return
+		return false
 	}
 	active.Completing = true
 
@@ -357,10 +584,9 @@ func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehi
 	// the SI replacement — it reconstructs full signal state at a point in
 	// time using last-known values (ADR-002).
 
-	// Estimate energy from battery% diff if direct energy signal unavailable
-	if active.EnergyAdded == 0 && active.StartBatteryLevel > 0 && endBattery > active.StartBatteryLevel {
-		estimatedWh := float64(endBattery-active.StartBatteryLevel) * 750
-		active.EnergyAdded = estimatedWh
+	active.EnergyAdded = 0
+	if energyDelta, ok := trackedChargeEnergyDelta(active); ok {
+		active.EnergyAdded = energyDelta
 	}
 
 	// Build enhanced fields (only columns that exist in charging_sessions)
@@ -420,14 +646,28 @@ func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehi
 			endBattery = int(bl)
 		}
 
-		// Energy added: difference in cumulative energy counter
-		if startEnergy, ok := snapFloat(startSnap, "ACChargingEnergyIn"); ok {
-			if endEnergy, ok := snapFloat(endSnap, "ACChargingEnergyIn"); ok {
-				energyDelta := endEnergy - startEnergy
-				if energyDelta > 0 {
-					active.EnergyAdded = energyDelta
-					enhancedFields["total_energy_added_wh"] = energyDelta
-				}
+		// Energy added: difference in one consistent cumulative counter.
+		// Baseline is strictly before StartedAt so the first in-session
+		// energy sample is attributed to this session, not subtracted as
+		// the starting lifetime reading.
+		energyStartSnap := startSnap
+		if active.state != nil {
+			if energyStart, energyStartErr := active.state.State(ctx, vehicleID, chargeEnergyBaselineTime(active.StartTime)); energyStartErr != nil {
+				log.Warn().Err(energyStartErr).Int64("vehicle_id", vehicleID).
+					Msg("telemetry: state.State charge energy baseline snapshot failed")
+			} else {
+				energyStartSnap = stateToLegacyMap(energyStart)
+			}
+		}
+		if energyDelta, kind, ok := snapshotChargeEnergyDelta(
+			energyStartSnap,
+			endSnap,
+			active.EnergyCounterField,
+		); ok {
+			active.EnergyAdded = 0
+			if !active.EnergyCounterReset && kind == signalcounter.ChangeAdvanced {
+				active.EnergyAdded = energyDelta
+				enhancedFields["total_energy_added_wh"] = energyDelta
 			}
 		}
 
@@ -511,11 +751,25 @@ func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehi
 		}
 	}
 
-	// Default cost_currency — will be overridden when geofence electricity pricing is implemented
-	// TODO: Set from geofence.ElectricityCurrency when Geofence model gains that field
-	enhancedFields["cost_currency"] = "USD"
+	// A counter reset, invalid sample, or missing baseline makes direct energy
+	// unavailable. Preserve the existing independent SOC-based estimate rather
+	// than persisting an absolute counter value as session energy.
+	if active.EnergyAdded == 0 && active.StartBatteryLevel > 0 && endBattery > active.StartBatteryLevel {
+		active.EnergyAdded = float64(endBattery-active.StartBatteryLevel) * 750
+	}
 
-	if err := t.db.WithTx(ctx, func(tx pgx.Tx) error {
+	// cost_currency / cost_decimal / geofence_id / rate_id / cost_source are
+	// intentionally NOT defaulted here. Charging-place pricing (see
+	// applyGeofencePricingAsync below) resolves/creates the session's
+	// geofence and looks up its rate keyed on StartTime — that can only
+	// happen after this function knows a location, and per the hot-path
+	// rule it must never block synchronous charge completion, so it always
+	// runs in the async leg alongside the existing place-name resolution. A
+	// session with no location, or a geofence with no rate configured yet,
+	// is left with cost_source unset (implicitly "unknown") rather than a
+	// fabricated currency — see repriceEligibleCostSources precedence.
+
+	if err := t.withTransaction(ctx, func(tx pgx.Tx) error {
 		var endSocPct *float64
 		if endBattery > 0 {
 			v := float64(endBattery)
@@ -590,57 +844,36 @@ func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehi
 			}
 		}
 
-		// TODO: Auto-calculate charge cost from geofence electricity rate.
-		// Geofence model does not yet have ElectricityRate/ElectricityCurrency fields.
-		// When added, compute: cost_decimal = energyAddedWh * ratePerWh, cost_currency = geofence.ElectricityCurrency.
+		// Geofence attribution + rate-based cost calculation happen in the
+		// async leg below (applyGeofencePricingAsync) — never inside this
+		// transaction: discovery involves an advisory-lock round trip and
+		// must not add latency/failure surface to charge completion itself.
 
 		return nil
 	}); err != nil {
+		active.Completing = false
 		log.Error().Err(err).Int64("session_id", active.SessionID).Msg("telemetry: failed to complete charge")
+		return false
 	}
 
-	// Resolve location name async — geocoding stays outside the transaction
-	if len(enhancedFields) > 0 && active.Latitude != nil && active.Longitude != nil {
-		fieldsCopy := make(map[string]interface{}, len(enhancedFields)+1)
+	// Resolve place name + charging-place geofence/rate attribution async —
+	// geocoding, discovery, and pricing all stay outside the completion
+	// transaction. Guarded on location alone (NOT len(enhancedFields) > 0 —
+	// removing the old blanket cost_currency default made enhancedFields
+	// legitimately empty on many sessions, and we must still attempt place
+	// resolution + geofence pricing whenever coordinates are available).
+	if active.Latitude != nil && active.Longitude != nil {
+		fieldsCopy := make(map[string]interface{}, len(enhancedFields)+2)
 		for k, v := range enhancedFields {
 			fieldsCopy[k] = v
 		}
-		go func(sessionID int64, lat, lon float64, fields map[string]interface{}) {
-			gctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-
-			// 1. Check geofences first (user-defined name)
-			if geofences, err := t.geofenceRepo.FindByCoordinates(gctx, lat, lon); err == nil && len(geofences) > 0 {
-				fields["start_place"] = geofences[0].Name
-				_ = t.chargeRepo.PartialUpdate(gctx, sessionID, fields)
-				return
-			}
-
-			// 2. Check places cache (previously resolved, within 50m)
-			if cached, err := t.placesCache.FindNearby(gctx, lat, lon, 50); err == nil && cached != nil {
-				_ = t.placesCache.IncrementHitCount(gctx, cached.ID)
-				fields["start_place"] = cached.DisplayName
-				_ = t.chargeRepo.PartialUpdate(gctx, sessionID, fields)
-				return
-			}
-
-			// 3. Reverse geocode and cache the result
-			result, err := t.geocoder.ReverseGeocode(gctx, lat, lon)
-			if err != nil {
-				_ = t.chargeRepo.PartialUpdate(gctx, sessionID, fields)
-				return
-			}
-			name := result.ShortName()
-			fields["start_place"] = name
-			_ = t.chargeRepo.PartialUpdate(gctx, sessionID, fields)
-
-			// Save to cache
-			_ = t.placesCache.Upsert(gctx, &dbadmin.PlaceCacheEntry{
-				Latitude: lat, Longitude: lon, DisplayName: name, Source: "geocoding",
-				City: ptrStrOrNil(result.City), State: ptrStrOrNil(result.State),
-				Country: ptrStrOrNil(result.Country), Postcode: ptrStrOrNil(result.PostCode),
-			})
-		}(active.SessionID, *active.Latitude, *active.Longitude, fieldsCopy)
+		fieldsCopy["start_lat"] = *active.Latitude
+		fieldsCopy["start_lng"] = *active.Longitude
+		sessionID, lat, lon, startedAt := active.SessionID, *active.Latitude, *active.Longitude, active.StartTime
+		discover := active.LocationFresh
+		safeGo("charge_geofence_pricing", func() {
+			t.applyGeofencePricingAsync(sessionID, vehicleID, lat, lon, startedAt, fieldsCopy, discover)
+		})
 	}
 
 	log.Info().Int64("vehicle_id", vehicleID).Int64("session_id", active.SessionID).
@@ -661,16 +894,18 @@ func (t *TelemetrySessionTracker) completeChargeLocked(ctx context.Context, vehi
 	}
 
 	// Backfill missing start/end values from nearest position data (async)
-	go t.backfillChargeValues(active, vehicleID)
+	go t.backfillChargeValues(active, vehicleID, endTs)
+	return true
 }
 
 // backfillChargeValues fills missing charging session start/end values
 // from the nearest position data, similar to backfillDriveValues.
-func (t *TelemetrySessionTracker) backfillChargeValues(active *streamingCharge, vehicleID int64) {
+func (t *TelemetrySessionTracker) backfillChargeValues(active *streamingCharge, vehicleID int64, endTime time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	const lookupWindow = 10 * time.Minute
+	const locationLookupWindow = 24 * time.Hour
 	backfill := map[string]interface{}{}
 
 	// Backfill start battery from nearest position
@@ -682,11 +917,20 @@ func (t *TelemetrySessionTracker) backfillChargeValues(active *streamingCharge, 
 	}
 
 	// Backfill end battery from nearest position to end time
-	endTime := time.Now().UTC()
 	endPos, err := findNearestPositionFallback(ctx, t.posRepo, vehicleID, endTime, lookupWindow)
 	if err == nil && endPos != nil {
 		if endPos.BatteryLvl > 0 {
 			backfill["end_soc_pct"] = float64(endPos.BatteryLvl)
+		}
+	}
+
+	if active.Latitude == nil || active.Longitude == nil {
+		if loc, locErr := findNearestPositionFallback(ctx, t.posRepo, vehicleID, active.StartTime, locationLookupWindow); locErr == nil && loc != nil &&
+			!(loc.Lat == 0 && loc.Lng == 0) {
+			backfill["start_lat"] = loc.Lat
+			backfill["start_lng"] = loc.Lng
+			active.Latitude = floatPtr(loc.Lat)
+			active.Longitude = floatPtr(loc.Lng)
 		}
 	}
 
@@ -696,5 +940,20 @@ func (t *TelemetrySessionTracker) backfillChargeValues(active *streamingCharge, 
 		} else {
 			log.Info().Int64("session_id", active.SessionID).Int("fields", len(backfill)).Msg("telemetry: backfilled charge values from nearest positions")
 		}
+	}
+
+	if t.geofenceRepo != nil && active.Latitude != nil && active.Longitude != nil {
+		t.applyGeofencePricingAsync(
+			active.SessionID,
+			vehicleID,
+			*active.Latitude,
+			*active.Longitude,
+			active.StartTime,
+			map[string]interface{}{
+				"start_lat": *active.Latitude,
+				"start_lng": *active.Longitude,
+			},
+			false,
+		)
 	}
 }

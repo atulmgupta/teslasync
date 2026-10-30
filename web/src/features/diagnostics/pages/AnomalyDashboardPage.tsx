@@ -1,79 +1,62 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Shield, AlertTriangle, Activity, Zap,
-  Thermometer, Car, Battery, Wind,
-  ChevronRight,
+  AlertTriangle, HeartPulse, BarChart3, ShieldCheck,
 } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Badge } from '@/components/ui';
-import { VehicleSelect } from '@/components/forms';
-import { StatCard, TimeStamp } from '@/components/data-display';
-import {
-  ChartTooltip, axisTickSm, CHART_COLORS,
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
-} from '@/components/charts';
-import { EmptyState } from '@/components/feedback';
-import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
+import { PageLayout } from '@/components/layout';
+import { GlassPanel, Icon, PanelTitle } from '@/components/ui';
 
-import { useAnomalies, type AnomalyEntry } from '@/api/hooks/useAnomalies';
-import { AIAnomalyExplanations } from '@/components/ai/AIAnomalyExplanations';
-import { AILearnedAnomalyBaselines } from '@/components/ai/AILearnedAnomalyBaselines';
+import { OperationalBrief } from '@/components/data-display';
+import {
+  ChartTooltip,
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  EmbeddedChart, type ChartDataColumn,
+} from '@/components/charts';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning, DataSourceNotice, resolveDataSourceStatus } from '@/components/feedback';
+import { FadeIn } from '@/components/motion';
+
+import { useAnomalies } from '@/api/hooks/useAnomalies';
+import { AIAnomalyExplanations } from '@/components/ai';
+import { AILearnedAnomalyBaselines } from '@/components/ai';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { fmtNumber } from '@/lib/numberFormat';
-import { cn } from '@/lib/cn';
+import { useDataState } from '@/hooks/useDataState';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { chartTokens, typography } from '@/lib/tokens';
 
-/* ── Helpers ──────────────────────────────────────────────── */
-
-const HEALTH_ICONS: Record<string, typeof Battery> = {
-  battery: Battery,
-  tires: Car,
-  motors: Zap,
-  hvac: Wind,
-  charging: Activity,
-};
-
-function severityVariant(s: string): 'success' | 'warning' | 'danger' {
-  if (s === 'critical') return 'danger';
-  if (s === 'warning') return 'warning';
-  return 'success';
-}
-
-function statusColor(s: string): string {
-  if (s === 'critical') return 'text-red-400';
-  if (s === 'warning') return 'text-amber-300';
-  return 'text-emerald-300';
-}
-
-function statusBg(s: string): string {
-  if (s === 'critical') return 'bg-red-500/10 border-red-500/20';
-  if (s === 'warning') return 'bg-neon-amber/10 border-neon-amber/20';
-  return 'bg-neon-green/10 border-neon-green/20';
-}
-
-function typeLabel(type: string): string {
-  switch (type) {
-    case 'z_score': return 'Statistical';
-    case 'range': return 'Range';
-    case 'trend': return 'Trend';
-    default: return type;
-  }
-}
-
-/* ── Page ─────────────────────────────────────────────────── */
+import { AnomalyTimelineCard, SystemHealthCard } from '../components/anomaly-dashboard';
+import { anomalySummary } from '../components/statstrip-anomaly/anomalySummary';
+import { healthStatus } from '../components/anomaly-dashboard/anomalyHelpers';
 
 export default function AnomalyDashboardPage() {
   const { t } = useTranslation();
-  usePageTitle(t('anomaly.title', 'Anomaly Detection'));
+  const { fmtInt } = useNumberFormatting();
+  usePageTitle(t('anomaly.title', 'Anomaly detection'));
 
   const { vehicleId: selectedId } = useSelectedVehicle();
   const activeIdStr = selectedId != null ? String(selectedId) : null;
+  const noVehicle = activeIdStr === null;
 
-  const { data, isLoading, error } = useAnomalies(activeIdStr);
+  const anomaliesQuery = useAnomalies(activeIdStr);
+  const { data, refetch } = anomaliesQuery;
+  const state = useDataState(anomaliesQuery, { provenance: 'inferred' });
+  const source = { id: 'anomalies', label: t('anomaly.title', 'Anomaly detection'), query: anomaliesQuery, enabled: !noVehicle };
+  const sourceStatus = resolveDataSourceStatus(source);
+  const error = state.fatalError;
+  const isLoading = !noVehicle && !state.hasData && sourceStatus === 'loading';
+  const initialBlocked = !noVehicle && !state.hasData && sourceStatus === 'paused';
+  const retained = state.hasData && (state.refreshError != null || state.isRefreshBlocked);
+  const pausedLabel = t('dataSources.status.paused', 'Refresh paused');
 
-  /* Anomaly frequency by signal (for bar chart) */
+  /* Stable retry handler shared by all three error panels (frequency, health,
+     timeline) so we don't allocate three fresh closures on every render. */
+  const handleRetry = useCallback(() => {
+    refetch();
+  }, [refetch]);
+
+  /* Anomaly frequency by signal — top 10 offenders, for the bar chart. */
   const signalFrequency = useMemo(() => {
     const freq: Record<string, number> = {};
     for (const a of data?.anomalies ?? []) {
@@ -85,183 +68,180 @@ export default function AnomalyDashboardPage() {
       .slice(0, 10);
   }, [data]);
 
+  const anomalies = data?.anomalies ?? [];
   const healthEntries = Object.entries(data?.health_summary ?? {});
+  const summary = anomalySummary(data, t);
+  const briefMetrics = useOperationalMetrics(summary.metrics);
+
+  const signalFrequencyColumns = useMemo<ChartDataColumn[]>(
+    () => [
+      { key: 'signal', label: t('anomaly.colSignal', 'Signal') },
+      { key: 'count', label: t('anomaly.count', 'Anomalies'), kind: 'count' },
+    ],
+    [t],
+  );
+
+  const emptyMessage = noVehicle
+    ? t('anomaly.selectVehicle', 'Select a vehicle to view its anomaly analysis.')
+    : initialBlocked ? pausedLabel : t('anomaly.noData', 'No data available yet.');
 
   return (
-    <PageContainer
-      title={t('anomaly.title', 'Anomaly Detection')}
+    <PageLayout
+      title={t('anomaly.title', 'Anomaly detection')}
       subtitle={t('anomaly.subtitle', 'Automatic health monitoring and signal anomaly detection')}
-      loading={isLoading}
-      error={error as Error | null}
-      actions={<VehicleSelect />}
+      query={anomaliesQuery}
     >
-      {/* ── Summary Stats ──────────────────────────────── */}
+      <StaleRefreshWarning state={state} />
+      {initialBlocked && <DataSourceNotice sources={[source]} />}
+      {/* ── 1. Summary — independently scoped source metrics ───────── */}
       <FadeIn>
-        <StaggerContainer className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <StaggerItem>
-            <StatCard
-              label={t('anomaly.monitored', 'Signals Monitored')}
-              value={data?.signals_monitored ?? 0}
-              icon={<Activity className="h-4 w-4" />}
-            />
-          </StaggerItem>
-          <StaggerItem>
-            <StatCard
-              label={t('anomaly.last7d', 'Anomalies (7d)')}
-              value={data?.anomalies_last_7d ?? 0}
-              icon={<AlertTriangle className="h-4 w-4" />}
-            />
-          </StaggerItem>
-          <StaggerItem>
-            <StatCard
-              label={t('anomaly.last24h', 'Anomalies (24h)')}
-              value={data?.anomalies_last_24h ?? 0}
-              icon={<Shield className="h-4 w-4" />}
-            />
-          </StaggerItem>
-          <StaggerItem>
-            <StatCard
-              label={t('anomaly.categories', 'Health Categories')}
-              value={healthEntries.length}
-              icon={<Thermometer className="h-4 w-4" />}
-            />
-          </StaggerItem>
-        </StaggerContainer>
+        <section aria-label={t('anomaly.kpis', 'Summary metrics')}>
+          <OperationalBrief
+            compact
+            testId="anomaly-summary"
+            eyebrow={t('anomaly.title', 'Anomaly detection')}
+            title={t('anomaly.summary.title', 'Coverage and anomaly windows')}
+            description={summary.period.kind === 'unknown' ? summary.period.reason ?? summary.period.label : summary.period.label}
+            metrics={briefMetrics}
+            scope={summary.period.label}
+            statusLabel={isLoading ? t('common.loading', 'Loading')
+              : error ? t('error.loadFailed', 'Failed to load data')
+                : initialBlocked ? pausedLabel
+                  : retained ? t('developerReference.stats.state.retained', 'Showing retained measurements')
+                  : state.hasData ? t('anomaly.summary.available', 'Detector snapshot available')
+                    : t('anomaly.summary.unavailable', 'Detector snapshot unavailable')}
+            statusTone={error ? 'danger' : retained ? 'warning' : 'neutral'}
+            loading={isLoading}
+          />
+        </section>
       </FadeIn>
 
-      {/* Opt-in AI anomaly explanation. */}
-      {/* Renders only when ai_mode != 'off' AND the              */}
-      {/* anomaly-explanations toggle is on. The withAiFeature    */}
-      {/* HOC inside AIAnomalyExplanations enforces the gate;     */}
-      {/* the deterministic detector + safe-range messages above  */}
-      {/* remain the canonical baseline in off mode (ADR-015 §I3).*/}
+      {/* ── 2. Opt-in AI narration — self-hiding when ai_mode='off' ──── */}
+      {/* Both cards render only when ai_mode != 'off' AND their feature   */}
+      {/* toggle is on (withAiFeature HOC enforces the gate). The          */}
+      {/* deterministic detector + safe-range logic below remains the     */}
+      {/* canonical baseline in off mode (ADR-015 §I3).                    */}
       <FadeIn delay={0.04}>
-        <AIAnomalyExplanations vehicleId={selectedId ?? undefined} />
+        <section
+          aria-label={t('anomaly.aiInsights', 'AI insights')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-2"
+        >
+          <AIAnomalyExplanations vehicleId={selectedId ?? undefined} />
+          <AILearnedAnomalyBaselines vehicleId={selectedId ?? undefined} />
+        </section>
       </FadeIn>
 
-      {/* Opt-in learned per-vehicle anomaly baselines. */}
-      {/* anomaly baselines. Renders only when ai_mode != 'off'   */}
-      {/* AND the learned-per-vehicle-anomaly-baselines toggle is */}
-      {/* on. The withAiFeature HOC inside                        */}
-      {/* AILearnedAnomalyBaselines enforces the gate; the static */}
-      {/* safeRanges + Z-score detector above remains the         */}
-      {/* canonical baseline in off mode AND is the per-signal    */}
-      {/* fallback for the learned trainer when fewer than 30     */}
-      {/* samples exist for a signal in the lookback window       */}
-      {/* (ADR-015 §I3 trainer fallback contract).                */}
-      <FadeIn delay={0.045}>
-        <AILearnedAnomalyBaselines vehicleId={selectedId ?? undefined} />
-      </FadeIn>
-
-      {/* ── Health Summary Cards ───────────────────────── */}
-      <FadeIn delay={0.05}>
-        <GlassPanel className="p-6">
-          <h3 className="mb-4 text-sm font-semibold">
-            {t('anomaly.healthSummary', 'System Health')}
-          </h3>
-          {healthEntries.length > 0 ? (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-              {healthEntries.map(([category, status]) => {
-                const Icon = HEALTH_ICONS[category] ?? Shield;
-                return (
-                  <div
-                    key={category}
-                    className={cn(
-                      'flex flex-col items-center gap-2 rounded-xl p-4 border',
-                      statusBg(status),
-                    )}
-                  >
-                    <Icon className={cn('h-6 w-6', statusColor(status))} />
-                    <span className="text-xs font-medium capitalize text-[var(--text-primary)]">{category}</span>
-                    <Badge variant={severityVariant(status)} size="sm">
-                      {status}
-                    </Badge>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('anomaly.noHealth', 'Health data will appear once telemetry is available.')} />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Anomaly Timeline ──────────────────────────── */}
+      {/* ── 3. Overview bento — frequency chart (hero) + system health ─ */}
       <FadeIn delay={0.1}>
-        <GlassPanel className="p-6">
-          <h3 className="mb-4 flex items-center gap-2 text-sm font-semibold">
-            <AlertTriangle className="h-4 w-4 text-neon-amber" />
-            {t('anomaly.timeline', 'Anomaly Timeline')}
-          </h3>
-          {(data?.anomalies ?? []).length > 0 ? (
-            <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
-              {(data?.anomalies ?? []).map((a: AnomalyEntry, i: number) => (
-                <div
-                  key={`${a.signal}-${a.type}-${i}`}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl p-4 border',
-                    a.severity === 'critical' ? 'bg-red-500/[0.05] border-red-500/15' :
-                    a.severity === 'warning' ? 'bg-neon-amber/[0.05] border-neon-amber/15' :
-                    'bg-white/[0.02] border-white/[0.06]',
-                  )}
+        <section
+          aria-label={t('anomaly.overview', 'Anomaly overview')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          {/* Frequency chart — spans two columns on wide screens. */}
+          <GlassPanel
+            role="region"
+            aria-label={t('anomaly.frequency', 'Most frequent anomalies')}
+            className="min-w-0 p-4 sm:p-5 xl:col-span-2"
+          >
+            <PanelTitle as="h2" className="mb-3 flex items-center gap-2 break-words">
+              <Icon icon={BarChart3} className={typography.color.secondary} />
+              {t('anomaly.frequency', 'Most frequent anomalies')}
+            </PanelTitle>
+            {isLoading ? (
+              <Skeleton height={300} />
+            ) : error ? (
+              <QueryError error={error} onRetry={handleRetry} />
+            ) : signalFrequency.length === 0 ? (
+              <EmptyState /* no-action: transient — appears until the detector has produced results */
+                icon={<Icon icon={BarChart3} size="xl" />}
+                message={noVehicle || initialBlocked ? emptyMessage : t('anomaly.noFrequency', 'Anomaly frequency data will appear after detection runs.')}
+              />
+            ) : (
+              <div className="h-72 min-w-0 sm:h-80">
+                <EmbeddedChart
+                  title={t('anomaly.frequency', 'Most frequent anomalies')}
+                  ariaLabel={t('anomaly.frequencyAria', 'Bar chart of the most frequently anomalous signals')}
+                  data={signalFrequency}
+                  dataColumns={signalFrequencyColumns}
+                  fluid
                 >
-                  <div className="shrink-0 mt-0.5">
-                    <Badge variant={severityVariant(a.severity)} size="sm">
-                      {a.severity}
-                    </Badge>
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-semibold text-[var(--text-primary)]">{a.signal}</span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/[0.08] text-[var(--text-muted)]">
-                        {typeLabel(a.type)}
-                      </span>
-                      {a.z_score > 0 && (
-                        <span className="text-[10px] text-[var(--text-muted)]">
-                          {fmtNumber(a.z_score, 1)}σ
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-1">{a.message}</p>
-                    <div className="flex items-center gap-4 mt-2 text-[10px] text-[var(--text-muted)]">
-                      <span>{t('anomaly.value', 'Value')}: {fmtNumber(a.value, 2)}</span>
-                      <span>{t('anomaly.baseline', 'Baseline')}: {fmtNumber(a.baseline, 2)}</span>
-                      <TimeStamp value={a.detected_at} />
-                    </div>
-                  </div>
-                  <ChevronRight className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                </div>
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={signalFrequency} layout="vertical" margin={{ left: 8, right: 16 }}>
+                      <CartesianGrid horizontal={false} strokeDasharray="3 3" stroke={chartTokens.gridStroke} strokeOpacity={0.4} />
+                      <XAxis type="number" tick={{ fill: chartTokens.axisStroke, className: typography.size.xs }} tickLine={false} axisLine={false} allowDecimals={false} tickFormatter={(value) => fmtInt(value)} />
+                      <YAxis dataKey="signal" type="category" tick={{ fill: chartTokens.axisStroke, className: typography.size.xs }} tickLine={false} axisLine={false} width={140} />
+                      <Tooltip content={<ChartTooltip />} cursor={{ fill: chartTokens.brush.fill }} />
+                      <Bar dataKey="count" fill={chartTokens.series[0]} radius={[0, 4, 4, 0]} name={t('anomaly.count', 'Anomalies')} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                </EmbeddedChart>
+              </div>
+            )}
+          </GlassPanel>
+
+          {/* System health — compact side panel of category statuses. */}
+          <GlassPanel
+            role="region"
+            aria-label={t('anomaly.healthSummary', 'System health')}
+            className="min-w-0 p-4 sm:p-5"
+          >
+            <PanelTitle as="h2" className="mb-3 flex items-center gap-2 break-words">
+              <Icon icon={ShieldCheck} className={typography.color.secondary} />
+              {t('anomaly.healthSummary', 'System health')}
+            </PanelTitle>
+            {isLoading ? (
+              <Skeleton height={220} />
+            ) : error ? (
+              <QueryError error={error} onRetry={handleRetry} />
+            ) : healthEntries.length === 0 ? (
+              <EmptyState /* no-action: transient — health grid populates once telemetry is available */
+                icon={<Icon icon={HeartPulse} size="xl" />}
+                message={noVehicle || initialBlocked ? emptyMessage : t('anomaly.noHealth', 'Health data will appear once telemetry is available.')}
+              />
+            ) : (
+              <ul className="space-y-2">
+                {healthEntries.map(([category, status]) => (
+                  <SystemHealthCard key={category} category={category} status={healthStatus(status)} />
+                ))}
+              </ul>
+            )}
+          </GlassPanel>
+        </section>
+      </FadeIn>
+
+      {/* ── 4. Anomaly timeline — full-width detail band, reflows wide ─ */}
+      <FadeIn delay={0.2}>
+        <GlassPanel
+          role="region"
+          aria-label={t('anomaly.timeline', 'Anomaly timeline')}
+          className="min-w-0 p-4 sm:p-5"
+        >
+          <PanelTitle as="h2" className="mb-3 flex items-center gap-2 break-words">
+            <Icon icon={AlertTriangle} className={typography.color.secondary} />
+            {t('anomaly.timeline', 'Anomaly timeline')}
+          </PanelTitle>
+          {isLoading ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <Skeleton key={i} height={148} className="rounded-xl" />
               ))}
             </div>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Shield className="h-8 w-8" />}
-              message={t('anomaly.noAnomalies', 'No anomalies detected — all systems normal.')}
+          ) : error ? (
+            <QueryError error={error} onRetry={handleRetry} />
+          ) : anomalies.length === 0 ? (
+            <EmptyState /* no-action: an empty result is not a system-health assessment */
+              icon={<Icon icon={AlertTriangle} size="xl" />}
+              message={emptyMessage}
             />
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* ── Anomaly Frequency by Signal ───────────────── */}
-      <FadeIn delay={0.15}>
-        <GlassPanel className="p-6">
-          <h3 className="mb-4 text-sm font-semibold">
-            {t('anomaly.frequency', 'Most Frequent Anomalies')}
-          </h3>
-          {signalFrequency.length > 0 ? (
-            <ResponsiveContainer width="100%" height={Math.max(200, signalFrequency.length * 35)}>
-              <BarChart data={signalFrequency} layout="vertical">
-                <XAxis type="number" tick={axisTickSm} tickLine={false} axisLine={false} />
-                <YAxis dataKey="signal" type="category" tick={axisTickSm} tickLine={false} axisLine={false} width={140} />
-                <Tooltip content={<ChartTooltip />} />
-                <Bar dataKey="count" fill={CHART_COLORS[3]} radius={[0, 4, 4, 0]} name={t('anomaly.count', 'Anomalies')} />
-              </BarChart>
-            </ResponsiveContainer>
           ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ message={t('anomaly.noFrequency', 'Anomaly frequency data will appear after detection runs.')} />
+            <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-3 3xl:grid-cols-4">
+              {anomalies.map((a, i) => (
+                <AnomalyTimelineCard key={`${a.signal}-${a.type}-${i}`} anomaly={a} />
+              ))}
+            </ul>
           )}
         </GlassPanel>
       </FadeIn>
-    </PageContainer>
+    </PageLayout>
   );
 }

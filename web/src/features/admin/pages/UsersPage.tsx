@@ -1,97 +1,147 @@
 import { useTranslation } from 'react-i18next'
-import { PageContainer } from '@/components/layout/PageContainer'
-import { GlassPanel } from '@/components/ui/GlassPanel'
-import { EmptyState } from '@/components/feedback/EmptyState'
-import { ErrorDisplay } from '@/components/feedback/ErrorDisplay'
-import { Spinner } from '@/components/feedback/Spinner'
+import { RefreshCw } from 'lucide-react'
+
+import { PageLayout } from '@/components/layout'
+
+import { FadeIn } from '@/components/motion'
+import { usePageTitle } from '@/hooks/usePageTitle'
+
+import { cn } from '@/lib/cn'
 import {
   isImpersonationActive,
   isImpersonationOpenMode,
   useImpersonationCandidates,
   useImpersonationStatus,
 } from '@/api/hooks/useImpersonation'
-import { UserImpersonateButton } from '../components/UserImpersonateButton'
+import { SubjectsTable } from '../components/SubjectsTable'
+import { ImpersonationStatusPanel } from '../components/ImpersonationStatusPanel'
+import { ImpersonationPolicyPanel } from '../components/ImpersonationPolicyPanel'
+import { deriveDataState } from '@/api/dataState';
+import { SubjectsOperationalBrief } from '../components/operationalbrief-r-z/SubjectsOperationalBrief';
+import { IconButton } from '@/components/ui/IconButton';
 
 /**
- * Admin Subjects page.
+ * Admin Subjects page — modern-UI, full-width cockpit for the impersonation
+ * feature. TeslaSync has no `users` table, so the impersonation target is a
+ * subject value read from active auth-session telemetry.
  *
- * Minimal list of distinct subjects that have an active session in
- * `auth_sessions`. This is the admin counterpart to the missing
- * UsersPage — TeslaSync has no `users` table, so the impersonation
- * target is a subject value selected from the auth-session telemetry
- * (a stand-in for a future `auth_subjects` table).
+ * Layout (mobile-first bento, reflows to more columns on wide screens):
+ *   1. OperationalBrief — available subjects / access mode / session status / limit.
+ *   2. Bento — subjects table (hero, xl:col-span-2) + live session status.
+ *   3. Full-width policy band explaining the security guarantees.
  *
- * This page ships unrouted because routeRegistry.ts is outside the allowed
- * files. A follow-up change will register the route. For now the
- * page is reachable only by directly importing UsersPage from
- * another bootstrap point, which keeps the impersonation feature
- * deliverable without pulling routeRegistry into a security-
- * sensitive change.
- *
- * Open mode: renders an inline placeholder explaining the feature
- * requires forward-auth, with no candidate fetch.
- *
- * Single-subject install: candidates list returns an empty array
- * (the actor is excluded), so the page surfaces an EmptyState
- * explaining there is no one to impersonate.
+ * Every data section owns its own loading / empty / error state; nothing is
+ * gated behind a single flag. All data flows through the impersonation hooks
+ * (GET /admin/impersonate, GET /admin/impersonate/candidates).
  */
 export default function UsersPage() {
   const { t } = useTranslation()
+  usePageTitle(t('impersonation.users.title', 'Subjects'))
+
   const status = useImpersonationStatus()
   const open = isImpersonationOpenMode(status.data)
   const active = isImpersonationActive(status.data)
   const candidates = useImpersonationCandidates({ enabled: !open })
+  const statusState = deriveDataState(status)
+  const candidatesState = deriveDataState(candidates)
 
   const subjects = candidates.data?.mode === 'session' ? candidates.data.candidates : []
+  const targetSubject = status.data?.mode === 'active' ? status.data.target : null
+
+  // The candidates query is disabled in open mode; treat that as "settled"
+  // so the table shows the open-mode callout rather than a stuck skeleton.
+  const subjectsLoading = !open && candidates.isLoading
+  const subjectsError = !open && candidatesState.fatalError !== null
+
+  const refreshing = status.isFetching || (!open && candidates.isFetching)
+  const onRefresh = () => {
+    void status.refetch()
+    if (!open) void candidates.refetch()
+  }
+
+  // A failed status fetch means we genuinely don't know the access mode or
+  // session state — surface "—" rather than confidently claiming the
+  // forward-auth/idle defaults the discriminated union falls through to.
+  const statusUnknown = !statusState.hasData
+
+  const accessMode = statusUnknown
+    ? null
+    : open
+      ? t('impersonation.users.kpi.modeOpen', 'Open')
+      : t('impersonation.users.kpi.modeForwardAuth', 'Forward-auth')
+
+  const sessionStatus = statusUnknown
+    ? null
+    : active
+      ? t('impersonation.users.kpi.active', 'Active')
+      : t('impersonation.users.kpi.idle', 'Idle')
+
+  const actions = (
+    <IconButton icon={<RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} aria-hidden="true" />} label={t('impersonation.users.refresh', 'Refresh')} onClick={onRefresh} disabled={refreshing} aria-label={t('impersonation.users.refresh', 'Refresh')} />
+  )
 
   return (
-    <PageContainer
+    <PageLayout
       title={t('impersonation.users.title', 'Subjects')}
       subtitle={t(
         'impersonation.users.subtitle',
         'Active subjects you can impersonate for support. Sessions are limited to 15 minutes and recorded in the audit log.',
       )}
+      secondaryActions={actions}
+      query={open ? status : [status, candidates]}
+      dataSources={[
+        { id: 'impersonation-status', label: t('impersonation.users.kpi.session', 'Session status'), query: status },
+        { id: 'impersonation-candidates', label: t('impersonation.users.kpi.available', 'Available subjects'), query: candidates, enabled: !open },
+      ]}
     >
-      <GlassPanel>
-        {open ? (
-          <div className="p-6 text-sm text-[var(--text-secondary)]" data-testid="users-page-open-mode">
-            {t(
-              'impersonation.users.openMode',
-              'Impersonation requires forward-auth mode. This install is in open mode, so per-user identity is not available.',
-            )}
-          </div>
-        ) : candidates.isLoading ? (
-          <div className="flex items-center justify-center p-8" data-testid="users-page-loading">
-            <Spinner />
-          </div>
-        ) : candidates.isError ? (
-          <ErrorDisplay error={candidates.error} onRetry={() => void candidates.refetch()} />
-        ) : subjects.length === 0 ? (
-          // no-action: there is no admin remediation for "no other subjects active" — the user must wait for someone else to sign in
-          <EmptyState
-            title={t('impersonation.users.emptyTitle', 'No other subjects')}
-            message={t(
-              'impersonation.users.emptyMessage',
-              'No other subjects have an active session right now. Sign someone else in to enable impersonation.',
-            )}
+      {/* 1 — KPI band */}
+      <FadeIn>
+        <section aria-label={t('impersonation.users.kpiLabel', 'Impersonation summary')}>
+          <SubjectsOperationalBrief
+            subjectCount={open ? 0 : candidatesState.hasData ? subjects.length : null}
+            accessMode={accessMode} sessionStatus={sessionStatus}
+            source={{
+              known: statusState.hasData && (open || candidatesState.hasData),
+              loading: !statusState.hasData && !candidatesState.hasData && (status.isLoading || subjectsLoading),
+              retained: [statusState, candidatesState].some(state => state.hasData && (state.isRefreshing || state.status === 'stale')),
+              failed: statusState.fatalError != null || (!open && candidatesState.fatalError != null),
+            }}
           />
-        ) : (
-          <ul className="divide-y divide-white/[0.06]" data-testid="users-page-list">
-            {subjects.map((c) => (
-              <li
-                key={c.subject}
-                className="flex items-center justify-between gap-4 px-4 py-3"
-                data-testid={`users-page-row-${c.subject}`}
-              >
-                <span className="text-sm text-[var(--text-primary)] font-mono break-all">
-                  {c.subject}
-                </span>
-                <UserImpersonateButton subject={c.subject} disabled={active} />
-              </li>
-            ))}
-          </ul>
-        )}
-      </GlassPanel>
-    </PageContainer>
+        </section>
+      </FadeIn>
+
+      {/* 2 — Subjects table (hero) + live session status */}
+      <FadeIn delay={0.1}>
+        <section
+          aria-label={t('impersonation.users.mainLabel', 'Subjects and session status')}
+          className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+        >
+          <div className="xl:col-span-2">
+            <SubjectsTable
+              subjects={subjects}
+              open={open}
+              active={active}
+              targetSubject={targetSubject}
+              isLoading={subjectsLoading}
+              isError={subjectsError}
+              error={candidatesState.fatalError}
+              onRetry={() => void candidates.refetch()}
+            />
+          </div>
+          <div className="xl:col-span-1">
+            <ImpersonationStatusPanel
+              status={status.data}
+              isLoading={status.isLoading}
+              isError={statusState.fatalError !== null}
+            />
+          </div>
+        </section>
+      </FadeIn>
+
+      {/* 3 — Policy / how impersonation works */}
+      <FadeIn delay={0.2}>
+        <ImpersonationPolicyPanel />
+      </FadeIn>
+    </PageLayout>
   )
 }

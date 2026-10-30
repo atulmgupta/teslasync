@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ev-dev-labs/teslasync/internal/signal"
+	signalcounter "github.com/ev-dev-labs/teslasync/internal/signal/counter"
 )
 
 // chargeStateCallRecord captures one StateReader.State invocation made by
@@ -68,6 +70,63 @@ func (f *chargeTrackingFakeState) snapshotCalls() []chargeStateCallRecord {
 
 // Compile-time guarantee.
 var _ signal.StateReader = (*chargeTrackingFakeState)(nil)
+
+func TestRecoverChargeCoords_PrefersKnownPointers(t *testing.T) {
+	tracker := &TelemetrySessionTracker{}
+	lat, lon := 37.4419, -122.1430
+	gotLat, gotLon, ok := tracker.recoverChargeCoords(
+		context.Background(),
+		7,
+		time.Date(2026, 9, 1, 14, 31, 0, 0, time.UTC),
+		&lat,
+		&lon,
+	)
+	if !ok || gotLat != lat || gotLon != lon {
+		t.Fatalf("recoverChargeCoords = (%v,%v,%v), want known pointers", gotLat, gotLon, ok)
+	}
+}
+
+func TestRecoverChargeCoords_FromStateWhenMissing(t *testing.T) {
+	tracker := &TelemetrySessionTracker{}
+	reader := &chargeTrackingFakeState{
+		stateFn: func(_ context.Context, vehicleID int64, _ time.Time) (signal.State, error) {
+			if vehicleID != 7 {
+				t.Fatalf("vehicleID = %d, want 7", vehicleID)
+			}
+			return signal.State{
+				"LocationLatitude":  37.4419,
+				"LocationLongitude": -122.1430,
+			}, nil
+		},
+	}
+	tracker.SetChargeStateReader(reader)
+	t.Cleanup(func() { tracker.SetChargeStateReader(nil) })
+
+	gotLat, gotLon, ok := tracker.recoverChargeCoords(
+		context.Background(),
+		7,
+		time.Date(2026, 9, 1, 14, 31, 0, 0, time.UTC),
+		nil,
+		nil,
+	)
+	if !ok || gotLat != 37.4419 || gotLon != -122.1430 {
+		t.Fatalf("recoverChargeCoords = (%v,%v,%v), want state snapshot", gotLat, gotLon, ok)
+	}
+}
+
+func TestFreshChargeCoordinateValueRequiresObservedTimestamp(t *testing.T) {
+	now := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	if freshChargeCoordinateValue(&signal.Value{
+		Raw:                37.5,
+		Timestamp:          now,
+		TimestampSynthetic: true,
+	}, now) {
+		t.Fatal("synthetic warmup coordinate reported fresh")
+	}
+	if !freshChargeCoordinateValue(&signal.Value{Raw: 37.5, Timestamp: now}, now) {
+		t.Fatal("observed current coordinate reported stale")
+	}
+}
 
 // TestChargeTracking_SetChargeStateReader_RoundTrip pins the wiring seam
 // installed in this prompt: SetChargeStateReader stashes the reader in
@@ -132,7 +191,7 @@ func TestChargeTracking_StartSnapshot_UsesState(t *testing.T) {
 	startTime := time.Date(2026, 4, 30, 12, 0, 0, 0, time.UTC)
 	wantSnap := signal.State{
 		"BatteryLevel":       18.0,
-		"ACChargingEnergyIn": 100.0,
+		"ACChargingEnergyIn": 100000.0,
 		"BatteryRange":       95.0,
 	}
 
@@ -185,6 +244,135 @@ func TestChargeTracking_StartSnapshot_UsesState(t *testing.T) {
 	}
 }
 
+func TestTrackedChargeEnergyDelta(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		values    []float64
+		wantDelta float64
+		wantOK    bool
+	}{
+		{
+			name:      "advancing counter",
+			values:    []float64{100000, 115000, 130500},
+			wantDelta: 30500,
+			wantOK:    true,
+		},
+		{
+			name:      "unchanged counter",
+			values:    []float64{100000, 100000},
+			wantDelta: 0,
+			wantOK:    true,
+		},
+		{
+			name:      "reset is not attributable",
+			values:    []float64{100000, 120000, 3000, 7000},
+			wantDelta: 0,
+			wantOK:    false,
+		},
+		{
+			name:      "invalid sample does not become baseline",
+			values:    []float64{math.Inf(1)},
+			wantDelta: 0,
+			wantOK:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			active := &streamingCharge{}
+			for _, value := range tt.values {
+				observeChargeEnergyCounter(active, map[string]interface{}{
+					"ACChargingEnergyIn": value,
+				})
+			}
+
+			gotDelta, gotOK := trackedChargeEnergyDelta(active)
+			if gotDelta != tt.wantDelta || gotOK != tt.wantOK {
+				t.Fatalf(
+					"trackedChargeEnergyDelta() = (%v, %v), want (%v, %v)",
+					gotDelta,
+					gotOK,
+					tt.wantDelta,
+					tt.wantOK,
+				)
+			}
+		})
+	}
+}
+
+func TestTrackCharging_ObservesEnergyOnlyPayloads(t *testing.T) {
+	t.Parallel()
+
+	const vehicleID = int64(17)
+	active := &streamingCharge{
+		VehicleID:            vehicleID,
+		EnergyCounterField:   "DCChargingEnergyIn",
+		EnergyCounterStartWh: floatPtr(100000),
+		EnergyCounterLastWh:  floatPtr(100000),
+		lastTelemetryWrite:   time.Now().UTC(),
+	}
+	tracker := &TelemetrySessionTracker{
+		activeCharges: map[int64]*streamingCharge{vehicleID: active},
+	}
+
+	tracker.trackCharging(
+		context.Background(),
+		vehicleID,
+		"",
+		map[string]interface{}{"DCChargingEnergyIn": 120000.0},
+		nil,
+		time.Now().UTC(),
+		nil,
+	)
+	tracker.trackCharging(
+		context.Background(),
+		vehicleID,
+		"",
+		map[string]interface{}{"DCChargingEnergyIn": 3000.0},
+		nil,
+		time.Now().UTC(),
+		nil,
+	)
+
+	if !active.EnergyCounterReset {
+		t.Fatal("energy-only reset was not retained by active charge")
+	}
+	if active.EnergyCounterLastWh == nil || *active.EnergyCounterLastWh != 3000 {
+		t.Fatalf("last counter = %v, want 3000", active.EnergyCounterLastWh)
+	}
+	if delta, ok := trackedChargeEnergyDelta(active); delta != 0 || ok {
+		t.Fatalf("trackedChargeEnergyDelta() = (%v, %v), want (0, false)", delta, ok)
+	}
+}
+
+func TestSnapshotChargeEnergyDelta_UsesConsistentCounter(t *testing.T) {
+	t.Parallel()
+
+	start := map[string]interface{}{
+		"ACChargingEnergyIn": 50000.0,
+		"DCChargingEnergyIn": 100000.0,
+	}
+	end := map[string]interface{}{
+		"ACChargingEnergyIn": 51000.0,
+		"DCChargingEnergyIn": 130500.0,
+	}
+
+	delta, kind, ok := snapshotChargeEnergyDelta(start, end, "DCChargingEnergyIn")
+	if !ok || kind != signalcounter.ChangeAdvanced || delta != 30500 {
+		t.Fatalf(
+			"snapshotChargeEnergyDelta() = (%v, %v, %v), want (30500, ChangeAdvanced, true)",
+			delta,
+			kind,
+			ok,
+		)
+	}
+}
+
 // TestChargeTracking_EndSnapshot_UsesState pins the end-of-session
 // enrichment contract: the StateReader is queried a SECOND time at a
 // post-StartTime anchor (the "now" at completion). Two independent
@@ -201,9 +389,9 @@ func TestChargeTracking_EndSnapshot_UsesState(t *testing.T) {
 			// Distinct payloads so the test can confirm the test-side
 			// caller plumbed each at-anchor through to the right call.
 			if at.Equal(startTime) {
-				return signal.State{"ACChargingEnergyIn": 100.0, "BatteryRange": 95.0}, nil
+				return signal.State{"ACChargingEnergyIn": 100000.0, "BatteryRange": 95.0}, nil
 			}
-			return signal.State{"ACChargingEnergyIn": 130.5, "BatteryRange": 215.0}, nil
+			return signal.State{"ACChargingEnergyIn": 130500.0, "BatteryRange": 215.0}, nil
 		},
 	}
 	tracker := &TelemetrySessionTracker{}
@@ -247,8 +435,8 @@ func TestChargeTracking_EndSnapshot_UsesState(t *testing.T) {
 	// would yield a negative delta the production code drops.
 	startEnergy, _ := snapFloat(stateToLegacyMap(startSnap), "ACChargingEnergyIn")
 	endEnergy, _ := snapFloat(stateToLegacyMap(endSnap), "ACChargingEnergyIn")
-	if delta := endEnergy - startEnergy; delta != 30.5 {
-		t.Fatalf("energy delta from snapshots = %v, want 30.5", delta)
+	if delta := endEnergy - startEnergy; delta != 30500 {
+		t.Fatalf("energy delta from snapshots = %v, want 30500 Wh", delta)
 	}
 }
 
@@ -335,5 +523,84 @@ func TestChargeTracking_PropagatesError(t *testing.T) {
 	// (`startSnap = map[string]interface{}{}` after a logged warning).
 	if m := stateToLegacyMap(nil); m == nil || len(m) != 0 {
 		t.Fatalf("stateToLegacyMap(nil) = %v, want empty non-nil map", m)
+	}
+}
+
+func TestTrackCharging_CompleteKeepsSession(t *testing.T) {
+	const vehicleID = int64(91)
+	active := &streamingCharge{
+		SessionID:          4,
+		VehicleID:          vehicleID,
+		accumulatedSignals: map[string]interface{}{},
+		lastTelemetryWrite: time.Now().UTC(),
+	}
+	tracker := &TelemetrySessionTracker{
+		activeCharges: map[int64]*streamingCharge{vehicleID: active},
+		activeDrives:  map[int64]*streamingDrive{},
+	}
+
+	tracker.trackCharging(
+		context.Background(),
+		vehicleID,
+		"VIN",
+		map[string]interface{}{"DetailedChargeState": "Complete"},
+		nil,
+		time.Now().UTC(),
+		nil,
+	)
+	if _, ok := tracker.activeCharges[vehicleID]; !ok {
+		t.Fatal("charge session ended on Complete")
+	}
+}
+
+func TestTrackCharging_StoppedKeepsSession(t *testing.T) {
+	const vehicleID = int64(92)
+	active := &streamingCharge{
+		SessionID:          5,
+		VehicleID:          vehicleID,
+		accumulatedSignals: map[string]interface{}{},
+		lastTelemetryWrite: time.Now().UTC(),
+	}
+	tracker := &TelemetrySessionTracker{
+		activeCharges: map[int64]*streamingCharge{vehicleID: active},
+		activeDrives:  map[int64]*streamingDrive{},
+	}
+
+	tracker.trackCharging(
+		context.Background(),
+		vehicleID,
+		"VIN",
+		map[string]interface{}{"DetailedChargeState": "Stopped"},
+		nil,
+		time.Now().UTC(),
+		nil,
+	)
+	if _, ok := tracker.activeCharges[vehicleID]; !ok {
+		t.Fatal("charge session ended on Stopped")
+	}
+}
+
+func TestChargeEnergyBaselineTimeExcludesStartBatch(t *testing.T) {
+	start := time.Date(2026, 9, 5, 18, 0, 0, 0, time.UTC)
+	got := chargeEnergyBaselineTime(start)
+	if !got.Before(start) {
+		t.Fatalf("baseline %v is not before start %v", got, start)
+	}
+	if start.Sub(got) != chargeEnergyBaselineLookback {
+		t.Fatalf("lookback = %v, want %v", start.Sub(got), chargeEnergyBaselineLookback)
+	}
+	startSnap := map[string]interface{}{"DCChargingEnergyIn": 101870.0}
+	baselineSnap := map[string]interface{}{"DCChargingEnergyIn": 100000.0}
+	endSnap := map[string]interface{}{"DCChargingEnergyIn": 142620.0}
+	inclusive, _, _ := snapshotChargeEnergyDelta(startSnap, endSnap, "DCChargingEnergyIn")
+	exclusive, kind, ok := snapshotChargeEnergyDelta(baselineSnap, endSnap, "DCChargingEnergyIn")
+	if !ok || kind != signalcounter.ChangeAdvanced {
+		t.Fatalf("exclusive delta ok=%v kind=%v", ok, kind)
+	}
+	if inclusive != 40750 {
+		t.Fatalf("inclusive delta = %v, want 40750", inclusive)
+	}
+	if exclusive != 42620 {
+		t.Fatalf("exclusive delta = %v, want 42620", exclusive)
 	}
 }

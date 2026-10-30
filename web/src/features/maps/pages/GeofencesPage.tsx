@@ -1,30 +1,34 @@
 /**
- * GeofencesPage — manage geofence zones with create/edit/delete.
+ * GeofencesPage — modern-ui full-width redesign.
  *
- * Displays summary stats, staggered geofence cards with alert badges,
- * active toggles, and a modal form for creating/editing geofences.
+ * Full-bleed responsive workspace: a KPI band, an (AI-gated) Helix draft
+ * assistant, and one directory for zone controls, charging rates, and
+ * session history. Each data section owns its loading / empty / error
+ * state; a modal handles create/edit with vehicle, browser, or map-drawn
+ * location capture.
  */
 
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useId } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import {
-  MapPin, Plus, Pencil, Trash2, Globe, Ruler, Shield,
-  LogIn, LogOut, Check, X, Activity, Navigation,
+  Plus, Globe, Ruler,
+  Check, X, Navigation, RefreshCw,
 } from 'lucide-react';
 
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Badge, Button, Input, Select, Modal, Toggle, ConfirmDialog, Tabs, PinButton, EditableText } from '@/components/ui';
-import { MetricCard, BulkActionToolbar } from '@/components/data-display';
-import { Skeleton, EmptyState, Spinner, AlertBanner } from '@/components/feedback';
-import { VisuallyHidden } from '@/components/a11y';
-import { useToast } from '@/components/feedback/Toast';
-import { FadeIn, StaggerContainer, StaggerItem } from '@/components/motion';
-import { SearchInput, FilterBar, ActiveFilterChips, type FilterChipDescriptor } from '@/components/forms';
-import { useFilteredList } from '@/hooks/useFilteredList';
+import { PageLayout, LayoutCard } from '@/components/layout';
+import { FormSection } from '@/components/forms';
+import { deriveDataState } from '@/api/dataState';
+import {
+  GlassPanel, Button, Input, Select, Modal, Toggle, ConfirmDialog,
+  Tabs, PanelTitle, Caption, HelperText, Icon,
+} from '@/components/ui';
+import { AlertBanner, useToast } from '@/components/feedback';
+import { MapsOperationalBrief } from '../components/operationalbrief-all/MapsOperationalBrief';
+import { FadeIn } from '@/components/motion';
 import { useDirtyForm } from '@/hooks/useDirtyForm';
 import { useConfirm } from '@/hooks/useConfirm';
-import { useBulkSelection } from '@/hooks/useBulkSelection';
+import { useAiEnabled } from '@/hooks/useAiEnabled';
 import { useBulkGeofencesDelete } from '@/api/hooks/useLocations';
 import {
   MapContainer,
@@ -36,24 +40,29 @@ import {
 } from '@/components/maps';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { useVehicles } from '@/api/hooks/useVehicles';
-import { usePinned } from '@/api/hooks/usePinned';
-import { fmtNumber } from '@/lib/numberFormat';
+import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
+
 import { cn } from '@/lib/cn';
 import { request } from '@/api/client';
 import type { Geofence } from '@/types/location';
-import type { Position } from '@/api/types';
-import { AISuggestNewGeofences } from '@/components/ai/AISuggestNewGeofences';
+import type { Geofence as ApiGeofence, Position, VisitedPlaceCandidate } from '@/api/types';
+import { AISuggestNewGeofences } from '@/components/ai';
+import { ChargingPlacesWorkspace } from '@/features/maps/components/charging-places';
+import { useVisitedPlaceCandidates, resolveSavedPlaceName } from '@/api/hooks/useLocations';
+import {
+  GEOFENCE_CATEGORY_LABELS,
+  GEOFENCE_CATEGORY_VALUES,
+} from '../geofenceCategories';
 import {
   geofenceFormSchema,
   toGeofencePayload,
   type GeofenceFormData,
-  type GeofenceAlertType,
+  type GeofencePayload,
 } from '../schemas/geofence';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-type AlertType = GeofenceAlertType;
 type LocationSource = 'vehicle' | 'browser' | 'map';
 
 interface ReverseGeocodeResult {
@@ -70,51 +79,53 @@ const EMPTY_FORM: GeofenceFormData = {
   latitude: '',
   longitude: '',
   radius: '100',
-  alertType: 'both',
-  enabled: true,
+  category: 'custom',
 };
 
-const ALERT_OPTIONS = [
-  { value: 'entry', label: 'Entry Only' },
-  { value: 'exit', label: 'Exit Only' },
-  { value: 'both', label: 'Entry & Exit' },
-  { value: 'none', label: 'None' },
-];
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function getAlertType(g: Geofence): AlertType {
-  if (g.alertOnEntry && g.alertOnExit) return 'both';
-  if (g.alertOnEntry) return 'entry';
-  if (g.alertOnExit) return 'exit';
-  return 'none';
-}
-
-function alertBadgeVariant(type: AlertType): 'success' | 'warning' | 'info' | 'neutral' {
-  switch (type) {
-    case 'both': return 'success';
-    case 'entry': return 'info';
-    case 'exit': return 'warning';
-    default: return 'neutral';
+/**
+ * Robustly detect a W3C Geolocation error.
+ *
+ * `getCurrentPosition`'s error callback yields a `GeolocationPositionError`
+ * (numeric `code`: 1=denied, 2=unavailable, 3=timeout). We cannot rely on the
+ * `GeolocationPositionError` constructor existing as a runtime global — it is
+ * absent in insecure contexts, some test environments (jsdom), and older
+ * browsers that only exposed the legacy `PositionError` name — so a bare
+ * `instanceof` inside the catch block would itself throw. Prefer the
+ * constructor when present, then fall back to duck-typing the numeric `code`.
+ */
+function isGeolocationError(err: unknown): boolean {
+  if (
+    typeof GeolocationPositionError !== 'undefined' &&
+    err instanceof GeolocationPositionError
+  ) {
+    return true;
   }
-}
-
-function alertBadgeLabel(type: AlertType, t: (k: string) => string): string {
-  switch (type) {
-    case 'both': return t('Entry & Exit');
-    case 'entry': return t('Entry');
-    case 'exit': return t('Exit');
-    default: return t('None');
-  }
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code: unknown }).code === 'number'
+  );
 }
 
 // ─── Page ────────────────────────────────────────────────────────────────────
 
 export default function GeofencesPage() {
+  const { fmtScientificNumber } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('Geofences'));
+  usePageTitle(t('geofences.title', 'Geofences'));
   const queryClient = useQueryClient();
   const toast = useToast();
+  const locationTabsId = useId();
+
+  // The Helix draft assistant is an AI surface — gate the whole section
+  // (input + card) on the feature flag so nothing leaks into the DOM in
+  // ai_mode='off' (ADR-015). withAiFeature already null-guards the card;
+  // gating here also hides the location picker that feeds it.
+  const aiEnabled = useAiEnabled('suggest-new-geofences');
 
   // ─── State ───────────────────────────────────────────────────────────────
 
@@ -124,11 +135,9 @@ export default function GeofencesPage() {
   const [initialForm, setInitialForm] = useState<GeofenceFormData>(EMPTY_FORM);
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof GeofenceFormData, string>>>({});
   const [formError, setFormError] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<Geofence | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ApiGeofence | null>(null);
   const [locationSource, setLocationSource] = useState<LocationSource>('vehicle');
-  const [selectedVehicleId, setSelectedVehicleId] = useState<number>(0);
   const [locationLoading, setLocationLoading] = useState(false);
-  const [search, setSearch] = useState('');
   // The AI geofence suggestion panel needs a candidate visited-location ID.
   // We expose
   // a small numeric input so the user can paste the ID copied from
@@ -137,16 +146,15 @@ export default function GeofencesPage() {
   // mode user never sees it (the AI panel itself is gated by
   // withAiFeature).
   const [aiLocationIdRaw, setAiLocationIdRaw] = useState('');
+  const [reviewCandidate, setReviewCandidate] = useState<VisitedPlaceCandidate | null>(null);
+  const [chargingPlace, setChargingPlace] = useState(false);
+  const [initialChargingPlace, setInitialChargingPlace] = useState(false);
+  const candidateQuery = useVisitedPlaceCandidates();
   const aiLocationId = useMemo(() => {
     const parsed = parseInt(aiLocationIdRaw, 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   }, [aiLocationIdRaw]);
 
-  // Bulk selection keys off geofence ids and clears when the filtered list
-  // changes so users don't carry stale selections.
-  // The frontend Geofence type carries id as string (legacy) but the
-  // backend bulk endpoint expects int64s — we convert at the call site.
-  const sel = useBulkSelection<string>();
   const bulkDelete = useBulkGeofencesDelete();
 
   // Dirty when the modal is open AND the form diverges from the initial
@@ -159,81 +167,73 @@ export default function GeofencesPage() {
       form.latitude !== initialForm.latitude ||
       form.longitude !== initialForm.longitude ||
       form.radius !== initialForm.radius ||
-      form.alertType !== initialForm.alertType ||
-      form.enabled !== initialForm.enabled
+      form.category !== initialForm.category ||
+      chargingPlace !== initialChargingPlace
     );
-  }, [modalOpen, form, initialForm]);
+  }, [modalOpen, form, initialForm, chargingPlace, initialChargingPlace]);
 
   const dirtyForm = useDirtyForm(isFormDirty);
   const { confirm: confirmDiscard, dialogProps: discardDialogProps } = useConfirm();
 
   // ─── Data fetching ───────────────────────────────────────────────────────
 
-  const { data: geofences, isLoading, error } = useQuery({
+  const geofencesQuery = useQuery({
     queryKey: ['geofences'],
-    queryFn: () => request<Geofence[]>('/geofences'),
+    queryFn: ({ signal }) => request<Geofence[]>('/geofences', { signal }),
   });
+  const geofences = geofencesQuery.data;
+  const geofencesState = deriveDataState(geofencesQuery);
+  const isLoading = geofencesQuery.isLoading && !geofencesState.hasData;
 
-  const { data: vehicles } = useVehicles();
+  const {
+    vehicleId,
+    vehicles,
+    setVehicleId,
+  } = useSelectedVehicle();
+  const selectedVehicleId = vehicleId ?? 0;
 
   const createMut = useMutation({
-    mutationFn: (body: Omit<Geofence, 'id' | 'createdAt'>) =>
-      request<Geofence>('/geofences', { method: 'POST', body: JSON.stringify(body) }),
+    networkMode: 'always',
+    // origin/needsReview are server-managed (defaulted on create, untouched
+    // on update) — the write form never submits them; only the fields the
+    // backend's geofenceCreateRequest actually declares belong here.
+    mutationFn: (body: GeofencePayload & { is_charging_location?: boolean }) =>
+      request<Geofence>('/geofences', { method: 'POST', requiresLiveMode: true, body: JSON.stringify(body) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['geofences'] });
-      toast.success(t('Geofence created'));
+      toast.success(t('geofences.toastCreated', 'Geofence created'));
       closeModal();
     },
-    onError: (err: Error) => toast.error(t('Failed to create geofence'), err.message),
+    onError: (err: Error) => toast.error(t('geofences.toastCreateError', 'Failed to create geofence'), err.message),
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: Omit<Geofence, 'id' | 'createdAt'> }) =>
-      request<Geofence>(`/geofences/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+    networkMode: 'always',
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: GeofencePayload;
+    }) => request<Geofence>(`/geofences/${id}`, { method: 'PUT', requiresLiveMode: true, body: JSON.stringify(body) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['geofences'] });
-      toast.success(t('Geofence updated'));
+      toast.success(t('geofences.toastUpdated', 'Geofence updated'));
       closeModal();
     },
-    onError: (err: Error) => toast.error(t('Failed to update geofence'), err.message),
+    onError: (err: Error) => toast.error(t('geofences.toastUpdateError', 'Failed to update geofence'), err.message),
   });
 
   const deleteMut = useMutation({
+    networkMode: 'always',
     mutationFn: (id: string) =>
-      request<void>(`/geofences/${id}`, { method: 'DELETE' }),
+      request<void>(`/geofences/${id}`, { method: 'DELETE', requiresLiveMode: true }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['geofences'] });
-      toast.success(t('Geofence deleted'));
+      toast.success(t('geofences.toastDeleted', 'Geofence deleted'));
       setDeleteTarget(null);
     },
-    onError: (err: Error) => toast.error(t('Failed to delete geofence'), err.message),
-  });
-
-  const toggleMut = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      request<Geofence>(`/geofences/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ enabled }),
-      }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['geofences'] }),
-    onError: (err: Error) => toast.error(t('Failed to toggle geofence'), err.message),
-  });
-
-  // Inline rename sends a full merged payload rather than a partial `{ name }`
-  // so the backend's PUT semantics
-  // are unambiguous regardless of whether it does field-level merge.
-  // Errors are surfaced inline by EditableText, so no toast here.
-  const renameMut = useMutation({
-    mutationFn: ({ g, name }: { g: Geofence; name: string }) => {
-      const { id: _id, createdAt: _createdAt, ...rest } = g;
-      void _id;
-      void _createdAt;
-      return request<Geofence>(`/geofences/${g.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ ...rest, name }),
-      });
-    },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['geofences'] }),
+    onError: (err: Error) => toast.error(t('geofences.toastDeleteError', 'Failed to delete geofence'), err.message),
   });
 
   // ─── Computed stats ──────────────────────────────────────────────────────
@@ -242,70 +242,52 @@ export default function GeofencesPage() {
     const list = geofences ?? [];
     return {
       total: list.length,
-      active: list.filter((g) => g.enabled).length,
-      entryAlerts: list.filter((g) => g.alertOnEntry).length,
-      exitAlerts: list.filter((g) => g.alertOnExit).length,
+      reviewed: list.filter((g) => !g.needsReview).length,
+      pending: list.filter((g) => g.needsReview).length,
     };
   }, [geofences]);
-
-  const geofenceSearchFields = useMemo(
-    () => ['name'] as const satisfies ReadonlyArray<keyof Geofence>,
-    [],
-  );
-  const filteredGeofences = useFilteredList(geofences, search, geofenceSearchFields);
-  const { data: geofencePins = [] } = usePinned('geofence');
-  const sortedGeofences = useMemo(() => {
-    if (geofencePins.length === 0) return filteredGeofences;
-    const order = new Map<string, number>();
-    geofencePins.forEach((p) => order.set(String(p.item_id), p.position));
-    return [...filteredGeofences].sort((a, b) => {
-      const ap = order.get(String(a.id));
-      const bp = order.get(String(b.id));
-      if (ap != null && bp != null) return ap - bp;
-      if (ap != null) return -1;
-      if (bp != null) return 1;
-      return 0;
-    });
-  }, [filteredGeofences, geofencePins]);
+  const candidateState = deriveDataState(candidateQuery, { provenance: 'historical' });
+  const briefScope = t('geofences.brief.scope', 'Saved geofences and visited candidates are independent sources; not limited to the selected vehicle.');
+  const briefMetrics = [
+    { metricId: 'count', occurrenceId: 'geofences-total', rawValue: geofencesState.hasData ? stats.total : null, label: t('geofences.totalGeofences', 'Total geofences'), description: briefScope },
+    { metricId: 'count', occurrenceId: 'geofences-reviewed', rawValue: geofencesState.hasData ? stats.reviewed : null, label: t('geofences.visits.reviewedPlaces', 'Reviewed places'), description: t('geofences.brief.reviewed', 'Saved places not flagged as needing review.') },
+    { metricId: 'count', occurrenceId: 'geofences-pending', rawValue: geofencesState.hasData ? stats.pending : null, label: t('geofences.visits.pending', 'Awaiting review'), description: t('geofences.brief.pending', 'Saved places flagged as needing review.') },
+    { metricId: 'count', occurrenceId: 'geofences-candidates', rawValue: candidateQuery.data?.length, label: t('geofences.visits.candidates', 'Visited candidates'), description: t('geofences.brief.candidates', 'Returned visited-place candidates; separate from saved geofence totals.') },
+  ] as const;
 
   // ─── Drawer integration ──────────────────────────────────────────────────
+
+  const draftCoordinates = useMemo<[number, number] | null>(() => {
+    const lat = form.latitude.trim() ? Number(form.latitude) : NaN;
+    const lng = form.longitude.trim() ? Number(form.longitude) : NaN;
+    return Number.isFinite(lat) && Number.isFinite(lng) &&
+      lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+      ? [lat, lng]
+      : null;
+  }, [form.latitude, form.longitude]);
 
   /* Center the picker map on the form's current coords or fall back to
      the first existing geofence so users have spatial context. */
   const mapPickerCenter = useMemo<[number, number]>(() => {
-    const lat = parseFloat(form.latitude);
-    const lng = parseFloat(form.longitude);
-    if (!Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0)) {
-      return [lat, lng];
-    }
+    if (draftCoordinates) return draftCoordinates;
     const first = (geofences ?? [])[0];
-    if (first && first.latitude != null && first.longitude != null) {
+    if (first && Number.isFinite(first.latitude) && Number.isFinite(first.longitude)) {
       return [first.latitude, first.longitude];
     }
     return [37.7749, -122.4194];
-  }, [form.latitude, form.longitude, geofences]);
+  }, [draftCoordinates, geofences]);
 
-  const mapPickerZoom = useMemo(() => {
-    const lat = parseFloat(form.latitude);
-    const lng = parseFloat(form.longitude);
-    return !Number.isNaN(lat) && !Number.isNaN(lng) && (lat !== 0 || lng !== 0) ? 15 : 11;
-  }, [form.latitude, form.longitude]);
+  const mapPickerZoom = draftCoordinates ? 15 : 11;
 
   /* Render the in-progress drawing as a draftable fence so editing works. */
   const drawerFences = useMemo<DrawableGeofence[]>(() => {
-    const lat = parseFloat(form.latitude);
-    const lng = parseFloat(form.longitude);
-    const radius = parseFloat(form.radius);
-    if (
-      Number.isNaN(lat) ||
-      Number.isNaN(lng) ||
-      Number.isNaN(radius) ||
-      (lat === 0 && lng === 0)
-    ) {
+    const radius = form.radius.trim() ? Number(form.radius) : NaN;
+    if (!draftCoordinates || !Number.isFinite(radius) || radius <= 0) {
       return [];
     }
+    const [lat, lng] = draftCoordinates;
     return [{ id: 'draft', lat, lng, radius, name: form.name || undefined }];
-  }, [form.latitude, form.longitude, form.radius, form.name]);
+  }, [draftCoordinates, form.radius, form.name]);
 
   const handleDrawerCreate = useCallback((g: NewGeofence) => {
     if (g.shape !== 'circle' || g.lat == null || g.lng == null || g.radius == null) {
@@ -328,6 +310,10 @@ export default function GeofencesPage() {
     setInitialForm(EMPTY_FORM);
     setFieldErrors({});
     setFormError(null);
+    setReviewCandidate(null);
+    setChargingPlace(false);
+    setInitialChargingPlace(false);
+    setLocationLoading(false);
   }, []);
 
   /**
@@ -359,11 +345,33 @@ export default function GeofencesPage() {
 
   const openCreate = useCallback(() => {
     setEditingId(null);
+    setReviewCandidate(null);
+    setChargingPlace(false);
+    setInitialChargingPlace(false);
     setForm(EMPTY_FORM);
     setInitialForm(EMPTY_FORM);
     setFieldErrors({});
     setFormError(null);
     setLocationLoading(false);
+    setModalOpen(true);
+  }, []);
+
+  const openCandidate = useCallback((candidate: VisitedPlaceCandidate) => {
+    const next: GeofenceFormData = {
+      ...EMPTY_FORM,
+      name: candidate.name,
+      latitude: String(candidate.latitude),
+      longitude: String(candidate.longitude),
+      radius: '75',
+    };
+    setReviewCandidate(candidate);
+    setChargingPlace(candidate.charge_count > 0);
+    setInitialChargingPlace(candidate.charge_count > 0);
+    setEditingId(null);
+    setForm(next);
+    setInitialForm(next);
+    setFieldErrors({});
+    setFormError(null);
     setModalOpen(true);
   }, []);
 
@@ -379,10 +387,12 @@ export default function GeofencesPage() {
         latitude: String(draft.latitude),
         longitude: String(draft.longitude),
         radius: String(Math.round(draft.radius)),
-        alertType: EMPTY_FORM.alertType,
-        enabled: EMPTY_FORM.enabled,
+        category: EMPTY_FORM.category,
       };
       setEditingId(null);
+      setReviewCandidate(null);
+      setChargingPlace(false);
+      setInitialChargingPlace(false);
       setForm(next);
       setInitialForm(EMPTY_FORM);
       setFieldErrors({});
@@ -393,15 +403,17 @@ export default function GeofencesPage() {
     [],
   );
 
-  const openEdit = useCallback((g: Geofence) => {
-    setEditingId(g.id);
+  const openEdit = useCallback((g: ApiGeofence) => {
+    setEditingId(String(g.id));
+    setReviewCandidate(null);
+    setChargingPlace(false);
+    setInitialChargingPlace(false);
     const next: GeofenceFormData = {
       name: g.name,
       latitude: String(g.latitude),
       longitude: String(g.longitude),
       radius: String(g.radius),
-      alertType: getAlertType(g),
-      enabled: g.enabled,
+      category: g.category ?? 'custom',
     };
     setForm(next);
     setInitialForm(next);
@@ -411,13 +423,15 @@ export default function GeofencesPage() {
   }, []);
 
   const reverseGeocode = useCallback(async (lat: number, lon: number): Promise<string> => {
+    const savedName = await resolveSavedPlaceName(lat, lon);
+    if (savedName) return savedName;
     try {
       const res = await request<ReverseGeocodeResult>(`/geocode/reverse?lat=${lat}&lon=${lon}`);
-      return res.display_name || `${fmtNumber(lat, 4)}, ${fmtNumber(lon, 4)}`;
+      return res.display_name || `${fmtScientificNumber(lat, 4)}, ${fmtScientificNumber(lon, 4)}`;
     } catch {
-      return `${fmtNumber(lat, 4)}, ${fmtNumber(lon, 4)}`;
+      return `${fmtScientificNumber(lat, 4)}, ${fmtScientificNumber(lon, 4)}`;
     }
-  }, []);
+  }, [fmtScientificNumber]);
 
   const handleGetLocation = useCallback(async () => {
     setLocationLoading(true);
@@ -442,7 +456,16 @@ export default function GeofencesPage() {
         lat = positions[0].latitude;
         lon = positions[0].longitude;
       } else {
-        // Browser geolocation
+        // Browser geolocation — guard against environments (insecure
+        // contexts, unsupported browsers) where the API is absent so the user
+        // sees a friendly message instead of a raw TypeError.
+        if (typeof navigator === 'undefined' || !navigator.geolocation) {
+          toast.error(
+            t('geofences.geolocationUnsupported', 'Geolocation is not supported by this browser'),
+          );
+          setLocationLoading(false);
+          return;
+        }
         const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, {
             enableHighAccuracy: true,
@@ -461,7 +484,7 @@ export default function GeofencesPage() {
         longitude: String(lon),
       }));
     } catch (err) {
-      const message = err instanceof GeolocationPositionError
+      const message = isGeolocationError(err)
         ? t('geofences.locationDenied', 'Location access denied')
         : err instanceof Error
           ? err.message
@@ -486,13 +509,13 @@ export default function GeofencesPage() {
       return;
     }
     setFieldErrors({});
-    const payload = { ...toGeofencePayload(parsed.data), costPerKwh: null };
+    const payload = toGeofencePayload(parsed.data);
     if (editingId) {
       updateMut.mutate({ id: editingId, body: payload });
     } else {
-      createMut.mutate(payload);
+      createMut.mutate({ ...payload, is_charging_location: chargingPlace });
     }
-  }, [form, editingId, createMut, updateMut, t]);
+  }, [form, editingId, createMut, updateMut, t, chargingPlace]);
 
   // Submit-disable heuristic: avoid disabling the button on type errors
   // alone — let the zod parse drive the actual error display. Just block
@@ -508,287 +531,143 @@ export default function GeofencesPage() {
   // ─── Render ──────────────────────────────────────────────────────────────
 
   return (
-    <PageContainer
-      title={t('Geofences')}
-      subtitle={t('Define locations for contextual tracking and automation')}
-      loading={isLoading}
-      error={error as Error | null}
-      actions={
-        <Button variant="primary" icon={<Plus className="h-4 w-4" />} onClick={openCreate}>
-          {t('Add Geofence')}
+    <PageLayout
+      title={t('geofences.title', 'Geofences')}
+      subtitle={t('geofences.subtitle', 'Define locations for contextual tracking and automation')}
+      query={geofencesQuery}
+      dataSources={[
+        { id: 'geofences', label: t('geofences.title', 'Geofences'), query: geofencesQuery },
+        { id: 'candidates', label: t('geofences.visits.candidates', 'Visited candidates'), query: candidateQuery },
+      ]}
+      secondaryActions={
+        <Button
+          variant="ghost"
+          onClick={() => geofencesQuery.refetch()}
+          aria-label={t('common.refresh', 'Refresh')}
+          className="min-h-11 min-w-11 md:min-h-0 md:min-w-0"
+        >
+          <Icon
+            icon={RefreshCw}
+            className={cn(geofencesQuery.isFetching && 'animate-spin')}
+          />
+        </Button>
+      }
+      primaryAction={
+        <Button
+          variant="primary"
+          icon={<Icon icon={Plus} />}
+          onClick={openCreate}
+          className="min-h-11 md:min-h-0"
+          wrapLabel
+        >
+          {t('geofences.addGeofence', 'Add geofence')}
         </Button>
       }
     >
-      {/* Summary Stats */}
-      {!isLoading && (
-        <FadeIn>
-          <GlassPanel className="mb-6 grid grid-cols-2 gap-4 p-5 sm:grid-cols-4">
-            {geofences && geofences.length > 0 ? (
-              <>
-                <MetricCard
-                  label={t('Total Geofences')}
-                  value={stats.total}
-                  icon={<MapPin className="h-4 w-4" />}
-                  color="purple"
-                />
-                <MetricCard
-                  label={t('Active')}
-                  value={stats.active}
-                  icon={<Check className="h-4 w-4" />}
-                  color="green"
-                />
-                <MetricCard
-                  label={t('Entry Alerts')}
-                  value={stats.entryAlerts}
-                  icon={<LogIn className="h-4 w-4" />}
-                  color="cyan"
-                />
-                <MetricCard
-                  label={t('Exit Alerts')}
-                  value={stats.exitAlerts}
-                  icon={<LogOut className="h-4 w-4" />}
-                  color="amber"
-                />
-              </>
-            ) : (
-              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                icon={<Activity className="h-8 w-8 opacity-20" />}
-                message={t('common.noData', 'No data available')}
-                className="col-span-full py-8"
-              />
-            )}
-          </GlassPanel>
-        </FadeIn>
-      )}
-
-      {/* Loading skeleton */}
-      {isLoading && (
-        <GlassPanel className="space-y-4 p-5">
-          <Skeleton height={24} />
-          <Skeleton height={80} />
-          <Skeleton height={80} />
-          <Skeleton height={80} />
-        </GlassPanel>
-      )}
-
-      {/* The AISuggestNewGeofences component is wrapped with
-          withAiFeature('suggest-new-geofences', …) so the wrapper
-          renders nothing in off mode (ADR-015 §I5). Off-mode users
-          see no surrounding chrome — the wrapper is `null` and the
-          flow shows the geofence list directly under the metric
-          row, exactly as before this AI section. */}
-      {!isLoading && (
-        <FadeIn>
-          <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:gap-3">
-            <Input
-              type="number"
-              min={1}
-              value={aiLocationIdRaw}
-              onChange={(e) => setAiLocationIdRaw(e.target.value)}
-              label={t(
-                'geofences.aiSuggest.pickLocation',
-                'Pick a visited location to draft a geofence around',
-              )}
-              placeholder="501"
-              className="sm:max-w-xs"
-            />
-          </div>
-          <div className="mb-6">
-            <AISuggestNewGeofences
-              locationId={aiLocationId}
-              onApplyDraft={applyAiDraftToForm}
-            />
-          </div>
-        </FadeIn>
-      )}
-
-      {/* Geofence List */}
-      {!isLoading && (
-        <StaggerContainer className="space-y-3">
-          <StaggerItem>
-            <BulkActionToolbar
-              selectedIds={Array.from(sel.selectedIds)}
-              total={sortedGeofences.length}
-              onClear={sel.clear}
-              itemNoun={{
-                one: t('geofences.noun.one', 'geofence'),
-                other: t('geofences.noun.other', 'geofences'),
-              }}
-              actions={[
-                {
-                  id: 'delete',
-                  label: t('geofences.bulk.delete', 'Delete'),
-                  variant: 'danger',
-                  icon: <Trash2 className="h-4 w-4" />,
-                  confirm: {
-                    title: t('geofences.bulk.deleteConfirm.title', 'Delete geofences?'),
-                    description: t(
-                      'geofences.bulk.deleteConfirm.body',
-                      'Selected geofences will be removed permanently. Linked alert rules and automations will continue to reference their old IDs.',
-                    ),
-                    confirmLabel: t('common.delete', 'Delete'),
-                  },
-                  onClick: async (ids) => {
-                    await bulkDelete.mutateAsync(ids.map((i) => Number(i)));
-                    sel.clear();
-                  },
-                },
-              ]}
-            />
-          </StaggerItem>
-          {geofences && geofences.length > 0 && (
-            <StaggerItem>
-              <FilterBar>
-                <SearchInput
-                  value={search}
-                  onChange={setSearch}
-                  placeholder={t('geofences.searchPlaceholder', 'Search by name…')}
-                  className="w-full sm:w-72"
-                  historyScope="geofences"
-                />
-              </FilterBar>
-              <ActiveFilterChips
-                className="mt-2"
-                filters={
-                  (search
-                    ? [
-                        {
-                          key: 'q',
-                          label: t('geofences.filterLabel.search', 'Search'),
-                          value: search,
-                          onRemove: () => setSearch(''),
-                        } satisfies FilterChipDescriptor,
-                      ]
-                    : []) as readonly FilterChipDescriptor[]
-                }
-                onClearAll={() => setSearch('')}
-              />
-            </StaggerItem>
-          )}
-          {filteredGeofences.length > 0 ? (
-            <>
-              {sortedGeofences.map((g) => (
-                <StaggerItem key={g.id}>
-                  <GlassPanel
-                    hover
-                    glow="purple"
-                    className={cn(
-                      'flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between',
-                    )}
-                  >
-                    {/* Left: info */}
-                    <div className="flex items-start gap-4">
-                      <label className="flex items-center pt-1.5">
-                        <VisuallyHidden>
-                          {t('geofences.selectGeofence', 'Select geofence {{name}}', { name: g.name })}
-                        </VisuallyHidden>
-                        <input
-                          type="checkbox"
-                          checked={sel.isSelected(g.id)}
-                          onChange={() => sel.toggle(g.id)}
-                          className="h-4 w-4 cursor-pointer rounded border-[var(--border-strong)] bg-transparent"
-                          aria-label={t('geofences.selectGeofence', 'Select geofence {{name}}', { name: g.name })}
-                        />
-                      </label>
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-2)]">
-                        <MapPin className="h-5 w-5 text-[var(--text-muted)]" />
-                      </div>
-
-                      <div className="min-w-0">
-                        <div className="mb-1 flex flex-wrap items-center gap-2">
-                          <EditableText
-                            value={g.name}
-                            variant="heading"
-                            ariaLabel={t('editableText.rename.geofence', 'Rename geofence {{name}}', { name: g.name })}
-                            maxLength={120}
-                            validate={(next) =>
-                              next.length > 120
-                                ? t('geofences.error.nameTooLong', 'Max 120 characters')
-                                : null
-                            }
-                            onSave={async (next) => {
-                              await renameMut.mutateAsync({ g, name: next });
-                            }}
-                          />
-                          <Badge variant={g.enabled ? 'success' : 'neutral'} size="sm">
-                            {g.enabled ? t('Active') : t('Inactive')}
-                          </Badge>
-                          <Badge variant={alertBadgeVariant(getAlertType(g))} size="sm">
-                            {alertBadgeLabel(getAlertType(g), t)}
-                          </Badge>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]">
-                          <span className="flex items-center gap-1 font-mono">
-                            <Globe className="h-3 w-3" />
-                            {fmtNumber(g.latitude ?? 0, 6)}, {fmtNumber(g.longitude ?? 0, 6)}
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Ruler className="h-3 w-3" />
-                            {g.radius}{t('m')}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Right: actions */}
-                    <div className="flex shrink-0 items-center gap-2">
-                      <PinButton itemType="geofence" itemId={g.id} size="sm" />
-                      <Toggle
-                        checked={g.enabled}
-                        onChange={(checked) => toggleMut.mutate({ id: g.id, enabled: checked })}
-                        size="sm"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon={<Pencil className="h-4 w-4" />}
-                        onClick={() => openEdit(g)}
-                      />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        icon={<Trash2 className="h-4 w-4" />}
-                        onClick={() => setDeleteTarget(g)}
-                      />
-                    </div>
-                  </GlassPanel>
-                </StaggerItem>
-              ))}
-            </>
-          ) : geofences && geofences.length > 0 ? (
-            <EmptyState
-              icon={<Activity className="h-8 w-8 opacity-20" />}
-              message={t('geofences.noMatches', 'No geofences match your search.')}
-              className="py-8"
-              action={{ label: t('Clear search'), onClick: () => setSearch('') }}
-            />
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-              icon={<Activity className="h-8 w-8 opacity-20" />}
-              message={t('common.noData', 'No data available')}
-              className="py-8"
-            />
-          )}
-        </StaggerContainer>
-      )}
-
-      {/* Empty state */}
-      {!isLoading && geofences && geofences.length === 0 && (
-        <EmptyState
-          icon={<Shield className="h-12 w-12" />}
-          title={t('No geofences defined')}
-          message={t('Add a geofence to track when your vehicle arrives or leaves a location.')}
-          action={{ label: t('Add Geofence'), onClick: openCreate }}
+      {/* 1 — KPI band remains visible with source-aware unknown values. */}
+      <FadeIn>
+        <MapsOperationalBrief
+          title={t('geofences.summaryAria', 'Geofence summary')}
+          description={t('geofences.brief.description', 'Review saved boundaries and the independent visited-place queue before changing a zone.')}
+          scope={briefScope}
+          metrics={briefMetrics}
+          sources={[{ label: t('geofences.title', 'Geofences'), state: geofencesState }, { label: t('geofences.visits.candidates', 'Visited candidates'), state: candidateState }]}
+          loading={isLoading}
         />
+      </FadeIn>
+
+      {/* 2 — Helix draft assistant. Whole section gated on the AI feature flag
+          so no AI surface (input included) leaks into the DOM in off mode. */}
+      {aiEnabled && (
+        <FadeIn delay={0.1}>
+          <section
+            aria-label={t('geofences.aiSuggest.title', 'Suggest a geofence for this location')}
+            className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+          >
+            <LayoutCard title={t('geofences.aiSuggest.badge', 'Helix')}>
+              <Select
+                value={aiLocationIdRaw}
+                onChange={(e) => setAiLocationIdRaw(e.target.value)}
+                label={t(
+                  'geofences.aiSuggest.pickLocation',
+                  'Pick a visited location to draft a geofence around',
+                )}
+                options={[
+                  { value: '', label: t('geofences.visits.select', 'Select a visited place') },
+                  ...(candidateQuery.data ?? []).filter((item) => item.name.trim()).map((item) => ({
+                    value: String(item.id),
+                    label: item.name || `${fmtScientificNumber(item.latitude, 4)}, ${fmtScientificNumber(item.longitude, 4)}`,
+                  })),
+                ]}
+              />
+              <Caption>
+                {t(
+                  'geofences.aiSuggest.selectHint',
+                  'Choose a visited location to propose a zone; review the draft before saving.',
+                )}
+              </Caption>
+            </LayoutCard>
+            <div className="xl:col-span-2">
+              <AISuggestNewGeofences
+                locationId={aiLocationId}
+                onApplyDraft={applyAiDraftToForm}
+              />
+            </div>
+          </section>
+        </FadeIn>
       )}
+
+      {/* 3 — One directory for geofence boundaries, alert controls, charging
+          pricing, and session history. */}
+      <FadeIn delay={0.2}>
+        <section
+          aria-label={t(
+            'chargingPlaces.workspace.unifiedAria',
+            'Places and charging zones',
+          )}
+        >
+          <ChargingPlacesWorkspace
+            onReviewCandidate={openCandidate}
+            onSelectForTemplate={aiEnabled ? (id) => setAiLocationIdRaw(String(id)) : undefined}
+            onAdd={openCreate}
+            onEdit={openEdit}
+            onDelete={setDeleteTarget}
+            onBulkDelete={(places) => bulkDelete.mutateAsync(places.map((place) => place.id))}
+            deletePending={bulkDelete.isPending}
+          />
+        </section>
+      </FadeIn>
 
       {/* Create / Edit Modal */}
       <Modal
         open={modalOpen}
         onClose={handleRequestClose}
-        title={editingId ? t('Edit Geofence') : t('Create Geofence')}
+        title={editingId ? t('geofences.editTitle', 'Edit geofence') : t('geofences.createTitle', 'Create geofence')}
         size="md"
+        footer={
+          <div className="flex flex-wrap justify-end gap-3">
+            <Button
+              variant="secondary"
+              onClick={handleRequestClose}
+              icon={<Icon icon={X} />}
+              className="min-h-11 md:min-h-0"
+              wrapLabel
+            >
+              {t('common.cancel', 'Cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleSubmit}
+              disabled={!hasMinimalInput || isSaving}
+              loading={isSaving}
+              icon={<Icon icon={Check} />}
+              className="min-h-11 md:min-h-0"
+              wrapLabel
+            >
+              {editingId ? t('common.update', 'Update') : t('common.create', 'Create')}
+            </Button>
+          </div>
+        }
       >
         <div className="space-y-4">
           {formError && (
@@ -796,47 +675,59 @@ export default function GeofencesPage() {
           )}
           {/* Use Current Location */}
           {!editingId && (
-            <GlassPanel className="space-y-3 p-4">
-              <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
-                <Navigation className="h-4 w-4" />
-                {t('geofences.useCurrentLocation', 'Use Current Location')}
-              </div>
+            <FormSection title={t('geofences.useCurrentLocation', 'Use current location')}>
 
               <Tabs
                 tabs={[
-                  { key: 'vehicle', label: `🚗 ${t('geofences.vehicle', 'Vehicle')}` },
-                  { key: 'browser', label: `📱 ${t('geofences.browser', 'Browser')}` },
-                  { key: 'map', label: `🗺️ ${t('geofences.drawOnMap', 'Draw on map')}` },
+                  { key: 'vehicle', label: t('geofences.vehicle', 'Vehicle') },
+                  { key: 'browser', label: t('geofences.browser', 'Browser') },
+                  { key: 'map', label: t('geofences.drawOnMap', 'Draw on map') },
                 ]}
                 activeTab={locationSource}
                 onChange={(key) => setLocationSource(key as LocationSource)}
+                idBase={locationTabsId}
+                ariaLabel={t('geofences.useCurrentLocation', 'Use current location')}
               />
 
+              <div
+                id={`${locationTabsId}-panel-${locationSource}`}
+                role="tabpanel"
+                aria-labelledby={`${locationTabsId}-tab-${locationSource}`}
+                className="min-w-0 space-y-3"
+              >
               {locationSource === 'vehicle' && (
                 <Select
-                  label={t('geofences.selectVehicle', 'Select Vehicle')}
+                  label={t('geofences.selectVehicle', 'Select vehicle')}
                   options={[
-                    { value: '0', label: t('geofences.chooseVehicle', '— Choose vehicle —') },
-                    ...(vehicles ?? []).map((v) => ({
+                    ...(vehicles.length === 0
+                      ? [{
+                          value: '0',
+                          label: t('geofences.chooseVehicle', '— Choose vehicle —'),
+                        }]
+                      : []),
+                    ...vehicles.map((v) => ({
                       value: String(v.id),
                       label: v.display_name || v.vin,
                     })),
                   ]}
                   value={String(selectedVehicleId)}
-                  onChange={(e) => setSelectedVehicleId(Number(e.target.value))}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setVehicleId(Number.isInteger(next) && next > 0 ? next : null);
+                  }}
                 />
               )}
 
               {locationSource === 'map' ? (
                 <div className="space-y-2">
-                  <p className="text-xs text-[var(--text-muted)]">
+                  <HelperText>
                     {t(
                       'geofences.drawHint',
                       'Click the circle tool, then click and drag on the map to draw a fence.',
                     )}
-                  </p>
+                  </HelperText>
                   <div
-                    className="h-64 w-full overflow-hidden rounded-lg border border-white/[0.08]"
+                    className="h-64 w-full overflow-hidden rounded-panel border border-[var(--border-default)]"
                     role="application"
                     aria-label={t('geofences.drawerLabel', 'Geofence drawing map')}
                   >
@@ -860,89 +751,102 @@ export default function GeofencesPage() {
                 <Button
                   variant="secondary"
                   size="sm"
-                  icon={locationLoading ? <Spinner size="sm" /> : <Navigation className="h-4 w-4" />}
+                  icon={<Icon icon={Navigation} />}
                   onClick={handleGetLocation}
                   disabled={locationLoading || (locationSource === 'vehicle' && selectedVehicleId <= 0)}
+                  loading={locationLoading}
+                  className="min-h-11 md:min-h-0"
+                  wrapLabel
                 >
                   {locationLoading
                     ? t('geofences.gettingLocation', 'Getting location…')
-                    : t('geofences.getLocation', 'Get Location')}
+                    : t('geofences.getLocation', 'Get location')}
                 </Button>
               )}
-            </GlassPanel>
+              </div>
+            </FormSection>
           )}
           <Input
-            label={t('Name')}
+            label={t('geofences.formName', 'Name')}
             value={form.name}
             onChange={(e) => setForm({ ...form, name: e.target.value })}
-            placeholder={t('Home')}
+            placeholder={t('geofences.namePlaceholder', 'Home')}
             error={fieldErrors.name}
           />
+          {reviewCandidate && (
+            <GlassPanel className="space-y-2 p-3">
+              <PanelTitle>{t('geofences.visits.confirm', 'Confirm detected location')}</PanelTitle>
+              <HelperText>{t('geofences.visits.evidence', '{{visits}} visits · {{charges}} confirmed charges', { visits: reviewCandidate.visit_count, charges: reviewCandidate.charge_count })}</HelperText>
+              <Toggle
+                label={t('geofences.visits.charging', 'This is a charging location')}
+                checked={chargingPlace}
+                onChange={setChargingPlace}
+              />
+              {chargingPlace && <HelperText>{t('geofences.visits.rateHint', 'After saving, open this place to set a rate effective before its first charge.')}</HelperText>}
+            </GlassPanel>
+          )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Input
-              label={t('Latitude')}
+              label={t('geofences.latitude', 'Latitude')}
               type="number"
               step="any"
               value={form.latitude}
               onChange={(e) => setForm({ ...form, latitude: e.target.value })}
               placeholder="37.7749"
-              icon={<Globe className="h-4 w-4" />}
+              icon={<Icon icon={Globe} />}
               error={fieldErrors.latitude}
             />
             <Input
-              label={t('Longitude')}
+              label={t('geofences.longitude', 'Longitude')}
               type="number"
               step="any"
               value={form.longitude}
               onChange={(e) => setForm({ ...form, longitude: e.target.value })}
               placeholder="-122.4194"
-              icon={<Globe className="h-4 w-4" />}
+              icon={<Icon icon={Globe} />}
               error={fieldErrors.longitude}
             />
           </div>
 
           <Input
-            label={t('Radius (meters)')}
+            label={t('geofences.radiusMeters', 'Radius (meters)')}
             type="number"
             value={form.radius}
             onChange={(e) => setForm({ ...form, radius: e.target.value })}
             placeholder="100"
-            icon={<Ruler className="h-4 w-4" />}
-            hint={t('Minimum 10m, maximum 50000m')}
+            icon={<Icon icon={Ruler} />}
+            hint={t('geofences.radiusHint', 'Minimum 10m, maximum 50000m')}
             error={fieldErrors.radius}
           />
 
           <Select
-            label={t('Alert Type')}
-            options={ALERT_OPTIONS.map((o) => ({ ...o, label: t(o.label) }))}
-            value={form.alertType}
+            label={t('chargingPlaces.detail.category', 'Category')}
+            options={GEOFENCE_CATEGORY_VALUES.map((value) => ({
+              value,
+              label: t(
+                GEOFENCE_CATEGORY_LABELS[value].key,
+                GEOFENCE_CATEGORY_LABELS[value].fallback,
+              ),
+            }))}
+            value={form.category}
             onChange={(e) =>
-              setForm({ ...form, alertType: e.target.value as AlertType })
+              setForm({
+                ...form,
+                category: e.target.value as GeofenceFormData['category'],
+              })
             }
-            error={fieldErrors.alertType}
+            error={fieldErrors.category}
           />
 
-          <Toggle
-            label={t('Active')}
-            checked={form.enabled}
-            onChange={(checked) => setForm({ ...form, enabled: checked })}
-          />
+          {!reviewCandidate && !editingId && (
+            <Toggle
+              label={t('geofences.visits.charging', 'This is a charging location')}
+              checked={chargingPlace}
+              onChange={setChargingPlace}
+            />
+          )}
 
-          <div className="flex justify-end gap-3 pt-2">
-            <Button variant="secondary" onClick={handleRequestClose} icon={<X className="h-4 w-4" />}>
-              {t('Cancel')}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={handleSubmit}
-              disabled={!hasMinimalInput || isSaving}
-              loading={isSaving}
-              icon={<Check className="h-4 w-4" />}
-            >
-              {editingId ? t('Update') : t('Create')}
-            </Button>
-          </div>
         </div>
       </Modal>
 
@@ -952,18 +856,18 @@ export default function GeofencesPage() {
       {/* Delete Confirm Dialog */}
       <ConfirmDialog
         open={deleteTarget !== null}
-        title={t('Delete Geofence')}
-        message={t('Are you sure you want to delete "{{name}}"? This action cannot be undone.', {
+        title={t('geofences.deleteTitle', 'Delete geofence')}
+        message={t('geofences.deleteMessage', 'Are you sure you want to delete "{{name}}"? This action cannot be undone.', {
           name: deleteTarget?.name ?? '',
         })}
-        confirmLabel={t('Delete')}
-        cancelLabel={t('Cancel')}
+        confirmLabel={t('common.delete', 'Delete')}
+        cancelLabel={t('common.cancel', 'Cancel')}
         variant="danger"
         onConfirm={() => {
-          if (deleteTarget) deleteMut.mutate(deleteTarget.id);
+          if (deleteTarget) deleteMut.mutate(String(deleteTarget.id));
         }}
         onCancel={() => setDeleteTarget(null)}
       />
-    </PageContainer>
+    </PageLayout>
   );
 }

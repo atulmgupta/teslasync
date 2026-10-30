@@ -1,57 +1,108 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Database, ArrowUpDown, RefreshCw, CheckCircle, AlertTriangle,
+  Table2, AlertTriangle,
+  RefreshCw, ArrowUpDown, CheckCircle2, XCircle, ListChecks, Server,
 } from 'lucide-react';
-import { PageContainer, Grid } from '@/components/layout';
-import { GlassPanel, Button, DataTable } from '@/components/ui';
-import type { Column } from '@/components/ui';
-import { StatCard, TimeStamp } from '@/components/data-display';
+import { PageLayout } from '@/components/layout';
+import {
+  GlassPanel, Button, DataTable, PanelTitle, Caption, Label, Text, Icon,
+  type Column, type MobileDataTablePresentation,
+} from '@/components/ui';
+import { MetricBar, TimeStamp } from '@/components/data-display';
 import { FadeIn } from '@/components/motion';
-import { Skeleton, EmptyState, AlertBanner } from '@/components/feedback';
+import { Skeleton, EmptyState, QueryError, StaleRefreshWarning } from '@/components/feedback';
 import {
   ChartContainer, BarChart, Bar, XAxis, YAxis, ResponsiveContainer, Tooltip,
   ChartTooltip, axisTick, CHART_COLORS,
 } from '@/components/charts';
 import { useDBStats, useMigrations, useConnectionPool } from '@/api/hooks/useAdmin';
 import { usePageTitle } from '@/hooks/usePageTitle';
-import { fmtNumber, fmtInt } from '@/lib/numberFormat';
+import { useDataState } from '@/hooks/useDataState';
+
 import { cn } from '@/lib/cn';
+import { neonColorMap, typography } from '@/lib/tokens';
 import type { TableInfo } from '@/types/admin';
+import { VisuallyHidden } from '@/components/a11y';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { DBHealthSummary } from '../components/statstrip-db-health/DBHealthSummary';
 
 const LARGE_TABLE_THRESHOLD = 100 * 1024 * 1024; // 100MB
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 type SortKey = 'size' | 'rows' | 'name';
 
 export default function DBHealthPage() {
+  const { fmtInt, fmtNumber, formatBytes } = useNumberFormatting();
   const { t } = useTranslation();
-  usePageTitle(t('dbHealth.title', 'DB Health'));
+  usePageTitle(t('dbHealth.title', 'DB health'));
   const [sortKey, setSortKey] = useState<SortKey>('size');
 
-  const {
-    data: dbStats, isLoading: statsLoading, isFetching: statsFetching, error: statsError,
-  } = useDBStats();
-  const {
-    data: migrationData, isLoading: migrationLoading, error: migrationError,
-  } = useMigrations();
-  const { data: poolData, isLoading: poolLoading } = useConnectionPool();
+  const statsQuery = useDBStats();
+  const migrationQuery = useMigrations();
+  const poolQuery = useConnectionPool();
+  const statsState = useDataState(statsQuery);
+  const migrationState = useDataState(migrationQuery);
+  const poolState = useDataState(poolQuery);
+  const dataSources = useMemo(
+    () => [
+      {
+        id: 'database-statistics',
+        label: t('dataSources.labels.databaseStatistics', 'Database statistics'),
+        query: statsQuery,
+      },
+      {
+        id: 'migration-status',
+        label: t('dataSources.labels.migrationStatus', 'Migration status'),
+        query: migrationQuery,
+      },
+      {
+        id: 'connection-pool',
+        label: t('dataSources.labels.connectionPool', 'Connection pool'),
+        query: poolQuery,
+      },
+    ],
+    [migrationQuery, poolQuery, statsQuery, t],
+  );
 
-  const queryError = statsError || migrationError;
+  const {
+    data: dbStats, isLoading: statsLoading, isFetching: statsFetching,
+    refetch: refetchStats,
+  } = statsQuery;
+  const {
+    data: migrationData, isLoading: migrationLoading,
+    refetch: refetchMigration,
+  } = migrationQuery;
+  const {
+    data: poolData, isLoading: poolLoading,
+    refetch: refetchPool,
+  } = poolQuery;
+  const statsError = statsState.fatalError;
+  const migrationError = migrationState.fatalError;
+  const poolError = poolState.fatalError;
+  const isRefreshing = statsFetching || migrationQuery.isFetching || poolQuery.isFetching;
+  const tableSizeLabel = useCallback((bytes: number | null | undefined) => {
+    if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
+    return bytes < 1024 ? `${fmtNumber(bytes)} B` : formatBytes(bytes);
+  }, [fmtNumber, formatBytes]);
+
+  const refreshAll = () => {
+    refetchStats();
+    refetchMigration();
+    refetchPool();
+  };
+
   const tables: TableInfo[] = dbStats?.tables ?? [];
 
   const sortedTables = useMemo(() => {
     const sorted = [...tables];
     sorted.sort((a, b) => {
-      if (sortKey === 'size') return (b.sizeBytes ?? b.rowCount) - (a.sizeBytes ?? a.rowCount);
-      if (sortKey === 'rows') return b.rowCount - a.rowCount;
-      return a.name.localeCompare(b.name);
+      if (sortKey === 'size') {
+        const aSize = a.sizeBytes != null && Number.isFinite(a.sizeBytes) && a.sizeBytes >= 0 ? a.sizeBytes : null;
+        const bSize = b.sizeBytes != null && Number.isFinite(b.sizeBytes) && b.sizeBytes >= 0 ? b.sizeBytes : null;
+        return aSize == null ? (bSize == null ? 0 : 1) : bSize == null ? -1 : bSize - aSize;
+      }
+      if (sortKey === 'rows') return (b.rowCount ?? 0) - (a.rowCount ?? 0);
+      return (a.name ?? '').localeCompare(b.name ?? '');
     });
     return sorted;
   }, [tables, sortKey]);
@@ -60,218 +111,375 @@ export default function DBHealthPage() {
   const chartData = useMemo(
     () =>
       [...tables]
-        .sort((a, b) => b.rowCount - a.rowCount)
+        .sort((a, b) => (b.rowCount ?? 0) - (a.rowCount ?? 0))
         .slice(0, 15)
         .map((tbl) => ({
-          name: tbl.name.length > 20 ? tbl.name.slice(0, 18) + '…' : tbl.name,
-          rows: tbl.rowCount,
+          name: tbl.name,
+          rows: tbl.rowCount != null && Number.isFinite(tbl.rowCount) ? tbl.rowCount : null,
         })),
     [tables],
   );
+  const rowChartScope = dbStats?.tables != null
+    ? t('dbHealth.rowChartScope', 'Showing {{shown}} of {{total}} returned tables by row count. The complete table list is below.', {
+        shown: fmtInt(chartData.length),
+        total: fmtInt(tables.length),
+      })
+    : undefined;
 
   // Backend returns {version, dirty} — handle both field names
   const migrationVersion =
     (migrationData as Record<string, unknown> | undefined)?.version ??
     migrationData?.currentVersion ??
     '—';
-  const migrationDirty = migrationData?.dirty ?? false;
-  const migrationPending = migrationData?.pending ?? 0;
+  const migrationDirty = typeof migrationData?.dirty === 'boolean' ? migrationData.dirty : null;
+  const migrationPending = migrationData?.pending ?? null;
   const migrations = migrationData?.migrations ?? [];
 
   const pool = poolData;
   const poolUsage =
-    pool?.maxOpen && pool.maxOpen > 0
-      ? Math.min((pool.inUse / pool.maxOpen) * 100, 100)
-      : 0;
+    pool?.maxOpen != null && Number.isFinite(pool.maxOpen) && pool.maxOpen > 0 &&
+    pool.inUse != null && Number.isFinite(pool.inUse)
+      ? Math.min(Math.max((pool.inUse / pool.maxOpen) * 100, 0), 100)
+      : null;
 
-  const largeTables = tables.filter(
-    (tbl) => (tbl.sizeBytes ?? 0) > LARGE_TABLE_THRESHOLD,
-  ).length;
+  const totalRows = useMemo(
+    () => dbStats?.tables != null && tables.every((tbl) => tbl.rowCount != null && Number.isFinite(tbl.rowCount))
+      ? tables.reduce((sum, tbl) => sum + tbl.rowCount, 0)
+      : null,
+    [dbStats?.tables, tables],
+  );
+  const largeTables = dbStats?.tables != null && tables.every((tbl) => tbl.sizeBytes != null && Number.isFinite(tbl.sizeBytes))
+    ? tables.filter((tbl) => tbl.sizeBytes > LARGE_TABLE_THRESHOLD).length
+    : null;
 
-  // databaseSize is numeric bytes from the backend
-  const dbSizeDisplay = dbStats
-    ? formatBytes(Number(dbStats.databaseSize) || 0)
-    : '—';
+  const dbSizeBytes = dbStats?.databaseSize != null && String(dbStats.databaseSize).trim() !== ''
+    ? Number(dbStats.databaseSize) : null;
 
   const tableColumns: Column<TableInfo>[] = useMemo(
     () => [
       {
         key: 'name',
+        filterValue: (tbl) => tbl.name ?? null,
         header: t('dbHealth.table.name', 'Table'),
         render: (tbl: TableInfo) => {
           const isLarge = (tbl.sizeBytes ?? 0) > LARGE_TABLE_THRESHOLD;
           return (
             <div className="flex items-center gap-2">
               {isLarge && (
-                <AlertTriangle className="h-3 w-3 text-amber-400 shrink-0" />
+                <Icon icon={AlertTriangle} size="xs" className={neonColorMap.amber.text} />
               )}
-              <span
-                className={cn(
-                  'font-mono',
-                  isLarge ? 'text-amber-400' : 'text-[var(--text-primary)]',
-                )}
+              <Text
+                mono
+                className={cn(isLarge ? neonColorMap.amber.text : typography.color.primary)}
               >
                 {tbl.name}
-              </span>
+              </Text>
             </div>
           );
         },
       },
       {
         key: 'rows',
+        filterValue: (tbl) => tbl.rowCount ?? null,
+        filterValueLabel: (_value, tbl) => tbl.rowCount == null ? '—' : fmtInt(tbl.rowCount),
+        align: 'right',
+        groupStart: true,
         header: t('dbHealth.table.rows', 'Rows'),
         render: (tbl: TableInfo) => (
-          <span className="font-mono text-[var(--text-secondary)]">{fmtInt(tbl.rowCount)}</span>
+          <Text mono color="secondary">{tbl.rowCount != null ? fmtInt(tbl.rowCount) : '—'}</Text>
         ),
         className: 'text-right',
       },
       {
         key: 'size',
+        filterValue: (tbl) => tbl.sizeBytes ?? null,
+        filterValueLabel: (_value, tbl) => tableSizeLabel(tbl.sizeBytes),
+        align: 'right',
         header: t('dbHealth.table.size', 'Size'),
         render: (tbl: TableInfo) => (
-          <span className="font-mono text-[var(--text-secondary)]">
-            {tbl.sizeBytes ? formatBytes(tbl.sizeBytes) : '—'}
-          </span>
+          <Text mono color="secondary">
+            {tableSizeLabel(tbl.sizeBytes)}
+          </Text>
         ),
         className: 'text-right',
       },
       {
         key: 'indexes',
+        filterValue: (tbl) => tbl.indexCount ?? null,
+        filterValueLabel: (_value, tbl) => tbl.indexCount != null ? fmtInt(tbl.indexCount) : '—',
+        align: 'right',
         header: t('dbHealth.table.indexes', 'Indexes'),
         render: (tbl: TableInfo) => (
-          <span className="font-mono text-[var(--text-muted)]">{tbl.indexCount ?? '—'}</span>
+          <Text mono color="muted">{tbl.indexCount != null ? fmtInt(tbl.indexCount) : '—'}</Text>
         ),
         className: 'text-right',
       },
       {
         key: 'vacuum',
-        header: t('dbHealth.table.lastVacuum', 'Last Vacuum'),
+        filterValue: (tbl) => tbl.lastVacuum ?? null,
+        header: t('dbHealth.table.lastVacuum', 'Last vacuum'),
         render: (tbl: TableInfo) => (
           <TimeStamp value={tbl.lastVacuum ?? null} className="text-[var(--text-muted)] whitespace-nowrap" />
         ),
         className: 'text-right',
       },
     ],
-    [t],
+    [t, fmtInt, tableSizeLabel],
+  );
+
+  const mobilePresentation: MobileDataTablePresentation<TableInfo> = useMemo(() => ({
+    roles: { name: 'title', size: 'primary', rows: 'meta', indexes: 'meta', vacuum: 'hidden' },
+    displayValue: (tbl, key) => {
+      if (key === 'name') return tbl.name;
+      if (key === 'size') return tableSizeLabel(tbl.sizeBytes);
+      if (key === 'rows') return tbl.rowCount != null ? fmtInt(tbl.rowCount) : '—';
+      if (key === 'indexes') return tbl.indexCount != null ? fmtInt(tbl.indexCount) : '—';
+      return tbl.lastVacuum ?? '—';
+    },
+  }), [fmtInt, tableSizeLabel]);
+
+  const sortOptions: SortKey[] = ['size', 'rows', 'name'];
+  const sortLabel: Record<SortKey, string> = {
+    size: t('dbHealth.sort.size', 'Size'),
+    rows: t('dbHealth.sort.rows', 'Rows'),
+    name: t('dbHealth.sort.name', 'Name'),
+  };
+
+  const actions = (
+    <div className="flex items-center gap-2">
+      <Button
+        variant="ghost"
+        size="sm"
+        className="min-h-11 min-w-11 md:min-h-9 md:min-w-9"
+        onClick={refreshAll}
+        aria-busy={isRefreshing}
+        aria-label={t('dbHealth.refresh', 'Refresh now')}
+      >
+        <Icon icon={RefreshCw} />
+      </Button>
+    </div>
   );
 
   return (
-    <PageContainer
-      title={t('dbHealth.title', 'DB Health Dashboard')}
+    <PageLayout
+      title={t('dbHealth.title', 'DB health')}
       subtitle={t('dbHealth.subtitle', 'Database health metrics and table statistics')}
-      loading={statsLoading && migrationLoading}
-      actions={
-        <span className="flex items-center gap-1 text-xs text-[var(--text-muted)]">
-          <RefreshCw className={cn('h-3 w-3', statsFetching && 'animate-spin')} />
-          {t('dbHealth.autoRefresh', 'Auto-refresh 30s')}
-        </span>
+      metadataActions={
+        <Caption className="flex items-center gap-1.5">
+          <Icon
+            icon={RefreshCw}
+            size="sm"
+            className={cn(isRefreshing && 'animate-spin motion-reduce:animate-none')}
+          />
+          {t('common.refresh', 'Refresh')}
+        </Caption>
       }
+      secondaryActions={actions}
+      query={[statsQuery, migrationQuery, poolQuery]}
+      dataSources={dataSources}
     >
-      {queryError && (
-        <AlertBanner
-          variant="danger"
-          title={t('dbHealth.error', 'Error loading data')}
-        >
-          {(queryError as Error).message}
-        </AlertBanner>
-      )}
+      {/* 1 — KPI band: full-width responsive metric grid */}
+      <FadeIn>
+        <DBHealthSummary stats={statsState} migration={migrationState} pool={poolState}
+          statsLoading={statsLoading} migrationLoading={migrationLoading} poolLoading={poolLoading}
+          sizeBytes={dbSizeBytes} totalRows={totalRows} largeTables={largeTables}
+          migrationVersion={migrationVersion} migrationDirty={migrationDirty} poolUsage={poolUsage} />
+      </FadeIn>
 
-      {/* Summary Cards */}
+      {/* 2 — Primary bento: table row-count chart + migration status */}
       <FadeIn delay={0.1}>
-        <Grid cols={{ default: 2, lg: 4 }} gap={4}>
-          <StatCard
-            label={t('dbHealth.totalSize', 'Total DB Size')}
-            value={dbSizeDisplay}
-            icon={<Database className="h-4 w-4" />}
-            loading={statsLoading}
-          />
-          <StatCard
-            label={t('dbHealth.tables', 'Tables')}
-            value={statsLoading ? '—' : tables.length}
-            icon={<Database className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('dbHealth.largeTables', 'Large Tables (>100MB)')}
-            value={largeTables}
-            icon={<AlertTriangle className="h-4 w-4" />}
-          />
-          <StatCard
-            label={t('dbHealth.migration', 'Migration Version')}
-            value={String(migrationVersion)}
-            icon={<CheckCircle className="h-4 w-4" />}
-            loading={migrationLoading}
-          />
-        </Grid>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+          <VisuallyHidden as="h2">
+            {t('dbHealth.section.storage', 'Storage and migrations')}
+          </VisuallyHidden>
+
+          {/* Top-15 table row counts (spans 2 of 3 columns on wide screens) */}
+          <div className="xl:col-span-2">
+            <StaleRefreshWarning state={statsState} label={t('dbHealth.rows', 'Rows')} />
+            {statsError ? (
+              <GlassPanel className="p-4 sm:p-5">
+                <PanelTitle className="mb-3">
+                  {t('dbHealth.rows', 'Rows')}
+                </PanelTitle>
+                <QueryError error={statsError} onRetry={() => refetchStats()} />
+              </GlassPanel>
+            ) : (
+              <ChartContainer
+                title={t('dbHealth.rows', 'Rows')}
+                subtitle={rowChartScope}
+                ariaLabel={t('dbHealth.rows', 'Rows')}
+                ariaDescription={rowChartScope}
+                data={chartData.map((r) => ({ name: r.name, rows: r.rows }))}
+                dataColumns={[
+                  { key: 'name', label: t('dbHealth.col.table', 'Table') },
+                  { key: 'rows', label: t('dbHealth.col.rows', 'Rows'), kind: 'count' },
+                ]}
+                loading={statsLoading}
+                empty={!statsLoading && chartData.length === 0}
+                height={340}
+              >
+                <ResponsiveContainer width="100%" height={340}>
+                  <BarChart data={chartData} layout="vertical" margin={{ left: 10 }}>
+                    <XAxis
+                      type="number"
+                      tick={axisTick}
+                      tickFormatter={(v: number) => fmtInt(v)}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      tick={axisTick}
+                      width={140}
+                      tickFormatter={(name: string) => name.length > 20 ? `${name.slice(0, 18)}…` : name}
+                    />
+                    <Tooltip content={<ChartTooltip />} />
+                    <Bar
+                      dataKey="rows"
+                      name={t('dbHealth.rows', 'Rows')}
+                      fill={CHART_COLORS[0]}
+                      radius={[0, 4, 4, 0]}
+                      barSize={16}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </ChartContainer>
+            )}
+          </div>
+
+          {/* Migration status */}
+          <GlassPanel className="p-4 sm:p-5">
+            <PanelTitle className="mb-4 flex items-center gap-2">
+              <Icon icon={ListChecks} className={typography.color.muted} />
+              {t('dbHealth.migrationTitle', 'Migration status')}
+            </PanelTitle>
+            <StaleRefreshWarning state={migrationState} label={t('dbHealth.migrationTitle', 'Migration status')} />
+            {migrationLoading ? (
+              <Skeleton height={180} />
+            ) : migrationError ? (
+              <QueryError error={migrationError} onRetry={() => refetchMigration()} />
+            ) : migrationData ? (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <Caption>
+                    {t('dbHealth.currentVersion', 'Current version')}
+                  </Caption>
+                  <Text mono size="sm" weight="bold" color="primary">
+                    {String(migrationVersion)}
+                  </Text>
+                </div>
+                <div className="flex items-center justify-between">
+                  <Caption>
+                    {t('dbHealth.status', 'Status')}
+                  </Caption>
+                  <Text
+                    size="xs"
+                    weight="medium"
+                    className={cn(
+                      'inline-flex items-center gap-1.5',
+                      migrationDirty == null ? typography.color.muted : migrationDirty ? neonColorMap.red.text : neonColorMap.green.text,
+                    )}
+                  >
+                    {migrationDirty == null ? null : migrationDirty ? (
+                      <Icon icon={XCircle} size="sm" />
+                    ) : (
+                      <Icon icon={CheckCircle2} size="sm" />
+                    )}
+                    {migrationDirty == null ? '—' : migrationDirty
+                      ? t('dbHealth.dirty', 'Dirty')
+                      : t('dbHealth.clean', 'Clean')}
+                  </Text>
+                </div>
+                {migrationPending != null && migrationPending > 0 && (
+                  <div className="flex items-center justify-between">
+                    <Caption>
+                      {t('dbHealth.pending', 'Pending')}
+                    </Caption>
+                    <Text size="xs" weight="medium" className={neonColorMap.amber.text}>
+                      {fmtInt(migrationPending)}
+                    </Text>
+                  </div>
+                )}
+                <div className="mt-3 border-t border-[var(--border-subtle)] pt-3">
+                  <Label className="mb-2 block">
+                    {t('dbHealth.recentMigrations', 'Recent migrations')}
+                  </Label>
+                  {migrations.length > 0 ? (
+                    <ul className="max-h-44 space-y-1.5 overflow-auto">
+                      {migrations
+                        .slice(-5)
+                        .reverse()
+                        .map((m) => (
+                          <li
+                            key={m.version}
+                            className="flex items-center justify-between"
+                          >
+                            <Text mono size="xs" color="secondary" className="mr-2 truncate">
+                              v{m.version} {m.name}
+                            </Text>
+                            {m.appliedAt && (
+                              <TimeStamp
+                                value={m.appliedAt}
+                                className={cn('shrink-0', typography.size['2xs'], typography.color.muted)}
+                              />
+                            )}
+                          </li>
+                        ))}
+                    </ul>
+                  ) : (
+                    <EmptyState /* no-action: transient — no migration history recorded yet */
+                      message={t('dbHealth.noMigrations', 'No migration history available')}
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+                message={t('dbHealth.noMigrationData', 'Migration data unavailable')}
+              />
+            )}
+          </GlassPanel>
+        </section>
       </FadeIn>
 
-      {/* Table Size Bar Chart */}
+      {/* 3 — Detail bento: tables list + connection pool */}
       <FadeIn delay={0.2}>
-        <ChartContainer
-          title={t('dbHealth.chartTitle', 'Table Sizes (Top 15)')}
-          ariaLabel={t('dbHealth.chartTitle.aria', 'Top fifteen database table sizes horizontal bar chart')}
-          data={chartData.map((r) => ({ name: r.name, rows: r.rows }))}
-          dataColumns={[
-            { key: 'name', label: t('dbHealth.col.table', 'Table') },
-            { key: 'rows', label: t('dbHealth.col.rows', 'Rows') },
-          ]}
-          loading={statsLoading}
-          height={300}
-        >
-          <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={chartData} layout="vertical" margin={{ left: 10 }}>
-              <XAxis
-                type="number"
-                tick={axisTick}
-                tickFormatter={(v: number) => fmtNumber(v)}
-              />
-              <YAxis
-                type="category"
-                dataKey="name"
-                tick={axisTick}
-                width={140}
-              />
-              <Tooltip content={<ChartTooltip />} />
-              <Bar
-                dataKey="rows"
-                name={t('dbHealth.rows', 'Rows')}
-                fill={CHART_COLORS[0]}
-                radius={[0, 4, 4, 0]}
-                barSize={16}
-              />
-            </BarChart>
-          </ResponsiveContainer>
-        </ChartContainer>
-      </FadeIn>
+        <section className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+          <VisuallyHidden as="h2">
+            {t('dbHealth.section.runtime', 'Tables and runtime')}
+          </VisuallyHidden>
 
-      {/* Table List + Sidebar */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
-        {/* Table List — 2/3 width */}
-        <FadeIn delay={0.3} className="lg:col-span-2">
-          <GlassPanel className="p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+          {/* Tables list (spans 2 of 3 columns on wide screens) */}
+          <GlassPanel className="p-4 sm:p-5 xl:col-span-2">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <PanelTitle className="flex items-center gap-2">
+                <Icon icon={Table2} className={typography.color.muted} />
                 {t('dbHealth.tablesTitle', 'Tables')}
-              </h2>
-              <div className="flex items-center gap-2">
-                <ArrowUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                {(['size', 'rows', 'name'] as SortKey[]).map((key) => (
+              </PanelTitle>
+              <div
+                className="flex flex-wrap items-center gap-2"
+                role="group"
+                aria-label={t('dbHealth.sortBy', 'Sort tables by')}
+              >
+                <Icon icon={ArrowUpDown} size="sm" className={typography.color.muted} />
+                {sortOptions.map((key) => (
                   <Button
                     key={key}
                     onClick={() => setSortKey(key)}
                     variant={sortKey === key ? 'primary' : 'secondary'}
                     size="sm"
+                    className="min-h-11 min-w-11 md:min-h-9 md:min-w-0"
+                    wrapLabel
+                    aria-pressed={sortKey === key}
                   >
-                    {key === 'size'
-                      ? t('dbHealth.sort.size', 'Size')
-                      : key === 'rows'
-                        ? t('dbHealth.sort.rows', 'Rows')
-                        : t('dbHealth.sort.name', 'Name')}
+                    {sortLabel[key]}
                   </Button>
                 ))}
               </div>
             </div>
 
-            {statsLoading ? (
+            {statsError ? (
+              <QueryError error={statsError} onRetry={() => refetchStats()} />
+            ) : statsLoading ? (
               <div className="space-y-2">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <Skeleton key={i} height={40} />
@@ -280,163 +488,77 @@ export default function DBHealthPage() {
             ) : (
               <DataTable<TableInfo>
                 tableId="system:db-health-tables"
+                caption={t('dbHealth.tablesTitle', 'Tables')}
                 columns={tableColumns}
+                mobileColumns={['name', 'size', 'rows']}
+                mobilePresentation={mobilePresentation}
                 data={sortedTables}
+                enableValueFilters
                 keyExtractor={(tbl) => tbl.name}
                 compact
                 pagination
                 emptyMessage={t('dbHealth.noTables', 'No tables found')}
-                className="max-h-[50vh] overflow-auto"
+                className="max-h-[55vh] overflow-auto"
               />
             )}
           </GlassPanel>
-        </FadeIn>
 
-        {/* Sidebar: Migration Status + Connection Pool */}
-        <FadeIn delay={0.4}>
-          <div className="space-y-4">
-            {/* Migration Status */}
-            <GlassPanel className="p-5">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-                {t('dbHealth.migrationTitle', 'Migration Status')}
-              </h2>
-              {migrationLoading ? (
-                <Skeleton height={128} />
-              ) : migrationData ? (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-[var(--text-muted)]">
-                      {t('dbHealth.currentVersion', 'Current Version')}
-                    </span>
-                    <span className="text-sm font-mono font-bold text-[var(--text-primary)]">
-                      {String(migrationVersion)}
-                    </span>
+          {/* Connection pool */}
+          <GlassPanel className="p-4 sm:p-5">
+            <PanelTitle className="mb-4 flex items-center gap-2">
+              <Icon icon={Server} className={typography.color.muted} />
+              {t('dbHealth.poolTitle', 'Connection pool')}
+            </PanelTitle>
+            <StaleRefreshWarning state={poolState} label={t('dbHealth.poolTitle', 'Connection pool')} />
+            {poolLoading ? (
+              <Skeleton height={200} />
+            ) : poolError ? (
+              <QueryError error={poolError} onRetry={() => refetchPool()} />
+            ) : pool?.maxOpen != null ? (
+              <div className="space-y-3">
+                {[
+                  { label: t('dbHealth.pool.maxOpen', 'Max open'), value: fmtInt(pool.maxOpen) },
+                  { label: t('dbHealth.pool.open', 'Open'), value: pool.open != null ? fmtInt(pool.open) : '—' },
+                  { label: t('dbHealth.pool.inUse', 'In use'), value: pool.inUse != null ? fmtInt(pool.inUse) : '—' },
+                  { label: t('dbHealth.pool.idle', 'Idle'), value: pool.idle != null ? fmtInt(pool.idle) : '—' },
+                  { label: t('dbHealth.pool.waitCount', 'Wait count'), value: pool.waitCount != null ? fmtInt(pool.waitCount) : '—' },
+                  {
+                    label: t('dbHealth.pool.waitDuration', 'Wait duration'),
+                    value: pool.waitDurationMs != null ? `${fmtNumber(pool.waitDurationMs)}ms` : '—',
+                  },
+                ].map((item) => (
+                  <div key={item.label} className="flex items-center justify-between">
+                    <Caption>{item.label}</Caption>
+                    <Text mono size="sm" color="primary">
+                      {item.value}
+                    </Text>
                   </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-[var(--text-muted)]">
-                      {t('dbHealth.status', 'Status')}
-                    </span>
-                    <span
-                      className={cn(
-                        'text-xs font-medium',
-                        migrationDirty ? 'text-red-400' : 'text-green-400',
-                      )}
-                    >
-                      {migrationDirty
-                        ? t('dbHealth.dirty', '⚠ Dirty')
-                        : t('dbHealth.clean', '✓ Clean')}
-                    </span>
+                ))}
+                {/* Usage bar */}
+                <div className="mt-2">
+                  <div className="mb-1 flex justify-between">
+                    <Text size="2xs" color="muted">{t('dbHealth.poolUsage', 'Pool usage')}</Text>
+                    <Text size="2xs" color="muted">{poolUsage != null ? `${fmtNumber(poolUsage)}%` : '—'}</Text>
                   </div>
-                  {migrationPending > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-[var(--text-muted)]">
-                        {t('dbHealth.pending', 'Pending')}
-                      </span>
-                      <span className="text-xs font-medium text-amber-400">
-                        {migrationPending}
-                      </span>
-                    </div>
-                  )}
-                  {migrations.length > 0 ? (
-                    <div className="mt-3 pt-3 border-t border-white/[0.06]">
-                      <p className="text-[10px] text-[var(--text-muted)] mb-2 uppercase tracking-wider">
-                        {t('dbHealth.recentMigrations', 'Recent Migrations')}
-                      </p>
-                      <div className="space-y-1.5 max-h-40 overflow-auto">
-                        {migrations
-                          .slice(-5)
-                          .reverse()
-                          .map((m) => (
-                            <div
-                              key={m.version}
-                              className="flex items-center justify-between text-[11px]"
-                            >
-                              <span className="font-mono text-[var(--text-secondary)] truncate mr-2">
-                                v{m.version} {m.name}
-                              </span>
-                              {m.appliedAt && (
-                                <TimeStamp
-                                  value={m.appliedAt}
-                                  className="text-[var(--text-muted)] shrink-0 text-[10px]"
-                                />
-                              )}
-                            </div>
-                          ))}
-                      </div>
-                    </div>
-                  ) : (
-                    <EmptyState message={t('dbHealth.noMigrations', 'No migration history available')} />
-                  )}
+                  <MetricBar
+                    value={poolUsage}
+                    max={100}
+                    ariaLabel={t('dbHealth.poolUsage', 'Pool usage')}
+                    color={poolUsage == null ? 'var(--text-muted)' : poolUsage >= 80 ? 'var(--semantic-danger)' : 'var(--semantic-info)'}
+                    showHeader={false}
+                    size="slim"
+                    fill="solid"
+                  />
                 </div>
-              ) : (
-                <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                  message={t(
-                    'dbHealth.noMigrationData',
-                    'Migration data unavailable',
-                  )}
-                />
-              )}
-            </GlassPanel>
-
-            {/* Connection Pool */}
-            <GlassPanel className="p-5">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-                {t('dbHealth.poolTitle', 'Connection Pool')}
-              </h2>
-              {poolLoading ? (
-                <Skeleton height={160} />
-              ) : pool?.maxOpen != null ? (
-                <div className="space-y-3">
-                  {[
-                    { label: t('dbHealth.pool.maxOpen', 'Max Open'), value: pool.maxOpen },
-                    { label: t('dbHealth.pool.open', 'Open'), value: pool.open },
-                    { label: t('dbHealth.pool.inUse', 'In Use'), value: pool.inUse },
-                    { label: t('dbHealth.pool.idle', 'Idle'), value: pool.idle },
-                    { label: t('dbHealth.pool.waitCount', 'Wait Count'), value: pool.waitCount },
-                    {
-                      label: t('dbHealth.pool.waitDuration', 'Wait Duration'),
-                      value: `${fmtInt(pool.waitDurationMs ?? 0)}ms`,
-                    },
-                  ].map((item) => (
-                    <div
-                      key={item.label}
-                      className="flex items-center justify-between"
-                    >
-                      <span className="text-xs text-[var(--text-muted)]">{item.label}</span>
-                      <span className="text-sm font-mono text-[var(--text-primary)]">
-                        {item.value}
-                      </span>
-                    </div>
-                  ))}
-                  {/* Usage bar */}
-                  <div className="mt-2">
-                    <div className="flex justify-between text-[10px] text-[var(--text-muted)] mb-1">
-                      <span>{t('dbHealth.poolUsage', 'Pool Usage')}</span>
-                      <span>{fmtInt(poolUsage)}%</span>
-                    </div>
-                    <div className="h-2 bg-[var(--surface-2)] rounded-full overflow-hidden">
-                      <div
-                        className={cn(
-                          'h-full rounded-full transition-all',
-                          poolUsage >= 80 ? 'bg-red-400' : 'bg-cyan-400',
-                        )}
-                        style={{ width: `${poolUsage}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
-                  message={t(
-                    'dbHealth.noPoolData',
-                    'Connection pool data unavailable',
-                  )}
-                />
-              )}
-            </GlassPanel>
-          </div>
-        </FadeIn>
-      </div>
-    </PageContainer>
+              </div>
+            ) : (
+              <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
+                message={t('dbHealth.noPoolData', 'Connection pool data unavailable')}
+              />
+            )}
+          </GlassPanel>
+        </section>
+      </FadeIn>
+    </PageLayout>
   );
 }

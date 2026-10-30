@@ -1,12 +1,22 @@
 package notification
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 // helper for *int64 literals.
 func i64Ptr(v int64) *int64 { return &v }
+
+func TestExistsTitleSince_NilPool(t *testing.T) {
+	r := &NotificationRepo{}
+	_, err := r.ExistsTitleSince(context.Background(), "Weekly FSD digest (#7 · 2026-03-02)", time.Now().UTC())
+	if err == nil {
+		t.Fatal("nil pool must error rather than scanning")
+	}
+}
 
 func TestDeriveNotificationLogGroupKey_NilAlertID(t *testing.T) {
 	if got := deriveNotificationLogGroupKey(nil, "warn"); got != nil {
@@ -131,6 +141,22 @@ func TestBuildNotificationLogWhere_Empty(t *testing.T) {
 	}
 }
 
+func TestBuildNotificationLogWhere_ExclusiveWorkspaceEnd(t *testing.T) {
+	end := time.Date(2026, 9, 23, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		exclusive bool
+		clause    string
+	}{
+		{false, "nl.created_at <= $1"},
+		{true, "nl.created_at < $1"},
+	} {
+		w := buildNotificationLogWhere(NotificationLogFilters{To: end, ToExclusive: tc.exclusive})
+		if len(w.clauses) != 1 || w.clauses[0] != tc.clause || len(w.args) != 1 || w.args[0] != end {
+			t.Errorf("exclusive=%v: clauses=%v args=%v", tc.exclusive, w.clauses, w.args)
+		}
+	}
+}
+
 func TestBuildNotificationLogWhere_GroupKey(t *testing.T) {
 	gk := strings.Repeat("a", 64)
 	w := buildNotificationLogWhere(NotificationLogFilters{GroupKey: " " + gk + " "})
@@ -166,6 +192,94 @@ func TestBuildNotificationLogWhere_RuleJoinFlagSetByVehicleOrSeverity(t *testing
 	}
 }
 
+func TestBuildNotificationLogWhere_UsesCanonicalVehicleScope(t *testing.T) {
+	w := buildNotificationLogWhere(NotificationLogFilters{
+		VehicleIDs: []int64{7, 9},
+	})
+	if len(w.clauses) != 1 {
+		t.Fatalf("vehicle clauses = %v, want one clause", w.clauses)
+	}
+	clause := w.clauses[0]
+	for _, expected := range []string{
+		"nl.alert_id IS NULL",
+		"ar.all_vehicles",
+		"alert_rule_vehicles",
+		"arv.vehicle_id = ANY($1)",
+	} {
+		if !strings.Contains(clause, expected) {
+			t.Fatalf("vehicle clause = %q, missing %q", clause, expected)
+		}
+	}
+	if strings.Contains(clause, "ar.vehicle_id") {
+		t.Fatalf("vehicle clause still uses deprecated alert_rules.vehicle_id: %q", clause)
+	}
+	if len(w.args) != 1 {
+		t.Fatalf("vehicle args = %v, want one canonical vehicle array", w.args)
+	}
+}
+
+func TestBuildNotificationLogWhere_UsesStableKeysetCursor(t *testing.T) {
+	before := time.Date(2025, time.January, 2, 12, 30, 0, 0, time.UTC)
+	w := buildNotificationLogWhere(NotificationLogFilters{
+		BeforeCreatedAt: before,
+		BeforeID:        123,
+	})
+	if len(w.clauses) != 1 {
+		t.Fatalf("cursor clauses = %v, want one clause", w.clauses)
+	}
+	clause := w.clauses[0]
+	for _, expected := range []string{
+		"nl.created_at < $1",
+		"nl.created_at = $1",
+		"nl.id < $2",
+	} {
+		if !strings.Contains(clause, expected) {
+			t.Fatalf("cursor clause = %q, missing %q", clause, expected)
+		}
+	}
+	if len(w.args) != 2 || w.args[0] != before || w.args[1] != int64(123) {
+		t.Fatalf("cursor args = %v, want [%v 123]", w.args, before)
+	}
+}
+
+func TestBuildNotificationLogWhere_UsesEffectiveAlertWarningSeverity(t *testing.T) {
+	effective := buildNotificationLogWhere(NotificationLogFilters{
+		Severities:                 []string{"warn"},
+		IncludeFailedInfoAsWarning: true,
+	})
+	if len(effective.clauses) != 1 {
+		t.Fatalf("effective severity clauses = %v, want one clause", effective.clauses)
+	}
+	if !strings.Contains(effective.clauses[0], "nl.status = 'failed'") {
+		t.Fatalf("effective warning clause = %q, want failed-delivery promotion", effective.clauses[0])
+	}
+	if !strings.Contains(effective.clauses[0], "CASE WHEN") {
+		t.Fatalf("effective warning clause = %q, want computed DTO severity", effective.clauses[0])
+	}
+	if len(effective.args) != 1 {
+		t.Fatalf("effective warning args = %v, want one severity array", effective.args)
+	}
+
+	effectiveInfo := buildNotificationLogWhere(NotificationLogFilters{
+		Severities:                 []string{"info"},
+		IncludeFailedInfoAsWarning: true,
+	})
+	if len(effectiveInfo.clauses) != 1 ||
+		!strings.Contains(effectiveInfo.clauses[0], "CASE WHEN") {
+		t.Fatalf("effective info clause = %v, want computed DTO severity", effectiveInfo.clauses)
+	}
+
+	raw := buildNotificationLogWhere(NotificationLogFilters{
+		Severities: []string{"warn"},
+	})
+	if len(raw.clauses) != 1 {
+		t.Fatalf("raw severity clauses = %v, want one clause", raw.clauses)
+	}
+	if strings.Contains(raw.clauses[0], "nl.status = 'failed'") {
+		t.Fatalf("raw notification severity unexpectedly promoted failures: %q", raw.clauses[0])
+	}
+}
+
 func TestBuildNotificationLogWhere_PlaceholderOrdering(t *testing.T) {
 	// All clauses below add at least one placeholder; verify the
 	// numbering walks $1..$N in clause-emit order so the bind values
@@ -188,5 +302,16 @@ func TestBuildNotificationLogWhere_PlaceholderOrdering(t *testing.T) {
 	// Number of bind args should equal: RuleIDs(1) + ILIKE(1) + GroupKey(1) + Severities(1) = 4
 	if len(w.args) != 4 {
 		t.Fatalf("expected 4 bind args, got %d (%v)", len(w.args), w.args)
+	}
+}
+
+func TestBuildNotificationLogWhere_RuleSource(t *testing.T) {
+	all := buildNotificationLogWhere(NotificationLogFilters{})
+	rules := buildNotificationLogWhere(NotificationLogFilters{Source: "rule"})
+	if strings.Contains(strings.Join(all.clauses, " "), "nl.alert_id IS NOT NULL") {
+		t.Fatal("unfiltered inbox excluded notifications without rules")
+	}
+	if !strings.Contains(strings.Join(rules.clauses, " "), "nl.alert_id IS NOT NULL") {
+		t.Fatal("rule source did not restrict to rule-backed notifications")
 	}
 }

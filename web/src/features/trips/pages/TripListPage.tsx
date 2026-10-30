@@ -1,43 +1,90 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Route, MapPin, Zap, Clock, Calendar, DollarSign, Download } from 'lucide-react';
-import { PageContainer } from '@/components/layout';
-import { GlassPanel, Pagination, Button } from '@/components/ui';
-import { MetricCard, InlineMetric, SavedViewMenu, DataFreshnessAuto } from '@/components/data-display';
-import { ChartContainer, ChartTooltip, ChartGradient, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, axisTickSm, chartGrid, chartAnimation } from '@/components/charts';
-import { RangePicker, VehicleSelect } from '@/components/forms';
-import { EmptyState, Skeleton } from '@/components/feedback';
+import {
+  Route, Zap,
+  Calendar, Clock, Download,
+} from 'lucide-react';
+import { PageLayout, ChartCard, LayoutCard, CardGrid } from '@/components/layout';
+import { deriveDataState } from '@/api/dataState';
+import {
+  GlassPanel, PanelTitle, Pagination, Caption, Badge, Button, Text, MetricLabel, Icon,
+} from '@/components/ui';
+import {
+  MetricBar, InlineMetric, SavedViewMenu, FreshnessDotAuto,
+} from '@/components/data-display';
+import {
+  ChartTooltip,
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  axisTick, chartGrid, chartAnimationProps, CHART_COLORS,
+} from '@/components/charts';
+
+import { EmptyState, QueryError, Skeleton } from '@/components/feedback';
 import { FadeIn } from '@/components/motion';
+import { PullToRefresh } from '@/components/mobile';
 import { useTrips } from '@/api/hooks/useTrips';
 import { useSelectedVehicle } from '@/hooks/useSelectedVehicle';
 import { useUnits } from '@/hooks/useUnits';
 import { useFormatting } from '@/hooks/useFormatting';
-import {
-  convertDistanceFromSI,
-  type DistanceUnitPref,
-} from '@/lib/unitConversion';
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useSavedViewUrl } from '@/hooks/useSavedViewUrl';
-import { useUrlBatch, useUrlNumber, useUrlString } from '@/hooks/useUrlState';
+import { useUrlBatch, useUrlNumber } from '@/hooks/useUrlState';
+import { useRangeState } from '@/hooks/useRangeState';
+import { convertDistanceFromSI, convertEfficiencyFromSI } from '@/lib/unitConversion';
 import { formatDate } from '@/lib/dateFormat';
-import { fmtInt } from '@/lib/numberFormat';
+
 import { exportAsCSV, exportAsJSON } from '@/lib/export';
-import { PullToRefresh } from '@/components/mobile';
 import type { Trip } from '@/api/types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useOperationalMetrics } from '@/hooks/useOperationalMetrics';
+import type { StatMetric } from '@/components/data-display/stat-reference/types';
+import type { DataState } from '@/api/dataState';
+import { TripOperationalBrief } from '../components/operationalbrief-all/TripOperationalBrief';
+
+/* ─── Constants & helpers ─────────────────────────────────── */
 
 // Wh/km -> Wh/(display unit) conversion uses an inline factor because
 // @/lib/unitConversion does not yet expose a convertEfficiencyFromSI helper.
 // Same precedent as FleetComparePage.whPerKmToDisplay.
-const KM_PER_MILE = 1.609344;
 
-function formatDuration(startDate: string, endDate: string | null): string {
-  if (!endDate) return 'In progress';
-  const ms = new Date(endDate).getTime() - new Date(startDate).getTime();
-  const hours = Math.floor(ms / 3600000);
-  const minsRaw = (ms % 3600000) / 60000;
-  if (hours === 0) return `${fmtInt(minsRaw)}m`;
-  return minsRaw >= 0.5 ? `${hours}h ${fmtInt(minsRaw)}m` : `${hours}h`;
+const DISTANCE_COLOR = CHART_COLORS[0];
+const ENERGY_COLOR = CHART_COLORS[1];
+const ENERGY_ROWS = 6;
+
+function sumTripValues(trips: Trip[], field: 'total_distance_m' | 'total_energy_wh' | 'total_cost' | 'drive_count' | 'charge_count'): number | null {
+  const values = trips.map(trip => trip[field]);
+  return values.every(value => typeof value === 'number' && Number.isFinite(value))
+    ? values.reduce((total, value) => total + value, 0)
+    : null;
 }
+
+function formatDuration(
+  startDate: string,
+  endDate: string | null,
+  inProgressLabel: string,
+): string {
+  if (!endDate) return inProgressLabel;
+  const ms = new Date(endDate).getTime() - new Date(startDate).getTime();
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  // Round to whole minutes FIRST, then split into h/m. Rounding the leftover
+  // minutes independently (the old approach) could round a 59.7 remainder up
+  // to 60 and render "1h 60m"; carrying the round through the total makes it
+  // roll into the hour ("2h") instead.
+  const totalMinutes = Math.round(ms / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return `${minutes}m`;
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+
+interface SectionStateProps {
+  trips: Trip[];
+  isLoading: boolean;
+  isError: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
+/* ─── Page ────────────────────────────────────────────────── */
 
 export default function TripListPage() {
   const { t } = useTranslation();
@@ -46,321 +93,455 @@ export default function TripListPage() {
 
   const { vehicleId } = useSelectedVehicle();
 
-  const [page, setPage] = useUrlNumber('page', 1);
-  const [pageSize] = useUrlNumber('size', 50);
-  const defaultStart = useMemo(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 365);
-    return d.toISOString().split('T')[0];
-  }, []);
-  const defaultEnd = useMemo(() => new Date().toISOString().split('T')[0], []);
-  const [startDate] = useUrlString('from', defaultStart);
-  const [endDate] = useUrlString('to', defaultEnd);
-  const setRangeBatch = useUrlBatch();
-
-  const { unitPrefs, formatEnergy } = useUnits();
-  const { formatCurrency } = useFormatting();
-  // useSettings retained for the legacy efficiencyUnit label string only.
-
-  const efficiencyUnit = unitPrefs.distance === 'mi' ? 'Wh/mi' : 'Wh/km';
+  const [requestedPage, setPage] = useUrlNumber('page', 1);
+  const [requestedSize] = useUrlNumber('size', 50);
+  const pageSize = Number.isSafeInteger(requestedSize) && requestedSize > 0 && requestedSize <= 1000 ? requestedSize : 50;
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 &&
+    Number.isSafeInteger((requestedPage - 1) * pageSize) ? requestedPage : 1;
+  const {
+    start: startDate, end: endDate, startInstant, endInstantExclusive, presetId, timezone,
+  } = useRangeState();
+  const setUrlBatch = useUrlBatch();
+  // A rolling clock refetch is not a workspace selection change.
+  const rollingRange = presetId === '24h' || presetId === 'live';
+  const scopeKey = JSON.stringify([vehicleId, rollingRange ? presetId : [startDate, endDate, presetId], timezone]);
+  const previousScope = useRef(scopeKey);
+  const restoringView = useRef(false);
+  const requestPage = previousScope.current !== scopeKey && !restoringView.current ? 1 : page;
+  useEffect(() => {
+    if (previousScope.current !== scopeKey) {
+      previousScope.current = scopeKey;
+      if (!restoringView.current && page !== 1) setUrlBatch({ page: null });
+    }
+    restoringView.current = false;
+  }, [scopeKey, page, setUrlBatch]);
 
   const tripsQuery = useTrips({
     vehicle_id: vehicleId ?? undefined,
     limit: pageSize,
-    offset: (page - 1) * pageSize,
-    start: startDate,
-    end: endDate,
+    offset: (requestPage - 1) * pageSize,
+    start: startInstant,
+    end: endInstantExclusive,
   });
-  const { data: trips, isLoading, refetch: refetchTrips } = tripsQuery;
+  const { data: trips, refetch } = tripsQuery;
+  const source = deriveDataState(tripsQuery, { provenance: 'historical' });
+  const isLoading = source.status === 'initial';
+  const isError = source.fatalError !== null;
+  const error = source.fatalError;
 
   const allTrips = trips ?? [];
 
-  // Summary stats
-  const totalDist = allTrips.reduce((s, t) => s + t.total_distance_m, 0);
-  const totalEnergy = allTrips.reduce((s, t) => s + t.total_energy_wh, 0);
-  const totalCost = allTrips.reduce((s, t) => s + t.total_cost, 0);
-  const totalDrives = allTrips.reduce((s, t) => s + t.drive_count, 0);
+  const onRetry = () => {
+    void refetch();
+  };
 
-  // Bar chart: top 10 trips by distance
+  const sectionState: SectionStateProps = { trips: allTrips, isLoading, isError, error, onRetry };
+
+  return (
+    <PageLayout
+      title={t('trips.title', 'Trips')}
+      subtitle={t('trips.subtitle', 'Multi-drive trip reports with distance and cost tracking')}
+      busy={isLoading && !source.isRefreshBlocked}
+      metadataActions={<FreshnessDotAuto query={tripsQuery} />}
+      dataSources={[{ id: 'trips', label: t('trips.title', 'Trips'), query: tripsQuery }]}
+      overflowActions={
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <SavedViewMenu
+            route="/trips"
+            currentQuery={savedView.currentQuery}
+            onApply={query => {
+              restoringView.current = true;
+              savedView.apply(query);
+            }}
+          />
+        </div>
+      }
+    >
+      <PullToRefresh onRefresh={async () => { await refetch(); }}>
+        {/* 1 — KPI band: full-width responsive metric grid */}
+        <FadeIn>
+          <section aria-label={t('trips.stats.aria', 'Trip summary metrics')}>
+            <TripStatsBand trips={allTrips} source={source} startDate={startDate} endDate={endDate} vehicleId={vehicleId} />
+          </section>
+        </FadeIn>
+
+        {/* 2 — Primary bento: hero distance chart + energy breakdown */}
+        <FadeIn delay={0.1}>
+          <section
+            aria-label={t('trips.primary.aria', 'Trip distance and energy breakdown')}
+            className="grid grid-cols-1 gap-4 xl:grid-cols-3"
+          >
+            <TopTripsChart className="xl:col-span-2" {...sectionState} />
+            <TripEnergyPanel {...sectionState} />
+          </section>
+        </FadeIn>
+
+        {/* 3 — Detail band: full-width responsive grid of trip cards */}
+        <FadeIn delay={0.2}>
+          <section aria-label={t('trips.list.aria', 'All trips')}>
+            <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-3">
+              <PanelTitle>{t('trips.list.heading', 'All Trips')}</PanelTitle>
+              {allTrips.length > 0 && (
+                <Caption>{t('trips.list.count', '{{count}} trips', { count: allTrips.length })}</Caption>
+              )}
+            </div>
+            {isLoading ? (
+              <CardGrid
+                label={t('trips.list.aria', 'All trips')}
+                items={[0, 1, 2, 3, 4, 5].map(i => ({
+                  id: `loading-${i}`, size: 'third',
+                  content: <LayoutCard title={t('trips.row.trip', 'Trip')} size="third">
+                    <Skeleton className="h-40" />
+                  </LayoutCard>,
+                }))}
+              />
+            ) : isError ? (
+              <GlassPanel className="p-4 sm:p-5">
+                <QueryError error={error} onRetry={onRetry} resourceName={t('trips.title', 'Trips')} />
+              </GlassPanel>
+            ) : allTrips.length === 0 ? (
+              <GlassPanel className="p-4 sm:p-5">
+                <EmptyState
+                  icon={<Icon icon={Route} size="xl" />}
+                  message={t('trips.list.empty', 'No trips recorded yet')}
+                  action={{ label: t('common.retry', 'Retry'), onClick: onRetry }}
+                />
+              </GlassPanel>
+            ) : (
+              <CardGrid
+                label={t('trips.list.aria', 'All trips')}
+                items={allTrips.map(trip => ({
+                  id: String(trip.id), size: 'third', content: <TripCard trip={trip} />,
+                }))}
+              />
+            )}
+          </section>
+        </FadeIn>
+
+        {/* 4 — Pagination footer */}
+        {(allTrips.length > 0 || page > 1) && (
+          <FadeIn delay={0.3}>
+            <Pagination
+              page={page}
+              pageSize={pageSize}
+              total={allTrips.length}
+              totalKind="loaded"
+              // This enables probing the next window, not an exact-count claim.
+              hasNextPage={!isLoading && !isError && allTrips.length >= pageSize}
+              onPageChange={setPage}
+              onPageSizeChange={(s) => {
+                setUrlBatch({ size: String(s), page: null });
+              }}
+            />
+          </FadeIn>
+        )}
+      </PullToRefresh>
+    </PageLayout>
+  );
+}
+
+/* ─── KPI band ────────────────────────────────────────────── */
+
+/** Full-width KPI band. Aggregates are computed null-safe from SI fields and
+ *  formatted at the display boundary via `useUnits` / `useFormatting`. */
+function TripStatsBand({ trips, source, startDate, endDate, vehicleId }: {
+  trips: Trip[]; source: DataState<Trip[]>; startDate: string; endDate: string; vehicleId: number | null;
+}) {
+  const { fmtInt } = useNumberFormatting();
+  const { t } = useTranslation();
+  const { unitPrefs, formatEnergy } = useUnits();
+  const { formatCurrency } = useFormatting();
+  const distancePref = unitPrefs.distance;
+
+  const stats = useMemo(() => {
+    const totalDistM = sumTripValues(trips, 'total_distance_m');
+    const totalEnergyWh = sumTripValues(trips, 'total_energy_wh');
+    const totalCost = sumTripValues(trips, 'total_cost');
+    const totalDrives = sumTripValues(trips, 'drive_count');
+    const totalCharges = sumTripValues(trips, 'charge_count');
+    const tripCount = trips.length;
+    const totalDistDisplay = totalDistM === null ? null : convertDistanceFromSI(totalDistM, distancePref);
+    const avgDistDisplay = totalDistDisplay === null ? null : tripCount > 0 ? totalDistDisplay / tripCount : 0;
+    return {
+      totalEnergyWh, totalCost, totalDrives, totalCharges,
+      tripCount, totalDistM, totalDistDisplay, avgDistDisplay,
+    };
+  }, [trips, distancePref]);
+
+  const hasData = source.hasData;
+  const scope = t('trips.brief.list.scope', 'Loaded page only · {{start}} – {{end}} · vehicle {{vehicle}}', {
+    start: startDate, end: endDate, vehicle: vehicleId ?? t('trips.brief.allVehicles', 'All vehicles'),
+  });
+  const metrics: readonly StatMetric[] = [
+    { metricId: 'distance', occurrenceId: 'distance', rawValue: hasData ? stats.totalDistM : null,
+      label: t('trips.stats.distance', 'Total Distance'), description: scope,
+      display: { formatter: raw => ({ value: fmtInt(convertDistanceFromSI(raw, distancePref)), unit: distancePref }) },
+      context: hasData ? t('trips.stats.tripCount', '{{count}} trips', { count: stats.tripCount }) : undefined },
+    { metricId: 'energy', occurrenceId: 'energy', rawValue: hasData ? stats.totalEnergyWh : null,
+      label: t('trips.stats.energy', 'Energy Used'), description: scope,
+      display: { formatter: raw => ({ value: formatEnergy(raw), unit: '' }) },
+      context: hasData && stats.totalDrives !== null ? t('trips.stats.driveCount', '{{count}} drives', { count: stats.totalDrives }) : undefined },
+    { metricId: 'currency', occurrenceId: 'cost', rawValue: hasData ? stats.totalCost : null,
+      label: t('trips.stats.cost', 'Total Cost'), description: scope,
+      display: { formatter: raw => ({ value: formatCurrency(raw), unit: '' }) },
+      context: !hasData ? undefined : t('trips.stats.costPer', '{{cost}}/100{{unit}}', {
+                cost: stats.totalDistDisplay !== null && stats.totalDistDisplay > 0 && stats.totalCost !== null
+                  ? formatCurrency((stats.totalCost / stats.totalDistDisplay) * 100) : '—',
+                unit: distancePref,
+              }) },
+    { metricId: 'count', occurrenceId: 'trips', rawValue: hasData ? stats.tripCount : null,
+      label: t('trips.stats.total', 'Total Trips'), description: scope,
+      display: { formatter: raw => ({ value: String(raw), unit: '' }) },
+      context: hasData && stats.totalDrives !== null ? t('trips.stats.totalDrives', '{{count}} total drives', { count: stats.totalDrives }) : undefined },
+    { metricId: 'distance', occurrenceId: 'average-distance',
+      rawValue: hasData && stats.totalDistM !== null ? (stats.tripCount > 0 ? stats.totalDistM / stats.tripCount : 0) : null,
+      label: t('trips.stats.avgPerTrip', 'Avg / Trip'), description: scope,
+      display: { formatter: () => ({ value: fmtInt(stats.avgDistDisplay), unit: distancePref }) },
+      context: t('trips.stats.avgPerTripSub', 'distance per trip') },
+    { metricId: 'count', occurrenceId: 'charges', rawValue: hasData ? stats.totalCharges : null,
+      label: t('trips.stats.charges', 'Total Charges'), description: scope,
+      display: { formatter: raw => ({ value: String(raw), unit: '' }) },
+      context: hasData && stats.totalCharges !== null ? t('trips.stats.chargeSessions', '{{count}} charge sessions', { count: stats.totalCharges }) : undefined },
+  ];
+  const operationalMetrics = useOperationalMetrics(metrics);
+  return (
+    <TripOperationalBrief source={source} metrics={operationalMetrics} scope={scope}
+      eyebrow={t('trips.brief.list.eyebrow', 'Trip reports')}
+      title={t('trips.brief.list.title', 'Loaded trip summary')}
+      description={t('trips.brief.list.description', 'Distance, energy and recorded cost for the trips on this page; not fleet-wide or full-range totals.')}
+      provenance={t('trips.brief.list.provenance', 'Stored trip records returned by the selected vehicle, date window and pagination.')} />
+  );
+}
+
+/* ─── Hero chart ──────────────────────────────────────────── */
+
+/** Hero panel: horizontal bar chart of the ten longest trips by distance, with
+ *  CSV / JSON export of the full loaded set. Owns loading / empty / error. */
+function TopTripsChart({ trips, isLoading, isError, error, onRetry, className }: SectionStateProps & { className?: string }) {
+  const { t } = useTranslation();
+  const { unitPrefs } = useUnits();
+  const distancePref = unitPrefs.distance;
+
   const chartData = useMemo(
     () =>
-      [...allTrips]
-        .sort((a, b) => b.total_distance_m - a.total_distance_m)
+      [...trips]
+        .sort((a, b) => (b.total_distance_m ?? 0) - (a.total_distance_m ?? 0))
         .slice(0, 10)
         .map((trip) => ({
-          name: trip.name ?? `Trip ${trip.id}`,
-          distance: convertDistanceFromSI(trip.total_distance_m, unitPrefs.distance),
-          energy: trip.total_energy_wh,
+          name: trip.name ?? `${t('trips.row.trip', 'Trip')} ${trip.id}`,
+          distance: Number.isFinite(trip.total_distance_m) ? convertDistanceFromSI(trip.total_distance_m, distancePref) : null,
         })),
-    [allTrips, unitPrefs.distance],
+    [trips, distancePref, t],
   );
 
   const handleExportCSV = () => {
     exportAsCSV(
-      allTrips.map((trip) => ({
+      trips.map((trip) => ({
         id: trip.id,
-        name: trip.name ?? `Trip ${trip.id}`,
+        name: trip.name ?? `${t('trips.row.trip', 'Trip')} ${trip.id}`,
         start_date: trip.start_date,
         end_date: trip.end_date ?? '',
-        distance_m: trip.total_distance_m,
-        energy_wh: trip.total_energy_wh,
-        cost: trip.total_cost,
-        drives: trip.drive_count,
-        charges: trip.charge_count,
+        distance_m: trip.total_distance_m ?? 0,
+        energy_wh: trip.total_energy_wh ?? 0,
+        cost: trip.total_cost ?? 0,
+        drives: trip.drive_count ?? 0,
+        charges: trip.charge_count ?? 0,
       })),
       'teslasync-trips-v2.csv',
     );
   };
 
   const handleExportJSON = () => {
-    exportAsJSON(allTrips, 'teslasync-trips.json');
+    exportAsJSON(trips, 'teslasync-trips.json');
   };
 
-  // Heuristic total for pagination (backend doesn't return total count)
-  const estimatedTotal =
-    allTrips.length < pageSize
-      ? (page - 1) * pageSize + allTrips.length
-      : page * pageSize + 1;
-
-  // totalDist is already a sum of SI meters (Trip.total_distance_m); convert
-  // straight from meters to the display unit. (Previously multiplied by 1000,
-  // which inflated the figure 1000x.)
-  const totalDistDisplay = convertDistanceFromSI(totalDist, unitPrefs.distance);
+  const canExport = trips.length > 0;
 
   return (
-    <PageContainer
-      title={t('trips.title', 'Trips')}
-      subtitle={t('trips.subtitle', 'Multi-drive trip reports with distance and cost tracking')}
+    <div className={className}>
+    <ChartCard
+      title={t('trips.chart.title', 'Top Trips by Distance')}
+      ariaLabel={t('trips.chart.aria', 'Top trips ranked by distance horizontal bar chart')}
+      data={chartData}
+      dataColumns={[
+        { key: 'name', label: t('trips.chart.col.trip', 'Trip') },
+        { key: 'distance', label: `${t('trips.chart.distance', 'Distance')} (${distancePref})` },
+      ]}
+      height={280}
+      size="standard"
+      exportable
       loading={isLoading}
-      actions={
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <VehicleSelect />
-          <RangePicker
-            value={{ start: startDate, end: endDate }}
-            onChange={(r) => {
-              setRangeBatch({ from: r.start, to: r.end, page: null });
-            }}
-            align="end"
-            triggerTestId="trip-list-range"
-          />
-          <DataFreshnessAuto query={tripsQuery} />
-          <SavedViewMenu
-            route="/trips"
-            currentQuery={savedView.currentQuery}
-            onApply={savedView.apply}
-          />
+      empty={!isLoading && !isError && chartData.length === 0}
+      action={
+        <div className="flex min-w-0 flex-wrap gap-2">
+          <Button wrapLabel variant="ghost" size="sm" className="min-h-11 min-w-11 md:min-h-9 md:min-w-9" onClick={handleExportCSV} disabled={!canExport}>
+            <Icon icon={Download} size="sm" className="me-1" />
+            {t('trips.export.csv', 'CSV')}
+          </Button>
+          <Button wrapLabel variant="ghost" size="sm" className="min-h-11 min-w-11 md:min-h-9 md:min-w-9" onClick={handleExportJSON} disabled={!canExport}>
+            <Icon icon={Download} size="sm" className="me-1" />
+            {t('trips.export.json', 'JSON')}
+          </Button>
         </div>
       }
     >
-      <PullToRefresh onRefresh={async () => { await refetchTrips(); }}>
-      {/* Date Range Filter */}
-      {/* Stats Cards */}
-      <FadeIn delay={0.05}>
-        {isLoading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 my-6">
-            {[1, 2, 3, 4].map((i) => (
-              <Skeleton key={i} className="h-24 rounded-xl" />
-            ))}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 my-6">
-            <MetricCard
-              label={t('trips.stats.distance', 'Total Distance')}
-              value={`${fmtInt(totalDistDisplay)} ${unitPrefs.distance}`}
-              icon={<MapPin className="h-4 w-4" />}
-              color="cyan"
-              subtitle={t('trips.stats.tripCount', '{{count}} trips', { count: allTrips.length })}
+      {isError ? (
+        <div className="flex h-full items-center justify-center">
+          <QueryError error={error} onRetry={onRetry} resourceName={t('trips.title', 'Trips')} />
+        </div>
+      ) : (
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={chartData} layout="vertical">
+            {chartGrid}
+            <XAxis type="number" tick={axisTick} />
+            <YAxis dataKey="name" type="category" tick={axisTick} width={80} />
+            <Tooltip content={<ChartTooltip />} />
+            <Bar
+              dataKey="distance"
+              fill={DISTANCE_COLOR}
+              name={`${t('trips.chart.distance', 'Distance')} (${distancePref})`}
+              radius={[0, 4, 4, 0]}
+              {...chartAnimationProps()}
             />
-            <MetricCard
-              label={t('trips.stats.energy', 'Energy Used')}
-              value={formatEnergy(totalEnergy)}
-              icon={<Zap className="h-4 w-4" />}
-              color="amber"
-              subtitle={t('trips.stats.driveCount', '{{count}} drives', { count: totalDrives })}
-            />
-            <MetricCard
-              label={t('trips.stats.cost', 'Total Cost')}
-              value={formatCurrency(totalCost)}
-              icon={<DollarSign className="h-4 w-4" />}
-              color="green"
-              subtitle={
-                totalDistDisplay > 0
-                  ? `${formatCurrency((totalCost / totalDistDisplay) * 100)}/100${unitPrefs.distance}`
-                  : formatCurrency(0)
-              }
-            />
-            <MetricCard
-              label={t('trips.stats.total', 'Total Trips')}
-              value={`${allTrips.length}`}
-              icon={<Route className="h-4 w-4" />}
-              color="purple"
-              subtitle={t('trips.stats.totalDrives', '{{count}} total drives', { count: totalDrives })}
-            />
-          </div>
-        )}
-      </FadeIn>
-
-      {/* Top Trips Chart */}
-      <FadeIn delay={0.1}>
-        <ChartContainer
-          title={t('trips.chart.title', 'Top Trips by Distance')}
-          ariaLabel={t('trips.chart.title.aria', 'Top trips ranked by distance horizontal bar chart')}
-          data={chartData.map((c) => ({ name: c.name, distance: c.distance }))}
-          dataColumns={[
-            { key: 'name', label: t('trips.chart.col.trip', 'Trip') },
-            { key: 'distance', label: `${t('trips.chart.distance', 'Distance')} (${unitPrefs.distance})` },
-          ]}
-          height={280}
-          className="mb-6"
-          action={
-            <div className="flex gap-2">
-              <Button variant="ghost" size="sm" onClick={handleExportCSV}>
-                <Download className="h-3.5 w-3.5 mr-1" />
-                {t('trips.export.csv', 'CSV')}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={handleExportJSON}>
-                <Download className="h-3.5 w-3.5 mr-1" />
-                {t('trips.export.json', 'JSON')}
-              </Button>
-            </div>
-          }
-        >
-          {chartData.length > 0 ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} layout="vertical" {...chartAnimation}>
-                <defs>
-                  <ChartGradient id="tripGrad" color="#00f0ff" opacity={0.8} />
-                </defs>
-                {chartGrid}
-                <XAxis type="number" tick={axisTickSm} />
-                <YAxis dataKey="name" type="category" tick={axisTickSm} width={80} />
-                <Tooltip content={<ChartTooltip />} />
-                <Bar
-                  dataKey="distance"
-                  fill="url(#tripGrad)"
-                  name={`${t('trips.chart.distance', 'Distance')} (${unitPrefs.distance})`}
-                  radius={[0, 4, 4, 0]}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Route className="h-12 w-12" />} message={t('trips.chart.empty', 'No trip data to chart')} />
-          )}
-        </ChartContainer>
-      </FadeIn>
-
-      {/* Trip List */}
-      <FadeIn delay={0.15}>
-        <GlassPanel className="p-4 sm:p-6">
-          <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-4">
-            {t('trips.list.heading', 'All Trips')}
-          </h3>
-          {allTrips.length === 0 ? (
-            <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */ icon={<Route className="h-12 w-12" />} message={t('trips.list.empty', 'No trips recorded yet')} />
-          ) : (
-            <div className="space-y-3">
-              {allTrips.map((trip) => (
-                <TripRow
-                  key={trip.id}
-                  trip={trip}
-                  distancePref={unitPrefs.distance}
-                  efficiencyUnit={efficiencyUnit}
-                />
-              ))}
-            </div>
-          )}
-        </GlassPanel>
-      </FadeIn>
-
-      {/* Pagination */}
-      {allTrips.length > 0 && (
-        <Pagination
-          page={page}
-          pageSize={pageSize}
-          total={estimatedTotal}
-          onPageChange={setPage}
-          onPageSizeChange={(s) => {
-            setRangeBatch({ size: String(s), page: null });
-          }}
-        />
+          </BarChart>
+        </ResponsiveContainer>
       )}
-      </PullToRefresh>
-    </PageContainer>
+    </ChartCard>
+    </div>
   );
 }
 
-/* ─── Trip Row ───────────────────────────────────────────── */
+/* ─── Energy side panel ───────────────────────────────────── */
 
-interface TripRowProps {
-  trip: Trip;
-  distancePref: DistanceUnitPref;
-  efficiencyUnit: string;
-}
-
-function TripRow({ trip, distancePref, efficiencyUnit }: TripRowProps) {
+/** Bento side panel ranking the most energy-hungry trips as a MetricBar ladder.
+ *  Shares the trips source with the hero chart; owns its own states. */
+function TripEnergyPanel({ trips, isLoading, isError, error, onRetry }: SectionStateProps) {
   const { t } = useTranslation();
-  const { formatCurrency } = useFormatting();
   const { formatEnergy } = useUnits();
 
-  const whPerKm = trip.total_distance_m > 0
-    ? (trip.total_energy_wh / (trip.total_distance_m / 1000))
-    : 0;
-  const efficiencyDisplay = distancePref === 'mi' ? whPerKm * KM_PER_MILE : whPerKm;
-  const distanceDisplay = convertDistanceFromSI(trip.total_distance_m, distancePref);
+  const rows = useMemo(() => {
+    const ranked = [...trips]
+      .filter((trip) => (trip.total_energy_wh ?? 0) > 0)
+      .sort((a, b) => (b.total_energy_wh ?? 0) - (a.total_energy_wh ?? 0))
+      .slice(0, ENERGY_ROWS);
+    const max = ranked.reduce((m, trip) => Math.max(m, trip.total_energy_wh ?? 0), 0);
+    return { ranked, max };
+  }, [trips]);
 
   return (
-    <GlassPanel className="p-3 sm:p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-      <div className="flex items-center gap-3 sm:gap-4">
-        <div className="h-10 w-10 rounded-full flex items-center justify-center bg-cyan-500/10">
-          <Route className="h-5 w-5 text-cyan-400" />
+    <LayoutCard title={t('trips.energy.title', 'Top Trips by Energy')}>
+      {isLoading ? (
+        <Skeleton height={220} />
+      ) : isError ? (
+        <QueryError error={error} onRetry={onRetry} resourceName={t('trips.title', 'Trips')} />
+      ) : rows.ranked.length === 0 ? (
+        <EmptyState
+          icon={<Icon icon={Zap} size="xl" />}
+          message={t('trips.energy.empty', 'No energy data to rank yet')}
+          action={{ label: t('common.retry', 'Retry'), onClick: onRetry }}
+        />
+      ) : (
+        <div className="space-y-3">
+          {rows.ranked.map((trip) => (
+            <MetricBar
+              key={trip.id}
+              label={trip.name ?? `${t('trips.row.trip', 'Trip')} #${trip.id}`}
+              value={trip.total_energy_wh ?? 0}
+              max={rows.max || (trip.total_energy_wh ?? 1)}
+              color={ENERGY_COLOR}
+              fill="solid"
+              sublabel={formatEnergy(trip.total_energy_wh ?? 0)}
+            />
+          ))}
         </div>
-        <div>
-          <p className="text-sm font-semibold text-[var(--text-primary)]">
-            {trip.name ?? `${t('trips.row.trip', 'Trip')} #${trip.id}`}
-          </p>
-          <div className="flex items-center gap-3 mt-0.5">
-            <InlineMetric icon={<Calendar />} value={formatDate(trip.start_date)} />
-            <InlineMetric icon={<Clock />} value={formatDuration(trip.start_date, trip.end_date ?? null)} />
-            <span className="text-[11px] text-[var(--text-muted)]">
-              {t('trips.row.drives', '{{count}} drives', { count: trip.drive_count })}
-            </span>
-            {trip.charge_count > 0 && (
-              <span className="text-[11px] text-[var(--text-muted)]">
-                {t('trips.row.charges', '{{count}} charges', { count: trip.charge_count })}
-              </span>
-            )}
-          </div>
-        </div>
-      </div>
+      )}
+    </LayoutCard>
+  );
+}
 
-      <div className="flex items-center gap-4 sm:gap-6 text-right w-full sm:w-auto justify-end">
-        <div>
-          <p className="text-sm font-bold text-[var(--text-primary)]">
-            {fmtInt(distanceDisplay)} {distancePref}
-          </p>
-          <p className="text-[10px] text-[var(--text-muted)]">
-            {t('trips.row.drives', '{{count}} drives', { count: trip.drive_count })}
-          </p>
-        </div>
-        <div>
-          <p className="text-sm font-bold text-amber-400">
-            {formatEnergy(trip.total_energy_wh)}
-          </p>
-          <p className="text-[10px] text-[var(--text-muted)]">
-            {trip.total_distance_m > 0
-              ? `${fmtInt(efficiencyDisplay)} ${efficiencyUnit}`
-              : `0 ${efficiencyUnit}`}
-          </p>
-        </div>
-        {trip.total_cost > 0 && (
-          <div>
-            <p className="text-sm font-bold text-emerald-400">
-              {formatCurrency(trip.total_cost)}
-            </p>
-            <p className="text-[10px] text-[var(--text-muted)]">{t('trips.row.cost', 'cost')}</p>
+/* ─── Trip card ───────────────────────────────────────────── */
+
+/** A single trip rendered as a bento grid cell — header, meta badges, and a
+ *  distance / energy / cost stat footer. */
+function TripCard({ trip }: { trip: Trip }) {
+  const { fmtInt } = useNumberFormatting();
+  const { t } = useTranslation();
+  const { unitPrefs, formatEnergy } = useUnits();
+  const { formatCurrency } = useFormatting();
+
+  const distancePref = unitPrefs.distance;
+  const distanceM = Number.isFinite(trip.total_distance_m) ? trip.total_distance_m : null;
+  const energyWh = Number.isFinite(trip.total_energy_wh) ? trip.total_energy_wh : null;
+  const cost = Number.isFinite(trip.total_cost) ? trip.total_cost : null;
+  const driveCount = trip.drive_count ?? 0;
+  const chargeCount = trip.charge_count ?? 0;
+
+  const distanceDisplay = distanceM === null ? null : convertDistanceFromSI(distanceM, distancePref);
+  const whPerKm = distanceM !== null && distanceM > 0 && energyWh !== null ? energyWh / (distanceM / 1000) : null;
+  const efficiencyDisplay = whPerKm === null ? null : convertEfficiencyFromSI(whPerKm, distancePref);
+  const efficiencyUnit = distancePref === 'mi' ? 'Wh/mi' : 'Wh/km';
+
+  return (
+    <LayoutCard
+      title={trip.name ?? `${t('trips.row.trip', 'Trip')} #${trip.id}`}
+      size="third"
+      actions={
+        <span
+          aria-hidden="true"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-shape-sm bg-[var(--surface-2)]"
+        >
+          <Icon icon={Route} size="lg" className="text-[var(--text-secondary)]" />
+        </span>
+      }
+    >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <InlineMetric icon={<Icon icon={Calendar} />} value={formatDate(trip.start_date)} />
+            <InlineMetric
+              icon={<Icon icon={Clock} />}
+              value={formatDuration(
+                trip.start_date,
+                trip.end_date ?? null,
+                t('trips.card.inProgress', 'In progress'),
+              )}
+            />
           </div>
+
+      <div className="flex flex-wrap gap-2">
+        <Badge variant="neutral" size="sm">
+          {t('trips.card.drives', '{{count}} drives', { count: driveCount })}
+        </Badge>
+        {chargeCount > 0 && (
+          <Badge variant="neutral" size="sm">
+            {t('trips.card.charges', '{{count}} charges', { count: chargeCount })}
+          </Badge>
         )}
       </div>
-    </GlassPanel>
+
+      <div className="mt-auto grid grid-cols-3 gap-2 border-t border-[var(--border-subtle)] pt-3">
+        <div className="min-w-0">
+          <MetricLabel>{t('trips.card.distance', 'Distance')}</MetricLabel>
+          <Text as="p" variant="body" className="mt-0.5 break-words tabular-nums [overflow-wrap:anywhere]">
+            {distanceDisplay === null ? '—' : fmtInt(distanceDisplay)} {distancePref}
+          </Text>
+        </div>
+        <div className="min-w-0">
+          <MetricLabel>{t('trips.card.energy', 'Energy')}</MetricLabel>
+          <Text as="p" variant="body" className="mt-0.5 break-words tabular-nums [overflow-wrap:anywhere]">
+            {formatEnergy(energyWh)}
+          </Text>
+          <Caption className="block break-words [overflow-wrap:anywhere]">
+            {efficiencyDisplay !== null
+              ? `${fmtInt(efficiencyDisplay)} ${efficiencyUnit}`
+              : '—'}
+          </Caption>
+        </div>
+        <div className="min-w-0">
+          <MetricLabel>{t('trips.card.cost', 'Cost')}</MetricLabel>
+          <Text as="p" variant="body" className="mt-0.5 break-words tabular-nums [overflow-wrap:anywhere]">
+            {cost !== null ? formatCurrency(cost) : '—'}
+          </Text>
+        </div>
+      </div>
+    </LayoutCard>
   );
 }

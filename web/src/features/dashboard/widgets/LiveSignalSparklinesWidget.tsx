@@ -2,13 +2,24 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Activity, TrendingUp, TrendingDown, Minus } from 'lucide-react';
 import { Sparkline } from '@/components/charts';
-import { EmptyState } from '@/components/feedback';
+import { EmptyState, QueryError, StaleRefreshWarning } from '@/components/feedback';
+import { Caption, Text } from '@/components/ui';
 import { useVehicles } from '@/api/hooks/useVehicles';
 import { useSignals, useSignalGaps, useSignalHistory } from '@/api/hooks/useTelemetry';
-import { fmtNumber } from '@/lib/numberFormat';
-import { NEON_COLORS } from '@/components/charts';
+
+import { CHART_COLORS } from '@/lib/colors';
 import { WidgetShell } from './WidgetShell';
 import type { WidgetProps } from './types';
+import { useNumberFormatting } from '@/hooks/useNumberFormatting';
+import { useUnits } from '@/hooks/useUnits';
+import {
+  convertDistanceFromSI,
+  convertSpeedFromSI,
+  convertTempFromSI,
+} from '@/lib/unitConversion';
+import { useDataState, useCombinedDataState } from '@/hooks/useDataState';
+import { dashboardTokens } from '../lib/dashboardTokens';
+import { cn } from '@/lib/cn';
 
 const DEFAULT_SIGNALS = [
   'BatteryLevel',
@@ -19,28 +30,42 @@ const DEFAULT_SIGNALS = [
   'PackCurrent',
 ];
 
-const SIGNAL_COLORS = [
-  NEON_COLORS[0], // cyan
-  NEON_COLORS[1], // purple
-  NEON_COLORS[2], // amber
-  '#10b981',      // emerald
-  '#3b82f6',      // blue
-  '#f43f5e',      // rose
+// Categorical signals need distinct teal/violet/amber/green/blue/rose marks,
+// not vehicle-state colors that may resolve to the same blue.
+export const SIGNAL_COLORS = [
+  CHART_COLORS[1],
+  CHART_COLORS[6],
+  CHART_COLORS[3],
+  CHART_COLORS[2],
+  CHART_COLORS[0],
+  CHART_COLORS[5],
 ];
 
 /** Pretty-print a PascalCase signal name as spaced words */
-function formatSignalName(name: string): string {
+export function formatSignalName(name: string): string {
   return name.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
 }
 
 /** Extract numeric value from a live signal entry */
-function extractNumericValue(value: unknown): number | null {
+export function extractNumericValue(value: unknown): number | null {
   if (typeof value === 'number' && isFinite(value)) return value;
   if (typeof value === 'string') {
-    const n = parseFloat(value);
+    if (value.trim() === '') return null;
+    const n = Number(value);
     if (isFinite(n)) return n;
   }
   return null;
+}
+
+export type SignalDisplayKind = 'percent' | 'speed' | 'temperature' | 'distance' | 'current' | 'number';
+
+export function getSignalDisplayKind(signal: string): SignalDisplayKind {
+  if (signal === 'BatteryLevel') return 'percent';
+  if (signal === 'VehicleSpeed' || signal.toLowerCase().includes('speed')) return 'speed';
+  if (signal === 'OutsideTemp' || signal === 'InsideTemp' || signal.toLowerCase().includes('temp')) return 'temperature';
+  if (signal === 'Odometer' || signal.toLowerCase().includes('odometer') || signal.toLowerCase().includes('distance')) return 'distance';
+  if (signal === 'PackCurrent' || signal.toLowerCase().includes('current')) return 'current';
+  return 'number';
 }
 
 interface SignalRowProps {
@@ -52,15 +77,27 @@ interface SignalRowProps {
 }
 
 function SignalSparklineRow({ vehicleId, signal, liveValue, color, isWide }: SignalRowProps) {
-  const { data: history } = useSignalHistory(vehicleId, encodeURIComponent(signal), 1);
+  const { fmtNumber } = useNumberFormatting();
+  const { unitPrefs, formatSpeed, formatTemperature, formatDistance } = useUnits();
+  const historyQuery = useSignalHistory(vehicleId, encodeURIComponent(signal), 1);
+  const { data: history } = historyQuery;
+  const historyState = useDataState({
+    ...historyQuery,
+    data: historyQuery.isError && (!Array.isArray(history?.data) || history.data.length === 0) ? undefined : history,
+  }, { provenance: 'historical' });
   const { t } = useTranslation('dashboard');
 
   const numericPoints = useMemo(() => {
-    const points = history?.data ?? [];
-    return points
-      .map((p) => p.valueNum)
-      .filter((v): v is number => v != null && isFinite(v));
-  }, [history]);
+    const points = Array.isArray(history?.data) ? history.data : [];
+    const raw = points
+      .map((p) => p?.value)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const kind = getSignalDisplayKind(signal);
+    if (kind === 'speed') return raw.map((value) => convertSpeedFromSI(value, unitPrefs.speed));
+    if (kind === 'temperature') return raw.map((value) => convertTempFromSI(value, unitPrefs.temperature));
+    if (kind === 'distance') return raw.map((value) => convertDistanceFromSI(value, unitPrefs.distance));
+    return raw;
+  }, [history, signal, unitPrefs.speed, unitPrefs.temperature, unitPrefs.distance]);
 
   const currentValue = extractNumericValue(liveValue);
   const hasSparkline = numericPoints.length >= 2;
@@ -79,39 +116,68 @@ function SignalSparklineRow({ vehicleId, signal, liveValue, color, isWide }: Sig
   }, [numericPoints]);
 
   const TrendIcon = trend === 'up' ? TrendingUp : trend === 'down' ? TrendingDown : Minus;
-  const trendColor = trend === 'up' ? '#10b981' : trend === 'down' ? '#ef4444' : '#6b7280';
+  const trendLabel =
+    trend === 'up'
+      ? t('widget.trendUp', 'Trending up')
+      : trend === 'down'
+        ? t('widget.trendDown', 'Trending down')
+        : t('widget.trendFlat', 'No change');
+
+  const label = formatSignalName(signal);
+  const kind = getSignalDisplayKind(signal);
+  const formattedValue = useMemo(() => {
+    if (currentValue == null) return null;
+    if (kind === 'percent') return `${fmtNumber(currentValue, 1)}%`;
+    if (kind === 'speed') return formatSpeed(currentValue, { precision: 1 });
+    if (kind === 'temperature') return formatTemperature(currentValue, { precision: 1 });
+    if (kind === 'distance') return formatDistance(currentValue, { precision: 1 });
+    if (kind === 'current') return `${fmtNumber(currentValue, 1)} A`;
+    return fmtNumber(currentValue);
+  }, [currentValue, fmtNumber, formatDistance, formatSpeed, formatTemperature, kind]);
 
   return (
-    <div className="flex items-center gap-2 py-1.5 border-b border-white/[0.04] last:border-b-0">
-      {/* Color indicator */}
-      <div className="w-1 h-6 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
-
-      {/* Label + value */}
-      <div className="flex-1 min-w-0">
-        <p className="text-[10px] text-[var(--text-secondary)] truncate leading-tight">
-          {formatSignalName(signal)}
-        </p>
-        <p className="text-xs font-bold text-[var(--text-primary)] leading-tight">
-          {currentValue != null ? fmtNumber(currentValue, 1) : '—'}
-        </p>
+    <div className={cn(
+      'grid min-w-0 items-center border-b border-[var(--border-subtle)] py-2 last:border-b-0',
+      isWide ? 'grid-cols-[minmax(0,1fr)_minmax(56px,80px)_16px]' : 'grid-cols-[minmax(0,1fr)_56px_16px]',
+      'gap-2.5',
+    )}>
+      <div className="min-w-0">
+        <Caption className="block truncate" title={label}>
+          {label}
+        </Caption>
+        <Text as="p" size="lg" weight="semibold" color="primary" className="truncate tabular-nums" title={formattedValue ?? undefined}>
+          {formattedValue ?? '—'}
+        </Text>
       </div>
 
-      {/* Sparkline */}
-      {hasSparkline ? (
+      {!historyState.fatalError && (hasSparkline ? (
         <Sparkline
           data={numericPoints}
           color={color}
           width={isWide ? 80 : 56}
           height={20}
+          ariaLabel={`${label} ${t('widget.trendSparkline', 'trend')}`}
         />
       ) : (
-        <span className="text-[9px] text-[var(--text-muted)] w-14 text-center">
+        <Caption className="w-14 break-words text-center">
           {t('widget.noHistory', 'no data')}
-        </span>
-      )}
+        </Caption>
+      ))}
 
-      {/* Trend indicator */}
-      <TrendIcon className="h-3 w-3 flex-shrink-0" style={{ color: trendColor }} />
+      <span role="img" aria-label={numericPoints.length >= 4 ? trendLabel : t('widget.noHistory', 'no data')} className="col-start-3 row-start-1 flex-shrink-0">
+        <TrendIcon className={cn(
+          'h-3.5 w-3.5',
+          trend === 'up' && 'text-emerald-300',
+          trend === 'down' && 'text-rose-300',
+          trend === 'flat' && 'text-[var(--text-muted)]',
+        )} aria-hidden="true" />
+      </span>
+      {historyState.fatalError && (
+        <div className="col-span-full min-w-0">
+          <QueryError error={historyState.fatalError} onRetry={() => { void historyQuery.refetch(); }} />
+        </div>
+      )}
+      <StaleRefreshWarning state={historyState} className="col-span-full w-full min-w-0" />
     </div>
   );
 }
@@ -121,8 +187,23 @@ export default function LiveSignalSparklinesWidget({ vehicleId, config, size }: 
   const { data: vehicles } = useVehicles();
   const id = vehicleId ?? vehicles?.[0]?.id ?? 0;
 
-  const { data: availableSignals, isLoading: signalsLoading } = useSignals(id);
-  const { data: liveData, isLoading: liveLoading, isFetching: liveFetching, isStale: liveStale, isError: liveError, dataUpdatedAt: liveUpdatedAt, refetch: refetchLive } = useSignalGaps(id);
+  const signalsQuery = useSignals(id);
+  const liveQuery = useSignalGaps(id);
+  const { data: availableSignals, isLoading: signalsLoading } = signalsQuery;
+  const { data: liveData, isLoading: liveLoading, isFetching: liveFetching, isStale: liveStale, isError: liveError, dataUpdatedAt: liveUpdatedAt, refetch: refetchLive } = liveQuery;
+  const signalsState = useDataState({
+    ...signalsQuery,
+    data: signalsQuery.isError && (!Array.isArray(availableSignals) || availableSignals.length === 0) ? undefined : availableSignals,
+  });
+  const liveState = useDataState({
+    ...liveQuery,
+    data: liveError && (!liveData || Object.keys(liveData).length === 0) ? undefined : liveData,
+  });
+  const dataState = useCombinedDataState([signalsState, liveState]);
+  const handleRefresh = () => {
+    void refetchLive();
+    void signalsQuery.refetch();
+  };
 
   const isLoading = signalsLoading || liveLoading;
 
@@ -132,7 +213,7 @@ export default function LiveSignalSparklinesWidget({ vehicleId, config, size }: 
       ? (config.signals as unknown[]).filter((s): s is string => typeof s === 'string')
       : DEFAULT_SIGNALS;
 
-    const available = new Set(availableSignals ?? []);
+    const available = new Set(Array.isArray(availableSignals) ? availableSignals.filter((s) => typeof s === 'string') : []);
     if (available.size === 0) return raw.slice(0, 6);
 
     const filtered = raw.filter((s) => available.has(s));
@@ -148,15 +229,33 @@ export default function LiveSignalSparklinesWidget({ vehicleId, config, size }: 
 
   return (
     <WidgetShell
-      title={t('widget.liveSparklines', 'Live Signal Sparklines')}
+      title={t('widget.liveSparklines', 'Live signal sparklines')}
       icon={<Activity className="h-3.5 w-3.5 text-neon-cyan" />}
       loading={isLoading}
+      dataState={{
+        ...dataState, retry: handleRefresh, data: liveData ?? availableSignals,
+        hasData: liveData != null || availableSignals != null,
+        fatalError: signalsState.hasData || liveState.hasData ? null : signalsState.fatalError ?? liveState.fatalError,
+        status: id <= 0 ? 'unavailable' : dataState.status,
+      }}
       updatedAt={liveUpdatedAt}
       isFetching={liveFetching}
       isStale={liveStale}
       isError={liveError}
-      onRefresh={() => refetchLive()}
+      onRefresh={handleRefresh}
     >
+      {signalsState.fatalError && (
+        <div className="mb-2 min-w-0">
+          <Caption className="block break-words">{t('widget.signalHealth.sourceCatalog', 'Signal catalog')}</Caption>
+          <QueryError error={signalsState.fatalError} onRetry={signalsState.retry ?? undefined} />
+        </div>
+      )}
+      {liveState.fatalError && (
+        <div className="mb-2 min-w-0">
+          <Caption className="block break-words">{t('widget.signalHealth.sourceLive', 'Live signals')}</Caption>
+          <QueryError error={liveState.fatalError} onRetry={liveState.retry ?? undefined} />
+        </div>
+      )}
       {configuredSignals.length === 0 ? (
         <EmptyState /* no-action: transient empty state — surfaces when source data is missing; no specific recovery action available */
           icon={<Activity className="h-5 w-5" />}
@@ -164,7 +263,7 @@ export default function LiveSignalSparklinesWidget({ vehicleId, config, size }: 
           className="py-4"
         />
       ) : (
-        <div className={useTwoColumns ? 'grid grid-cols-2 gap-x-4' : undefined}>
+        <div className={useTwoColumns ? `grid ${dashboardTokens.columns[2]} gap-x-4` : undefined}>
           {configuredSignals.map((signal, i) => (
             <SignalSparklineRow
               key={signal}

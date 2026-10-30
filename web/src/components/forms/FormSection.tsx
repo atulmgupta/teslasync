@@ -1,24 +1,44 @@
-import { type ReactNode } from 'react'
-import { cn } from '../../lib/cn'
+import { type AriaAttributes, type ReactNode, useId } from 'react'
+import { HelperText, PanelTitle } from '@/components/ui/Typography'
+import { cn } from '@/lib/cn'
 
-interface FormSectionProps {
+export interface FormSectionProps extends Pick<AriaAttributes, 'aria-invalid' | 'aria-describedby'> {
+  /** Visible heading, rendered as an `<h3>` and used as the group's
+   * accessible name via `aria-labelledby`. */
   title: string
+  /** Optional supporting copy shown under the title and wired to the group
+   * via `aria-describedby`. An empty string is treated as absent. */
   description?: string
+  /** The grouped form controls. */
   children: ReactNode
+  /** Extra classes merged onto the wrapping panel. */
   className?: string
 }
 
-/** Labeled fieldset for grouping form controls with consistent spacing. */
-export function FormSection({ title, description, children, className }: FormSectionProps) {
+/** Accessible group for form controls with consistent spacing. */
+export function FormSection({ title, description, children, className, 'aria-invalid': invalid, 'aria-describedby': describedBy }: FormSectionProps) {
+  const headingId = useId()
+  const descriptionId = useId()
+  const hasDescription = Boolean(description)
+
   return (
-    <div className={cn('glass-panel p-5 sm:p-6 space-y-4', className)}>
+    <fieldset
+      aria-labelledby={headingId}
+      aria-describedby={[hasDescription ? descriptionId : undefined, describedBy].filter(Boolean).join(' ') || undefined}
+      aria-invalid={invalid}
+      className={cn('glass-panel min-w-0 overflow-visible p-4 sm:p-6 space-y-4', className)}
+    >
       <div>
-        <h3 className="section-title">{title}</h3>
-        {description && <p className="mt-1 text-xs text-[var(--text-muted)]">{description}</p>}
+        <PanelTitle id={headingId} className="break-words">{title}</PanelTitle>
+        {hasDescription && (
+          <HelperText id={descriptionId} className="mt-1 break-words">
+            {description}
+          </HelperText>
+        )}
       </div>
       <div className="space-y-4">
         {children}
       </div>
-    </div>
+    </fieldset>
   )
 }

@@ -39,9 +39,31 @@ var (
 	// is false (e.g. Anthropic.Embed).
 	ErrCapabilityNotSupported = errors.New("ai/provider: capability not supported by this adapter")
 
+	// ErrStreamFinal prevents a caller from replaying a failed Stream as Chat
+	// after an adapter has already applied its protocol negotiation policy.
+	ErrStreamFinal = errors.New("ai/provider: stream failure must not be replayed")
+
 	// ErrUpstream is the catch-all for non-2xx responses or transport
 	// failures from the underlying provider. Wrapped with %w so the
 	// raw error remains inspectable; the message includes the HTTP
 	// status when available so logs are self-explanatory.
 	ErrUpstream = errors.New("ai/provider: upstream request failed")
 )
+
+// NormalizeFinishReason maps provider-specific terminal reasons onto the
+// portable Finish* constants. An empty return value means the provider did not
+// supply a recognized terminal reason.
+func NormalizeFinishReason(reason string) string {
+	switch reason {
+	case FinishStop, "end_turn", "stop_sequence":
+		return FinishStop
+	case FinishToolCalls, "tool_use":
+		return FinishToolCalls
+	case FinishLength, "max_tokens":
+		return FinishLength
+	case FinishContentFilter:
+		return FinishContentFilter
+	default:
+		return ""
+	}
+}

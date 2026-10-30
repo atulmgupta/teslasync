@@ -75,10 +75,40 @@ describe('featureCatalog', () => {
       expect(out.some((e) => e.to === '/charging')).toBe(true);
     });
 
+    it('describes the Action Center as a decision surface with evidence', () => {
+      const out = filterFeatureCatalog(catalog, 'evidence confidence');
+      expect(out.some((entry) => entry.to === '/action-center')).toBe(true);
+    });
+
+    it('describes journeys as vehicle-scoped Autopilot sessions rather than stitched drives', () => {
+      const journey = catalog.find((entry) => entry.to === '/journeys');
+      expect(journey?.description).toBe(
+        'Vehicle-scoped Journey Autopilot sessions: planning, live drive, and debrief.',
+      );
+      expect(filterFeatureCatalog(catalog, 'vehicle-scoped autopilot sessions')).toContain(journey);
+      expect(filterFeatureCatalog(catalog, 'planning live debrief')).toContain(journey);
+      expect(filterFeatureCatalog(catalog, 'consecutive drives')).not.toContain(journey);
+      expect(filterFeatureCatalog(catalog, 'multi-leg trips').some((entry) => entry.to === '/trips')).toBe(true);
+    });
+
     it('matches against the section title', () => {
       const out = filterFeatureCatalog(catalog, 'Diagnostics');
       expect(out.every((e) => e.section === 'Diagnostics')).toBe(true);
       expect(out.length).toBeGreaterThan(0);
+    });
+
+    it('matches translated labels and sections while retaining English search', () => {
+      const charging = catalog.find((entry) => entry.to === '/charging')!;
+      const translate = (key: string, fallback: string) =>
+        key === charging.labelKey ? 'Recarga' :
+        key === charging.sectionKey ? 'Carga eléctrica' : fallback;
+
+      expect(filterFeatureCatalog(catalog, 'recarga', translate)).toContain(charging);
+      expect(filterFeatureCatalog(catalog, charging.label, translate)).toContain(charging);
+      const localizedSection = filterFeatureCatalog(catalog, 'carga eléctrica', translate);
+      expect(localizedSection.length).toBeGreaterThan(1);
+      expect(localizedSection.every((entry) => entry.section === charging.section)).toBe(true);
+      expect(filterFeatureCatalog(catalog, charging.section, translate)).toEqual(localizedSection);
     });
 
     it('uses AND-token matching across multiple words', () => {

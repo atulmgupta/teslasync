@@ -27,3 +27,18 @@ func IsCharging(raw string) bool {
 func IsChargeComplete(raw string) bool {
 	return strings.Contains(raw, ChargeStateComplete)
 }
+
+func isExplicitChargeState(raw, state string) bool {
+	return raw == state ||
+		raw == "ChargeState"+state ||
+		raw == "DetailedChargeState"+state
+}
+
+// IsChargeEnded reports whether a charge-state transition means the cable is
+// unplugged. Tesla Stopped is a pause (schedule, user pause, Supercharger
+// hold). Complete is charge-limit reached while still plugged. NoPower is
+// plugged with a dead EVSE. Unknown is not evidence. None of those end a
+// session. Only Disconnected is unplug.
+func IsChargeEnded(raw string) bool {
+	return isExplicitChargeState(raw, ChargeStateDisconnected)
+}

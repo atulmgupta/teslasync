@@ -1,14 +1,18 @@
-import { useCallback, useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import {
   Input as UiInput,
   Select as UiSelect,
+  Text,
   Toggle,
   Button as UiButton,
 } from '@/components/ui';
 import { useGeofences } from '@/api/hooks/useLocations';
 import { DAYS, COMMON_TIMEZONES } from '@/lib/constants';
-import { SIGNAL_FIELD_OPTIONS, BOOL_FIELD_KEYS } from '@/lib/signals';
+import { buildSignalFieldOptions, BOOL_FIELD_KEYS, unitKindForSignal } from '@/lib/signals';
+import { UnitInput, WeekdaySelect } from '@/components/forms';
+import { useSettings } from '@/hooks/useSettings';
 import {
   Clock,
   Zap,
@@ -40,7 +44,7 @@ export const TRIGGER_TYPES: TriggerTypeOption[] = [
   {
     value: 'trigger_event',
     labelKey: 'automations.builder.triggerEvent',
-    fallback: 'Vehicle Event',
+    fallback: 'Vehicle event',
     icon: Zap,
   },
   {
@@ -52,21 +56,21 @@ export const TRIGGER_TYPES: TriggerTypeOption[] = [
   {
     value: 'trigger_signal',
     labelKey: 'automations.builder.triggerSignal',
-    fallback: 'Signal Threshold',
+    fallback: 'Signal threshold',
     icon: Activity,
   },
 ];
 
 const VEHICLE_EVENTS: { value: AutomationEventType; labelKey: string; fallback: string }[] = [
-  { value: 'drive_start', labelKey: 'automations.events.driveStart', fallback: 'Drive Starts' },
-  { value: 'drive_end', labelKey: 'automations.events.driveEnd', fallback: 'Drive Ends' },
-  { value: 'charge_start', labelKey: 'automations.events.chargeStart', fallback: 'Charging Starts' },
-  { value: 'charge_end', labelKey: 'automations.events.chargeEnd', fallback: 'Charging Ends' },
-  { value: 'sleep_start', labelKey: 'automations.events.sleepStart', fallback: 'Sleep Starts' },
-  { value: 'sleep_end', labelKey: 'automations.events.sleepEnd', fallback: 'Sleep Ends' },
-  { value: 'online', labelKey: 'automations.events.online', fallback: 'Comes Online' },
-  { value: 'offline', labelKey: 'automations.events.offline', fallback: 'Goes Offline' },
-  { value: 'sentry_alert', labelKey: 'automations.events.sentryAlert', fallback: 'Sentry Alert' },
+  { value: 'drive_start', labelKey: 'automations.events.driveStart', fallback: 'Drive starts' },
+  { value: 'drive_end', labelKey: 'automations.events.driveEnd', fallback: 'Drive ends' },
+  { value: 'charge_start', labelKey: 'automations.events.chargeStart', fallback: 'Charging starts' },
+  { value: 'charge_end', labelKey: 'automations.events.chargeEnd', fallback: 'Charging ends' },
+  { value: 'sleep_start', labelKey: 'automations.events.sleepStart', fallback: 'Sleep starts' },
+  { value: 'sleep_end', labelKey: 'automations.events.sleepEnd', fallback: 'Sleep ends' },
+  { value: 'online', labelKey: 'automations.events.online', fallback: 'Comes online' },
+  { value: 'offline', labelKey: 'automations.events.offline', fallback: 'Goes offline' },
+  { value: 'sentry_alert', labelKey: 'automations.events.sentryAlert', fallback: 'Sentry alert' },
 ];
 
 const GEOFENCE_EVENTS: { value: AutomationGeofenceEvent; labelKey: string; fallback: string }[] = [
@@ -87,8 +91,8 @@ const SIGNAL_OPERATORS: {
   { value: '>', labelKey: 'automations.operators.greaterThan', fallback: '>' },
   { value: '>=', labelKey: 'automations.operators.greaterThanOrEqual', fallback: '>=' },
   { value: 'changed', labelKey: 'automations.operators.changed', fallback: 'Changed' },
-  { value: 'crossed_above', labelKey: 'automations.operators.crossedAbove', fallback: 'Crossed Above' },
-  { value: 'crossed_below', labelKey: 'automations.operators.crossedBelow', fallback: 'Crossed Below' },
+  { value: 'crossed_above', labelKey: 'automations.operators.crossedAbove', fallback: 'Crossed above' },
+  { value: 'crossed_below', labelKey: 'automations.operators.crossedBelow', fallback: 'Crossed below' },
 ];
 
 interface TriggerConfiguratorProps {
@@ -106,12 +110,26 @@ function parseCronExpr(expr: string): { hour: number; minute: number; days: numb
   if (parts.length !== 5) return null;
   const [min, hr, dom, month, dow] = parts;
   if (dom !== '*' || month !== '*') return null;
+  // Simple mode can only round-trip a single integer minute/hour. Reject
+  // lists, ranges, and steps (e.g. "*/15", "0,30", "9-17") so those stay in
+  // the raw editor instead of being silently flattened to a lossy value.
+  if (!/^\d{1,2}$/.test(min) || !/^\d{1,2}$/.test(hr)) return null;
   const minute = Number.parseInt(min, 10);
   const hour = Number.parseInt(hr, 10);
-  if (Number.isNaN(minute) || Number.isNaN(hour)) return null;
-  const days = dow === '*'
-    ? []
-    : dow.split(',').map(Number).filter((day) => !Number.isNaN(day));
+  if (minute > 59 || hour > 23) return null;
+  const days: number[] = [];
+  if (dow !== '*') {
+    // A weekday range/step ("1-5", "*/2") is a valid cron the simple UI cannot
+    // represent. Only a comma list of 0-6 day indices is safe to parse — any
+    // other token keeps the expression in advanced mode so it is not corrupted
+    // (e.g. a weekday-only schedule must never be shown as "every day").
+    for (const token of dow.split(',')) {
+      if (!/^\d$/.test(token)) return null;
+      const day = Number.parseInt(token, 10);
+      if (day > 6) return null;
+      days.push(day);
+    }
+  }
   return { hour, minute, days };
 }
 
@@ -159,13 +177,15 @@ function signalValueFromInput(
     kind: 'trigger_signal',
     signal: trigger.signal,
     op: trigger.op,
-    value_num: Number.parseFloat(value) || 0,
+    value_num: value.trim() !== '' && Number.isFinite(Number(value)) ? Number(value) : undefined,
   };
 }
 
 export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorProps) {
   const { t } = useTranslation();
-  const { data: geofences } = useGeofences();
+  const { settings } = useSettings();
+  const { data: geofences, isLoading: geofencesLoading, isError: geofencesError, refetch: refetchGeofences } = useGeofences();
+  const [advancedMode, setAdvancedMode] = useState(false);
 
   const geofenceOptions = useMemo(
     () => [
@@ -199,20 +219,12 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
     [t],
   );
 
-  const handleDayToggle = useCallback((days: number[], day: number) => {
-    if (days.length === 0) {
-      return DAYS.map((_, index) => index).filter((index) => index !== day);
-    }
-    const next = days.includes(day)
-      ? days.filter((current) => current !== day)
-      : [...days, day].sort();
-    return next.length === 7 ? [] : next;
-  }, []);
+  const signalFieldOptions = useMemo(() => buildSignalFieldOptions(t, settings), [t, settings]);
 
   switch (trigger.kind) {
     case 'trigger_schedule': {
       const parsed = parseCronExpr(trigger.cron_expr);
-      const isSimple = parsed !== null;
+      const showSimple = parsed !== null && !advancedMode;
       const hour = parsed?.hour ?? 8;
       const minute = parsed?.minute ?? 0;
       const selectedDays = parsed?.days ?? [];
@@ -223,53 +235,54 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
 
       return (
         <div className="space-y-4">
-          {isSimple ? (
+          {showSimple ? (
             <>
               <UiInput
                 label={t('automations.builder.time', 'Time')}
                 type="time"
                 value={`${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`}
                 onChange={(event) => {
-                  const [nextHour, nextMinute] = event.target.value.split(':').map(Number);
-                  updateCron(nextHour ?? hour, nextMinute ?? minute, selectedDays);
+                  const [rawHour, rawMinute] = event.target.value.split(':');
+                  const nextHour = Number.parseInt(rawHour, 10);
+                  const nextMinute = Number.parseInt(rawMinute, 10);
+                  updateCron(
+                    Number.isNaN(nextHour) ? hour : nextHour,
+                    Number.isNaN(nextMinute) ? minute : nextMinute,
+                    selectedDays,
+                  );
                 }}
-                className="w-36"
+                className="min-h-11 w-full md:min-h-10 md:w-36"
               />
               <div>
-                <span className="text-sm font-medium text-gray-700 dark:text-[var(--text-secondary)]">
+                <Text as="span" variant="subhead">
                   {t('automations.builder.days', 'Days')}
-                </span>
-                <div className="mt-1 flex gap-2">
-                  {DAYS.map((label, index) => {
-                    const active = selectedDays.length === 0 || selectedDays.includes(index);
-                    return (
-                      <UiButton
-                        key={label}
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        aria-pressed={active}
-                        className={`!h-10 !w-10 !rounded-lg !p-0 text-xs font-medium ${
-                          active
-                            ? '!bg-[var(--accent)]/20 text-[var(--accent)] ring-1 ring-[var(--accent)]/50'
-                            : '!bg-white/[0.03] text-[var(--text-muted)] hover:!bg-white/[0.06]'
-                        }`}
-                        onClick={() => updateCron(hour, minute, handleDayToggle(selectedDays, index))}
-                      >
-                        {t(`common.days.short.${index}`, label)}
-                      </UiButton>
-                    );
-                  })}
-                </div>
+                </Text>
+                <WeekdaySelect
+                  className="mt-1"
+                  ariaLabel={t('automations.builder.days', 'Days')}
+                  options={DAYS.map((label, id) => ({
+                    id,
+                    label: t(`common.days.short.${id}`, label),
+                    ariaLabel: t(`common.days.short.${id}`, label),
+                  }))}
+                  selectedIds={selectedDays.length === 0 ? DAYS.map((_, id) => id) : selectedDays}
+                  onChange={(days) => updateCron(
+                    hour,
+                    minute,
+                    days.length > selectedDays.length ? days.sort((a, b) => a - b) : days,
+                  )}
+                />
               </div>
             </>
           ) : (
             <UiInput
-              label={t('automations.builder.cronExpr', 'Cron Expression')}
+              label={t('automations.builder.cronExpr', 'Cron expression')}
               help={{
                 i18nKey: 'help.fields.automations.cronExpr',
                 content: 'Standard 5-field cron syntax (minute hour day-of-month month day-of-week). Use the simple mode above for the most common schedules.',
+                className: 'h-11 w-11 shrink-0 md:h-4 md:w-4',
               }}
+              className="min-h-11 md:min-h-10"
               value={trigger.cron_expr}
               onChange={(event) => onChange({ ...trigger, cron_expr: event.target.value })}
               placeholder={t('automations.builder.cronPlaceholder', '0 8 * * 1-5')}
@@ -282,15 +295,21 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
           <UiButton
             type="button"
             variant="ghost"
-            className="!h-auto !px-0 !py-0 text-xs text-[var(--text-muted)] underline hover:!bg-transparent hover:text-[var(--text-secondary)]"
+            size="sm"
+            wrapLabel
+            className="min-h-11 min-w-11 w-full md:min-h-9 md:w-auto"
             onClick={() => {
-              onChange({
-                ...trigger,
-                cron_expr: isSimple ? trigger.cron_expr : '0 8 * * *',
-              });
+              if (showSimple) {
+                setAdvancedMode(true);
+                return;
+              }
+              setAdvancedMode(false);
+              if (parsed === null) {
+                onChange({ ...trigger, cron_expr: '0 8 * * *' });
+              }
             }}
           >
-            {isSimple
+            {showSimple
               ? t('automations.builder.advancedCron', 'Use advanced cron expression')
               : t('automations.builder.simpleCron', 'Switch to simple mode')}
           </UiButton>
@@ -322,18 +341,41 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
         </div>
       );
 
-    case 'trigger_geofence':
+    case 'trigger_geofence': {
+      const geofenceHint = geofencesLoading
+        ? t('automations.builder.geofenceLoading', 'Loading geofences…')
+        : geofencesError
+          ? t('automations.builder.geofenceError', 'Could not load geofences')
+          : (geofences ?? []).length === 0
+            ? t('automations.builder.geofenceEmpty', 'No geofences configured yet')
+            : undefined;
+
       return (
         <div className="space-y-4">
           <UiSelect
             label={t('automations.builder.geofence', 'Geofence')}
             options={geofenceOptions}
+            hint={geofenceHint}
             value={trigger.place_id > 0 ? String(trigger.place_id) : ''}
             onChange={(event) => onChange({
               ...trigger,
               place_id: event.target.value ? Number(event.target.value) : 0,
             })}
           />
+          {!geofencesLoading && !geofencesError && (geofences ?? []).length === 0 && (
+            <Text as="p" variant="bodySm">
+              {t('automations.builder.geofenceHelp', 'Create a place first, then return here to choose when the vehicle arrives or leaves.')}
+              {' '}
+              <Link to="/geofences" className="font-medium text-[var(--theme-primary)] underline underline-offset-2">
+                {t('automations.builder.managePlaces', 'Manage places')}
+              </Link>
+            </Text>
+          )}
+          {geofencesError && (
+            <UiButton type="button" size="sm" variant="secondary" onClick={() => refetchGeofences()}>
+              {t('automations.builder.retryGeofences', 'Retry loading places')}
+            </UiButton>
+          )}
           <UiSelect
             label={t('automations.builder.geofenceEvent', 'Event')}
             options={geofenceEventOptions}
@@ -346,7 +388,7 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
           />
           {trigger.event === 'dwell' && (
             <UiInput
-              label={t('automations.builder.dwellMinutes', 'Dwell Minutes')}
+              label={t('automations.builder.dwellMinutes', 'Dwell minutes')}
               help={{
                 i18nKey: 'help.fields.automations.dwellMinutes',
                 content: 'How many minutes the vehicle must stay inside the geofence before this dwell trigger fires.',
@@ -364,6 +406,7 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
           )}
         </div>
       );
+    }
 
     case 'trigger_signal': {
       const isBool = BOOL_FIELD_KEYS.has(trigger.signal);
@@ -371,13 +414,13 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
         ? String(trigger.value_bool ?? true)
         : trigger.signal === 'state'
           ? (trigger.value_text ?? 'online')
-          : String(trigger.value_num ?? 20);
+          : String(trigger.value_num ?? '');
 
       return (
         <div className="space-y-4">
           <UiSelect
             label={t('automations.builder.signal', 'Signal')}
-            options={SIGNAL_FIELD_OPTIONS}
+            options={signalFieldOptions}
             value={trigger.signal}
             onChange={(event) => {
               const signal = event.target.value;
@@ -413,15 +456,30 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
                 value={value}
                 onChange={(event) => onChange(signalValueFromInput(trigger, event.target.value))}
               />
-            ) : (
+            ) : trigger.signal === 'state' ? (
               <UiInput
                 label={t('automations.builder.value', 'Value')}
-                type={trigger.signal === 'state' ? 'text' : 'number'}
+                type="text"
                 value={value}
                 onChange={(event) => onChange(signalValueFromInput(trigger, event.target.value))}
                 placeholder={trigger.signal === 'state'
                   ? t('automations.builder.statePlaceholder', 'online')
                   : undefined}
+              />
+            ) : (
+              <UnitInput
+                key={trigger.signal}
+                label={t('automations.builder.value', 'Value')}
+                unit={unitKindForSignal(trigger.signal)}
+                value={trigger.value_num ?? null}
+                commitOnChange
+                onChange={(next) => onChange({
+                  kind: 'trigger_signal',
+                  signal: trigger.signal,
+                  op: trigger.op,
+                  value_num: next ?? undefined,
+                })}
+                required
               />
             )
           )}
@@ -437,5 +495,8 @@ export function TriggerConfigurator({ trigger, onChange }: TriggerConfiguratorPr
         </div>
       );
     }
+
+    default:
+      return null;
   }
 }
